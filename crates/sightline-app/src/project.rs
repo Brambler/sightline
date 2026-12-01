@@ -1,0 +1,477 @@
+//! Project files (`.sightline`) and the edit history.
+//!
+//! A project is Sightline's own file, written as RON. HLAE never reads it;
+//! Phase 3 exports campaths for HLAE separately. Version 2 looks like this:
+//!
+//! ```ron
+//! (
+//!     version: 2,
+//!     demo: Some("D:/demos/match.dem"),
+//!     map: Some("D:/sightline-maps/de_inferno.glb"),
+//!     paths: [
+//!         (
+//!             name: "Path 1",
+//!             keys: [
+//!                 (tick: 12000.0, pos: (100.0, -250.0, 160.0),
+//!                  rot: (w: 1.0, x: 0.0, y: 0.0, z: 0.0), fov: 90.0),
+//!             ],
+//!             position_interp: Cubic,
+//!             rotation_interp: SCubic,
+//!             fov_interp: Cubic,
+//!             hold: false,
+//!         ),
+//!     ],
+//!     render: (
+//!         fps: 60.0,
+//!         preroll_ticks: 128,
+//!         preset: Some("afxFfmpegYuv420p"),
+//!         commands: [],
+//!         quit_after: true,
+//!     ),
+//!     view: Some((
+//!         tick: Some(12000.0),
+//!         camera: Some((pos: (0.0, 0.0, 512.0), pitch: 45.0, yaw: 0.0,
+//!                       fov: 90.0, speed: 600.0)),
+//!         path_camera: false,
+//!         path: 0,
+//!         key: None,
+//!     )),
+//! )
+//! ```
+//!
+//! - Key times are demo ticks; positions are Source units; rotations are
+//!   Source-space quaternions (`sightline_core::CameraKey`).
+//! - Relative `demo` and `map` paths are resolved against the project
+//!   file's folder.
+//! - A file with a newer `version` is refused rather than half-read.
+//! - `render` (Phase 3, [`RenderSettings`]) and each of its fields default
+//!   when missing, so files written before Phase 3 still load as version 1.
+//! - Version 2 (Phase 5) adds `view` ([`ViewState`]): where the session was
+//!   looking when it was saved (playhead tick, free camera, Free/Path view,
+//!   active path and selected key). It is optional and every field defaults,
+//!   so version 1 files open unchanged. View changes alone don't mark the
+//!   project unsaved; they are saved with the next Save.
+//!
+//! Undo/redo is snapshot based: [`History`] keeps whole copies of the camera
+//! paths (render settings are not undone; they are a handful of fields). They are small (a few hundred keys at most), so copying is cheaper
+//! than getting a command log right.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use bevy::prelude::Resource;
+use serde::{Deserialize, Serialize};
+use sightline_core::CameraPath;
+use sightline_hlae::render::RenderSettings;
+
+/// File extension for project files.
+pub const EXTENSION: &str = "sightline";
+/// The project format this build writes. Older versions are read; newer ones
+/// are refused.
+pub const FORMAT_VERSION: u32 = 2;
+/// Undo steps kept.
+pub const HISTORY_LIMIT: usize = 200;
+
+/// The on-disk project.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProjectFile {
+    pub version: u32,
+    #[serde(default)]
+    pub demo: Option<PathBuf>,
+    #[serde(default)]
+    pub map: Option<PathBuf>,
+    #[serde(default)]
+    pub paths: Vec<CameraPath>,
+    #[serde(default)]
+    pub render: RenderSettings,
+    /// Version 2: the view when the project was saved.
+    #[serde(default)]
+    pub view: Option<ViewState>,
+}
+
+/// Where the session was looking (project version 2).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ViewState {
+    /// Playhead, in demo ticks.
+    pub tick: Option<f64>,
+    pub camera: Option<FreeCamera>,
+    /// Looking through the active path (the Free/Path switch).
+    pub path_camera: bool,
+    /// Active path index.
+    pub path: usize,
+    /// Selected key on the active path.
+    pub key: Option<usize>,
+}
+
+/// The free camera's pose and settings: Source units and degrees.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FreeCamera {
+    pub pos: [f64; 3],
+    pub pitch: f64,
+    pub yaw: f64,
+    pub fov: f64,
+    pub speed: f64,
+}
+
+#[derive(Deserialize)]
+struct VersionOnly {
+    version: u32,
+}
+
+impl ProjectFile {
+    pub fn new(demo: Option<PathBuf>, map: Option<PathBuf>, paths: Vec<CameraPath>) -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            demo,
+            map,
+            paths,
+            render: RenderSettings::default(),
+            view: None,
+        }
+    }
+
+    pub fn to_ron(&self) -> Result<String> {
+        let mut text = ron::ser::to_string_pretty(self, ron::ser::PrettyConfig::default())?;
+        text.push('\n');
+        Ok(text)
+    }
+
+    /// Parse a project. The version is checked first, so a newer file gets a
+    /// clear message instead of a parse error.
+    pub fn from_ron(text: &str) -> Result<Self> {
+        let v: VersionOnly = ron::from_str(text).context("not a Sightline project")?;
+        if v.version > FORMAT_VERSION {
+            bail!(
+                "project format {} is newer than this build reads ({FORMAT_VERSION}); update Sightline",
+                v.version
+            );
+        }
+        let mut p: Self = ron::from_str(text)?;
+        for path in &mut p.paths {
+            path.normalize();
+        }
+        p.version = FORMAT_VERSION;
+        Ok(p)
+    }
+
+    /// Read a project file, resolving relative paths against its folder.
+    pub fn read(file: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
+        let mut p = Self::from_ron(&text).with_context(|| format!("reading {}", file.display()))?;
+        let dir = file.parent().unwrap_or(Path::new(""));
+        for slot in [&mut p.demo, &mut p.map] {
+            if let Some(path) = slot
+                && path.is_relative()
+            {
+                *path = dir.join(&*path);
+            }
+        }
+        Ok(p)
+    }
+
+    /// Write the project: to a temporary file first, then renamed over the
+    /// target, so a failed write never leaves half a project behind.
+    pub fn write(&self, file: &Path) -> Result<()> {
+        let text = self.to_ron()?;
+        let tmp = file.with_extension(format!("{EXTENSION}.tmp"));
+        std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
+        std::fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))?;
+        Ok(())
+    }
+}
+
+/// `path` with the `.sightline` extension added when it has none.
+pub fn with_extension(path: &Path) -> PathBuf {
+    if path.extension().is_some() {
+        path.to_path_buf()
+    } else {
+        path.with_extension(EXTENSION)
+    }
+}
+
+/// What the user is editing: the camera paths and how to render them.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub struct Document {
+    pub paths: Vec<CameraPath>,
+    pub render: RenderSettings,
+}
+
+/// Snapshot undo/redo over [`Document`].
+///
+/// Edits change the document directly. [`History::commit`] runs once an
+/// interaction has settled (no mouse button held, no text field focused) and
+/// records the change as one step, so a drag is one undo step, not one per
+/// frame.
+#[derive(Resource, Debug, Default)]
+pub struct History {
+    undo: Vec<Vec<CameraPath>>,
+    redo: Vec<Vec<CameraPath>>,
+    committed: Vec<CameraPath>,
+}
+
+impl History {
+    /// Forget all steps; `doc` becomes the base state (after open or new).
+    pub fn reset(&mut self, doc: &Document) {
+        self.undo.clear();
+        self.redo.clear();
+        self.committed = doc.paths.clone();
+    }
+
+    /// Record the document as a new step if it changed. Returns whether it
+    /// did.
+    pub fn commit(&mut self, doc: &Document) -> bool {
+        if doc.paths == self.committed {
+            return false;
+        }
+        let prev = std::mem::replace(&mut self.committed, doc.paths.clone());
+        self.undo.push(prev);
+        if self.undo.len() > HISTORY_LIMIT {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        true
+    }
+
+    /// Step back. An edit still in progress is committed first, so undo
+    /// reverts it.
+    pub fn undo(&mut self, doc: &mut Document) -> bool {
+        self.commit(doc);
+        let Some(prev) = self.undo.pop() else {
+            return false;
+        };
+        let cur = std::mem::replace(&mut self.committed, prev);
+        self.redo.push(cur);
+        doc.paths = self.committed.clone();
+        true
+    }
+
+    /// Step forward again. Does nothing while an edit is in progress, since
+    /// committing it would clear the redo steps anyway.
+    pub fn redo(&mut self, doc: &mut Document) -> bool {
+        if doc.paths != self.committed {
+            return false;
+        }
+        let Some(next) = self.redo.pop() else {
+            return false;
+        };
+        let cur = std::mem::replace(&mut self.committed, next);
+        self.undo.push(cur);
+        doc.paths = self.committed.clone();
+        true
+    }
+
+    pub fn can_undo(&self, doc: &Document) -> bool {
+        !self.undo.is_empty() || doc.paths != self.committed
+    }
+
+    pub fn can_redo(&self, doc: &Document) -> bool {
+        !self.redo.is_empty() && doc.paths == self.committed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sightline_core::interp::{DoubleInterp, QuatInterp};
+    use sightline_core::{CameraKey, QEulerAngles, Tick};
+
+    fn key(tick: i32, x: f64) -> CameraKey {
+        CameraKey::from_euler(
+            Tick::from_int(tick),
+            [x, 2.0, 3.0],
+            QEulerAngles::new(10.0, 20.0, 5.0),
+            75.0,
+        )
+    }
+
+    fn sample() -> ProjectFile {
+        let mut a = CameraPath::new("Opening");
+        for (i, t) in [100, 164, 228, 300].into_iter().enumerate() {
+            a.insert(key(t, i as f64 * 10.0));
+        }
+        let mut b = CameraPath::new("B");
+        b.position_interp = DoubleInterp::Linear;
+        b.rotation_interp = QuatInterp::SLinear;
+        b.hold = true;
+        b.insert(key(5, 0.0));
+        let mut p = ProjectFile::new(
+            Some(PathBuf::from("demos/match.dem")),
+            Some(PathBuf::from("D:/maps/de_x.glb")),
+            vec![a, b],
+        );
+        p.render.fps = 30.0;
+        p.render.commands = vec!["cl_drawhud 0".into()];
+        p.view = Some(ViewState {
+            tick: Some(150.5),
+            camera: Some(FreeCamera {
+                pos: [1.0, -2.0, 300.0],
+                pitch: 30.0,
+                yaw: -90.0,
+                fov: 75.0,
+                speed: 800.0,
+            }),
+            path_camera: true,
+            path: 1,
+            key: Some(0),
+        });
+        p
+    }
+
+    #[test]
+    fn round_trips() {
+        let p = sample();
+        let text = p.to_ron().unwrap();
+        assert_eq!(ProjectFile::from_ron(&text).unwrap(), p);
+    }
+
+    #[test]
+    fn minimal_file_and_sorting() {
+        // Only the version is required. Keys out of order (hand-edited) are
+        // sorted and deduplicated on load, last one winning.
+        let p = ProjectFile::from_ron("(version: 1)").unwrap();
+        assert!(p.paths.is_empty() && p.demo.is_none());
+        assert_eq!(p.render, RenderSettings::default());
+        // Render settings missing some fields (or written before Phase 3).
+        let p = ProjectFile::from_ron("(version: 1, render: (fps: 24.0))").unwrap();
+        assert_eq!(p.render.fps, 24.0);
+        assert_eq!(
+            p.render.preroll_ticks,
+            RenderSettings::default().preroll_ticks
+        );
+        let text = r#"(version: 1, paths: [(name: "P", keys: [
+            (tick: 20.0, pos: (0.0, 0.0, 0.0), rot: (w: 1.0, x: 0.0, y: 0.0, z: 0.0), fov: 90.0),
+            (tick: 10.0, pos: (1.0, 0.0, 0.0), rot: (w: 1.0, x: 0.0, y: 0.0, z: 0.0), fov: 90.0),
+            (tick: 20.0, pos: (2.0, 0.0, 0.0), rot: (w: 1.0, x: 0.0, y: 0.0, z: 0.0), fov: 90.0),
+        ], position_interp: Linear, rotation_interp: SLinear, fov_interp: Linear, hold: false)])"#;
+        let p = ProjectFile::from_ron(text).unwrap();
+        let keys = p.paths[0].keys();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(keys[0].tick, Tick::new(10.0));
+        assert_eq!(keys[1].pos[0], 2.0);
+    }
+
+    #[test]
+    fn version_1_files_open_without_a_view() {
+        let p = ProjectFile::from_ron("(version: 1, paths: [])").unwrap();
+        assert_eq!(p.view, None);
+        assert_eq!(p.version, FORMAT_VERSION);
+        // A partial view fills in the rest.
+        let p = ProjectFile::from_ron("(version: 2, view: Some((tick: Some(5.0))))").unwrap();
+        let v = p.view.unwrap();
+        assert_eq!(v.tick, Some(5.0));
+        assert!(v.camera.is_none() && !v.path_camera && v.key.is_none());
+    }
+
+    #[test]
+    fn newer_version_is_refused() {
+        let err = ProjectFile::from_ron("(version: 3, paths: \"anything\")").unwrap_err();
+        assert!(format!("{err:#}").contains("newer"), "{err:#}");
+        assert!(ProjectFile::from_ron("(demo: None)").is_err());
+    }
+
+    #[test]
+    fn read_resolves_relative_paths_and_write_replaces() {
+        let dir = std::env::temp_dir().join(format!("sightline-project-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("shot.sightline");
+        let p = sample();
+        p.write(&file).unwrap();
+        p.write(&file).unwrap(); // overwrite an existing file
+        let back = ProjectFile::read(&file).unwrap();
+        assert_eq!(back.demo, Some(dir.join("demos/match.dem")));
+        assert_eq!(back.map, p.map); // already absolute
+        assert_eq!(back.paths, p.paths);
+        assert_eq!(back.render, p.render);
+        assert!(!dir.join("shot.sightline.tmp").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn extension_is_added_only_when_missing() {
+        assert_eq!(
+            with_extension(Path::new("a/b")),
+            PathBuf::from("a/b.sightline")
+        );
+        assert_eq!(
+            with_extension(Path::new("a/b.ron")),
+            PathBuf::from("a/b.ron")
+        );
+    }
+
+    fn doc_with(xs: &[f64]) -> Document {
+        let mut p = CameraPath::new("P");
+        for (i, &x) in xs.iter().enumerate() {
+            p.insert(key(i as i32 * 10, x));
+        }
+        Document {
+            paths: vec![p],
+            ..Document::default()
+        }
+    }
+
+    #[test]
+    fn undo_redo_steps() {
+        let mut h = History::default();
+        let mut doc = Document::default();
+        h.reset(&doc);
+        assert!(!h.can_undo(&doc) && !h.can_redo(&doc));
+
+        let one = doc_with(&[1.0]);
+        let two = doc_with(&[1.0, 2.0]);
+        doc = one.clone();
+        assert!(h.commit(&doc));
+        assert!(!h.commit(&doc), "no change, no step");
+        doc = two.clone();
+        h.commit(&doc);
+
+        assert!(h.undo(&mut doc));
+        assert_eq!(doc, one);
+        assert!(h.undo(&mut doc));
+        assert_eq!(doc, Document::default());
+        assert!(!h.undo(&mut doc));
+        assert!(h.redo(&mut doc));
+        assert_eq!(doc, one);
+
+        // A new edit clears the redo steps.
+        doc = doc_with(&[9.0]);
+        h.commit(&doc);
+        assert!(!h.can_redo(&doc));
+        assert!(h.undo(&mut doc));
+        assert_eq!(doc, one);
+    }
+
+    #[test]
+    fn undo_reverts_an_uncommitted_edit() {
+        // Mid-drag the document differs from the last step; undo commits it
+        // and steps back over it, so the drag is undone in one go.
+        let mut h = History::default();
+        let mut doc = doc_with(&[1.0]);
+        h.reset(&doc);
+        doc = doc_with(&[5.0]);
+        assert!(h.can_undo(&doc));
+        assert!(!h.redo(&mut doc), "redo waits for the edit to settle");
+        assert!(h.undo(&mut doc));
+        assert_eq!(doc, doc_with(&[1.0]));
+        assert!(h.redo(&mut doc));
+        assert_eq!(doc, doc_with(&[5.0]));
+    }
+
+    #[test]
+    fn history_is_capped() {
+        let mut h = History::default();
+        let mut doc = Document::default();
+        h.reset(&doc);
+        for i in 0..HISTORY_LIMIT + 50 {
+            doc = doc_with(&[i as f64]);
+            h.commit(&doc);
+        }
+        let mut steps = 0;
+        while h.undo(&mut doc) {
+            steps += 1;
+        }
+        assert_eq!(steps, HISTORY_LIMIT);
+        assert_eq!(doc, doc_with(&[49.0]));
+    }
+}

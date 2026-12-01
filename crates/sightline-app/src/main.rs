@@ -1,0 +1,184 @@
+//! Sightline desktop app.
+//!
+//! Load a CS2 demo, show players and grenades in a 3D viewport over an
+//! optional map glTF, fly a free camera and scrub the demo timeline
+//! (Phase 1). Place camera keyframes, preview the path through the path
+//! camera, undo/redo, and save and open `.sightline` projects (Phase 2).
+//! Export the path as an HLAE campath, record it in CS2 through HLAE and
+//! check the recording against the preview, with a debug overlay of tick and
+//! pose (Phase 3). Render presets, batch renders and the map importer
+//! (Phase 4). The start screen, menus, file dialogs, drag-and-drop and the
+//! Settings window (Phase 5). Map textures read from CS2 (Phase 7). Player
+//! models in each player's agent, moving with the demo (Phase 8).
+
+// The installer's build has no console window (feature `windowed`).
+#![cfg_attr(feature = "windowed", windows_subsystem = "windows")]
+
+mod bindings;
+mod camera;
+mod capture;
+mod config;
+mod demo;
+mod editor;
+mod files;
+mod hlae_setup;
+mod key_gizmo;
+mod locomotion;
+mod map_import;
+mod map_mesh;
+mod map_textures;
+mod menu;
+mod overlay;
+mod path_view;
+mod playback;
+mod player_models;
+mod project;
+mod record;
+mod scene;
+mod settings;
+mod settings_window;
+mod start_screen;
+mod theme;
+mod timeline;
+mod ui;
+mod widgets;
+mod window_icon;
+
+use std::process::ExitCode;
+
+use bevy::asset::io::AssetSourceBuilder;
+use bevy::prelude::*;
+use bevy_egui::EguiPlugin;
+
+use crate::bindings::Bindings;
+use crate::config::{Args, Config, USAGE};
+use crate::demo::AppConfig;
+use crate::project::ProjectFile;
+
+fn main() -> ExitCode {
+    let args = match Args::parse(std::env::args_os().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {e:#}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let screenshot = args.screenshot.clone();
+    let start_args = args.clone();
+    let render = args.render;
+    let hlae_check = args.hlae_check;
+    if args.help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    let project = match &args.project {
+        Some(file) => match ProjectFile::read(file) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!("error: {e:#}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let user = settings::UserSettingsFile::load(settings::default_file());
+    let cfg = match Config::load(&args, project.as_ref(), &user.settings.paths) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("error: {e:#}");
+            return ExitCode::from(2);
+        }
+    };
+
+    if cfg.render && cfg.demo.is_none() {
+        eprintln!("error: --render needs a demo (--demo, or a --project that names one)");
+        return ExitCode::from(2);
+    }
+
+    // The start screen opens when nothing was asked for on the command line.
+    let start_screen = args.start_screen
+        || (user.settings.show_start_screen
+            && cfg.demo.is_none()
+            && project.is_none()
+            && screenshot.is_none()
+            && !cfg.render);
+
+    let mut app = App::new();
+    // Map glTFs live outside the repo, in a folder the user configures. The
+    // "map" asset source must exist before AssetPlugin starts.
+    if let Some(dir) = &cfg.map_root {
+        let dir = dir.to_string_lossy().into_owned();
+        app.register_asset_source("map", AssetSourceBuilder::platform_default(&dir, None));
+    }
+    // Player models exported from CS2 (Phase 8), the same way.
+    if let Some(dir) = &cfg.models_dir {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("can't create the models folder {}: {e}", dir.display());
+        }
+        let dir = dir.to_string_lossy().into_owned();
+        app.register_asset_source(
+            player_models::ASSET_SOURCE,
+            AssetSourceBuilder::platform_default(&dir, None),
+        );
+    }
+    app.insert_resource(ClearColor(theme::bevy_rgb(theme::VIEWPORT)))
+        .add_plugins(DefaultPlugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: "Sightline".into(),
+                resolution: (1600, 900).into(),
+                ..default()
+            }),
+            // Exit goes through File > Exit, which asks about unsaved changes.
+            close_when_requested: false,
+            ..default()
+        }))
+        .add_plugins(EguiPlugin::default())
+        .insert_resource(AppConfig(cfg))
+        .insert_resource(
+            user.settings
+                .keys
+                .as_ref()
+                .map_or_else(Bindings::default, Bindings::from_overrides),
+        )
+        .insert_resource(user)
+        .insert_resource(files::StartArgs(start_args))
+        .insert_resource(menu::Windows {
+            start_screen,
+            render_drawer: args.render_drawer,
+            ..default()
+        })
+        .insert_resource(editor::StartupProject(project))
+        .add_plugins((
+            demo::DemoPlugin,
+            playback::PlaybackPlugin,
+            camera::CameraPlugin,
+            scene::ScenePlugin,
+            ui::UiPlugin,
+            editor::EditorPlugin,
+            overlay::OverlayPlugin,
+            record::RecordPlugin,
+            map_import::MapImportPlugin,
+            files::FilesPlugin,
+            menu::MenuPlugin,
+            start_screen::StartScreenPlugin,
+            settings_window::SettingsWindowPlugin,
+        ))
+        .add_plugins((
+            map_textures::MapTexturesPlugin,
+            player_models::PlayerModelsPlugin,
+            hlae_setup::HlaeSetupPlugin {
+                check_now: hlae_check,
+            },
+            window_icon::WindowIconPlugin,
+        ));
+    if let Some(path) = screenshot {
+        app.add_plugins(capture::CapturePlugin(path));
+    }
+    if render {
+        app.add_plugins(record::HeadlessRenderPlugin);
+    }
+    match app.run() {
+        AppExit::Success => ExitCode::SUCCESS,
+        AppExit::Error(code) => ExitCode::from(code.get()),
+    }
+}

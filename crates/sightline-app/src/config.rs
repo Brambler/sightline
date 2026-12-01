@@ -1,0 +1,522 @@
+//! Command line and the user's local config file.
+//!
+//! Paths to demos and maps are always user-configured, never in the repo.
+//! The config file is `sightline.local.ron` in the working directory
+//! (gitignored), or the file given with `--config`:
+//!
+//! ```ron
+//! (
+//!     demo: Some("D:/demos/match.dem"),
+//!     maps_dir: Some("D:/sightline-maps"),
+//!     // Phase 3, all optional: where HLAE, Steam and CS2 are (found
+//!     // automatically when left out) and where render folders go.
+//!     hlae_dir: Some("C:/Program Files (x86)/HLAE"),
+//!     render_dir: Some("D:/sightline-renders"),
+//!     // Phase 4, optional: the Source2Viewer-CLI that imports maps (else
+//!     // the newest under %LOCALAPPDATA%\Sightline\tools).
+//!     source2viewer_cli: Some("D:/tools/Source2Viewer-CLI.exe"),
+//! )
+//! ```
+//!
+//! `models_dir` (Phase 8, optional) is where player models exported from
+//! CS2 go, `%LOCALAPPDATA%\Sightline\models` by default.
+//!
+//! `maps_dir` defaults to `%LOCALAPPDATA%\Sightline\maps`, where the map
+//! importer puts its exports ([`default_maps_dir`]).
+//!
+//! Command-line values win over a project given with `--project`, and the
+//! project wins over the file. Render folders go to `--render-dir`, else the
+//! project's render output folder, else `render_dir` here, else
+//! `%TEMP%\Sightline\renders` ([`Config::render_root`]).
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+
+use sightline_hlae::launch::InstallPaths;
+use sightline_hlae::render::default_render_root;
+
+use crate::project::ProjectFile;
+
+/// Default config file name, looked up in the working directory.
+pub const CONFIG_FILE: &str = "sightline.local.ron";
+
+pub const USAGE: &str = "\
+Usage: sightline [OPTIONS] [DEMO]
+
+Options:
+  --project <FILE>   Project (.sightline) to open: its demo, map and camera paths
+  --demo <FILE>      Demo (.dem) to open
+  --map <FILE>       Map glTF/GLB to load, overriding the lookup by map name
+  --maps-dir <DIR>   Folder of exported map glTFs, looked up by the demo's map name
+  --cache-dir <DIR>  Where parsed demos are cached
+  --config <FILE>    Config file (default: ./sightline.local.ron)
+  --tick <TICK>      Tick to show when the demo opens
+  --screenshot <PNG> Save a screenshot once the demo and map are shown, then quit
+  --path-camera      Start looking through the active camera path
+  --debug-overlay    Start with the debug overlay (tick, time, pose) shown
+  --start-screen     Show the start screen even with --screenshot
+  --render-drawer    Start with the Render drawer open (for --screenshot)
+  --render           Record the active camera path through HLAE once the demo
+                     is loaded, print the check report, then quit (exit code 1
+                     if the recording does not match the preview)
+  --render-all       Like --render, but record every camera path in the
+                     project, in one CS2 launch
+  --render-dir <DIR> Where render folders go (default: the project's output
+                     folder, else %TEMP%\\Sightline\\renders)
+  --import-map       If the map folder has no glTF for the demo's map, export
+                     it from CS2 with Source2Viewer-CLI, then load it
+  --hlae-check       Open the HLAE window and check HLAE's latest release
+                     (the installer's \"Launch Sightline\" box passes this)
+  -h, --help         Show this help";
+
+/// Command-line arguments.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Args {
+    pub project: Option<PathBuf>,
+    pub demo: Option<PathBuf>,
+    pub map: Option<PathBuf>,
+    pub maps_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub config: Option<PathBuf>,
+    pub tick: Option<f64>,
+    pub screenshot: Option<PathBuf>,
+    pub path_camera: bool,
+    pub debug_overlay: bool,
+    /// Show the start screen even when it would be skipped.
+    pub start_screen: bool,
+    /// Start with the Render drawer open.
+    pub render_drawer: bool,
+    pub render: bool,
+    pub render_all: bool,
+    pub render_dir: Option<PathBuf>,
+    pub import_map: bool,
+    /// Open the HLAE window and check for updates at once.
+    pub hlae_check: bool,
+    pub help: bool,
+}
+
+impl Args {
+    pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
+        let mut out = Self::default();
+        let mut it = args.into_iter();
+        while let Some(arg) = it.next() {
+            let flag = arg.to_string_lossy();
+            let slot = match flag.as_ref() {
+                "-h" | "--help" => {
+                    out.help = true;
+                    continue;
+                }
+                "--path-camera" => {
+                    out.path_camera = true;
+                    continue;
+                }
+                "--start-screen" => {
+                    out.start_screen = true;
+                    continue;
+                }
+                "--render-drawer" => {
+                    out.render_drawer = true;
+                    continue;
+                }
+                "--debug-overlay" => {
+                    out.debug_overlay = true;
+                    continue;
+                }
+                "--render" => {
+                    out.render = true;
+                    continue;
+                }
+                "--render-all" => {
+                    out.render = true;
+                    out.render_all = true;
+                    continue;
+                }
+                "--import-map" => {
+                    out.import_map = true;
+                    continue;
+                }
+                "--hlae-check" => {
+                    out.hlae_check = true;
+                    continue;
+                }
+                "--render-dir" => &mut out.render_dir,
+                "--project" => &mut out.project,
+                "--demo" => &mut out.demo,
+                "--map" => &mut out.map,
+                "--maps-dir" => &mut out.maps_dir,
+                "--cache-dir" => &mut out.cache_dir,
+                "--config" => &mut out.config,
+                "--screenshot" => &mut out.screenshot,
+                "--tick" => {
+                    let v = it.next().with_context(|| {
+                        format!(
+                            "--tick needs a value
+
+{USAGE}"
+                        )
+                    })?;
+                    let v = v.to_string_lossy();
+                    let t: f64 = v
+                        .parse()
+                        .ok()
+                        .filter(|t: &f64| t.is_finite())
+                        .with_context(|| format!("--tick {v} is not a number"))?;
+                    out.tick = Some(t);
+                    continue;
+                }
+                f if f.starts_with('-') => bail!("unknown option {f}\n\n{USAGE}"),
+                _ => {
+                    if out.demo.is_some() {
+                        bail!("more than one demo given\n\n{USAGE}");
+                    }
+                    out.demo = Some(PathBuf::from(arg));
+                    continue;
+                }
+            };
+            let value = it
+                .next()
+                .with_context(|| format!("{flag} needs a value\n\n{USAGE}"))?;
+            *slot = Some(PathBuf::from(value));
+        }
+        if out.render && out.screenshot.is_some() {
+            bail!("--render and --screenshot can't be used together\n\n{USAGE}");
+        }
+        Ok(out)
+    }
+}
+
+/// Contents of `sightline.local.ron`. Every field is optional.
+#[derive(Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct FileConfig {
+    pub demo: Option<PathBuf>,
+    pub map: Option<PathBuf>,
+    pub maps_dir: Option<PathBuf>,
+    pub models_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub hlae_dir: Option<PathBuf>,
+    pub steam_dir: Option<PathBuf>,
+    pub cs2_exe: Option<PathBuf>,
+    pub render_dir: Option<PathBuf>,
+    pub source2viewer_cli: Option<PathBuf>,
+}
+
+impl FileConfig {
+    pub fn parse(text: &str) -> Result<Self> {
+        Ok(ron::from_str(text)?)
+    }
+
+    /// Take each path this file doesn't give from the user's settings.
+    pub fn fill_from(&mut self, user: &crate::settings::UserPaths) {
+        let fill = |slot: &mut Option<PathBuf>, from: &Option<PathBuf>| {
+            if slot.is_none() {
+                slot.clone_from(from);
+            }
+        };
+        fill(&mut self.maps_dir, &user.maps_dir);
+        fill(&mut self.hlae_dir, &user.hlae_dir);
+        fill(&mut self.steam_dir, &user.steam_dir);
+        fill(&mut self.cs2_exe, &user.cs2_exe);
+        fill(&mut self.render_dir, &user.render_dir);
+        fill(&mut self.source2viewer_cli, &user.source2viewer_cli);
+    }
+}
+
+/// Settings after merging the file and the command line.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Config {
+    pub demo: Option<PathBuf>,
+    pub map: Option<PathBuf>,
+    pub maps_dir: Option<PathBuf>,
+    /// Where exported player models go (Phase 8), the `models://` asset
+    /// source: `models_dir` from the file, else [`default_models_dir`].
+    pub models_dir: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    /// Tick to show when the first demo opens (command line only).
+    pub start_tick: Option<f64>,
+    /// The config file that was read, if any.
+    pub source: Option<PathBuf>,
+    /// The project opened at startup (`--project`), if any.
+    pub project: Option<PathBuf>,
+    /// Start in the path camera (command line only).
+    pub path_camera: bool,
+    /// Start with the debug overlay shown (command line only).
+    pub debug_overlay: bool,
+    /// Render the active path headless, then quit (command line only).
+    pub render: bool,
+    /// With `render`: every path, not just the active one.
+    pub render_all: bool,
+    /// HLAE, Steam and CS2 overrides (file only).
+    pub installs: InstallPaths,
+    /// `--render-dir`, which wins over the project's output folder.
+    pub render_dir_cli: Option<PathBuf>,
+    /// `render_dir` from the file, else the default; used when the project
+    /// names no output folder.
+    pub render_dir: PathBuf,
+    /// Folder registered as the `map://` asset source. Fixed at startup
+    /// (Bevy asset sources can't be added later): the explicit map's
+    /// folder, else `maps_dir`. A map can only load from inside it.
+    pub map_root: Option<PathBuf>,
+    /// Source2Viewer-CLI for the map importer (file only).
+    pub source2viewer_cli: Option<PathBuf>,
+    /// Import the demo's map if it's missing (command line only).
+    pub import_map: bool,
+}
+
+impl Config {
+    /// Where render folders go: `--render-dir`, else the project's output
+    /// folder, else the file's `render_dir`, else the default.
+    pub fn render_root(&self, output_dir: Option<&Path>) -> PathBuf {
+        self.render_dir_cli
+            .clone()
+            .or_else(|| output_dir.map(Path::to_path_buf))
+            .unwrap_or_else(|| self.render_dir.clone())
+    }
+
+    /// Read the config file (if present), then the startup project's demo
+    /// and map, then the command line on top. Paths from the user's
+    /// settings (Settings > Paths) fill whatever the file leaves out. A
+    /// missing default file is fine; a missing `--config` file is an error.
+    pub fn load(
+        args: &Args,
+        project: Option<&ProjectFile>,
+        user: &crate::settings::UserPaths,
+    ) -> Result<Self> {
+        let (path, required) = match &args.config {
+            Some(p) => (p.clone(), true),
+            None => (PathBuf::from(CONFIG_FILE), false),
+        };
+        let file = match std::fs::read_to_string(&path) {
+            Ok(text) => Some(
+                FileConfig::parse(&text).with_context(|| format!("reading {}", path.display()))?,
+            ),
+            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        let source = file.is_some().then_some(path);
+        let mut file = file.unwrap_or_default();
+        file.fill_from(user);
+        Ok(Self::merge(file, project, args, source))
+    }
+
+    fn merge(
+        file: FileConfig,
+        project: Option<&ProjectFile>,
+        args: &Args,
+        source: Option<PathBuf>,
+    ) -> Self {
+        let from_project =
+            |f: fn(&ProjectFile) -> &Option<PathBuf>| project.and_then(|p| f(p).clone());
+        let mut cfg = Self {
+            demo: args
+                .demo
+                .clone()
+                .or_else(|| from_project(|p| &p.demo))
+                .or(file.demo),
+            map: args
+                .map
+                .clone()
+                .or_else(|| from_project(|p| &p.map))
+                .or(file.map),
+            maps_dir: args
+                .maps_dir
+                .clone()
+                .or(file.maps_dir)
+                .or_else(default_maps_dir),
+            models_dir: file.models_dir.or_else(default_models_dir),
+            cache_dir: args.cache_dir.clone().or(file.cache_dir),
+            start_tick: args.tick,
+            source,
+            project: args.project.clone(),
+            path_camera: args.path_camera,
+            debug_overlay: args.debug_overlay,
+            render: args.render,
+            render_all: args.render_all,
+            installs: InstallPaths {
+                hlae_dir: file.hlae_dir,
+                steam_dir: file.steam_dir,
+                cs2_exe: file.cs2_exe,
+            },
+            render_dir_cli: args.render_dir.clone(),
+            render_dir: file.render_dir.unwrap_or_else(default_render_root),
+            map_root: None,
+            source2viewer_cli: file.source2viewer_cli,
+            import_map: args.import_map,
+        };
+        cfg.map_root = match &cfg.map {
+            Some(m) => Some(m.parent().map(Path::to_path_buf).unwrap_or_default()),
+            None => cfg.maps_dir.clone(),
+        };
+        cfg
+    }
+
+    /// `path` relative to [`Config::map_root`], if it lies inside it.
+    pub fn map_relative(&self, path: &Path) -> Option<PathBuf> {
+        let rel = path.strip_prefix(self.map_root.as_ref()?).ok()?;
+        (!rel.as_os_str().is_empty()).then(|| rel.to_path_buf())
+    }
+}
+
+/// Where the map for `map_name` lives, relative to [`Config::map_root`].
+/// An explicit `map` wins (if it lies inside the root); otherwise look in
+/// the root for `<name>.glb`, `<name>.gltf`, `<name>/<name>.glb`,
+/// `<name>/<name>.gltf`.
+pub fn find_map(cfg: &Config, map_name: &str) -> Option<PathBuf> {
+    if let Some(m) = &cfg.map {
+        return cfg.map_relative(m);
+    }
+    let dir = cfg.map_root.as_ref()?;
+    if map_name.is_empty() || map_name.contains(['/', '\\', ':']) || map_name.contains("..") {
+        return None;
+    }
+    [
+        PathBuf::from(format!("{map_name}.glb")),
+        PathBuf::from(format!("{map_name}.gltf")),
+        Path::new(map_name).join(format!("{map_name}.glb")),
+        Path::new(map_name).join(format!("{map_name}.gltf")),
+    ]
+    .into_iter()
+    .find(|rel| dir.join(rel).is_file())
+}
+
+/// `%LOCALAPPDATA%\Sightline\maps`, the map folder when none is set.
+pub fn default_maps_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sightline").join("maps"))
+}
+
+/// `%LOCALAPPDATA%\Sightline\models`, beside the default map folder: the
+/// player models folder when none is set.
+pub fn default_models_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("Sightline").join("models"))
+}
+
+/// `map://` asset path for a map file relative to the source folder.
+pub fn map_asset_path(rel: &Path) -> String {
+    format!("map://{}", rel.to_string_lossy().replace('\\', "/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(list: &[&str]) -> Result<Args> {
+        Args::parse(list.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn parses_flags_and_positional_demo() {
+        let a = args(&["--maps-dir", "m", "x.dem"]).unwrap();
+        assert_eq!(a.demo, Some(PathBuf::from("x.dem")));
+        assert_eq!(a.maps_dir, Some(PathBuf::from("m")));
+        assert!(args(&["--demo"]).is_err());
+        assert!(args(&["--nope"]).is_err());
+        assert!(args(&["a.dem", "b.dem"]).is_err());
+        assert!(args(&["-h"]).unwrap().help);
+        assert_eq!(args(&["--tick", "1234.5"]).unwrap().tick, Some(1234.5));
+        assert!(args(&["--tick", "soon"]).is_err());
+        assert!(args(&["--tick", "NaN"]).is_err());
+        let a = args(&["--render", "--debug-overlay", "--render-dir", "r"]).unwrap();
+        assert!(a.render && a.debug_overlay);
+        assert_eq!(a.render_dir, Some(PathBuf::from("r")));
+        assert!(!a.render_all);
+        let a = args(&["--render-all"]).unwrap();
+        assert!(a.render && a.render_all);
+        assert!(args(&["--render", "--screenshot", "x.png"]).is_err());
+        assert!(args(&["--render-all", "--screenshot", "x.png"]).is_err());
+    }
+
+    #[test]
+    fn command_line_wins_over_file() {
+        let file =
+            FileConfig::parse(r#"(demo: Some("file.dem"), maps_dir: Some("maps"))"#).unwrap();
+        let cfg = Config::merge(file, None, &args(&["cli.dem"]).unwrap(), None);
+        assert_eq!(cfg.demo, Some(PathBuf::from("cli.dem")));
+        assert_eq!(cfg.maps_dir, Some(PathBuf::from("maps")));
+        assert!(FileConfig::parse("(typo: None)").is_err());
+        assert_eq!(FileConfig::parse("()").unwrap(), FileConfig::default());
+        assert_eq!(cfg.render_root(None), default_render_root());
+        assert_eq!(
+            cfg.render_root(Some(Path::new("proj"))),
+            PathBuf::from("proj")
+        );
+        assert_eq!(cfg.installs, InstallPaths::default());
+
+        let file = FileConfig::parse(
+            r#"(hlae_dir: Some("H"), cs2_exe: Some("c.exe"), render_dir: Some("file-r"))"#,
+        )
+        .unwrap();
+        let cfg = Config::merge(file, None, &args(&["--render-dir", "cli-r"]).unwrap(), None);
+        assert_eq!(cfg.installs.hlae_dir, Some(PathBuf::from("H")));
+        assert_eq!(cfg.installs.cs2_exe, Some(PathBuf::from("c.exe")));
+        assert_eq!(cfg.installs.steam_dir, None);
+        assert_eq!(
+            cfg.render_root(Some(Path::new("proj"))),
+            PathBuf::from("cli-r")
+        );
+        let cfg = Config::merge(
+            FileConfig::parse(r#"(render_dir: Some("file-r"))"#).unwrap(),
+            None,
+            &args(&[]).unwrap(),
+            None,
+        );
+        assert_eq!(cfg.render_root(None), PathBuf::from("file-r"));
+        assert_eq!(
+            cfg.render_root(Some(Path::new("proj"))),
+            PathBuf::from("proj")
+        );
+    }
+
+    #[test]
+    fn project_sits_between_command_line_and_file() {
+        let file = FileConfig::parse(r#"(demo: Some("file.dem"), map: Some("file.glb"))"#).unwrap();
+        let project = ProjectFile::new(Some(PathBuf::from("project.dem")), None, Vec::new());
+        let a = args(&["--project", "p.sightline", "--map", "cli.glb"]).unwrap();
+        let cfg = Config::merge(file, Some(&project), &a, None);
+        assert_eq!(cfg.demo, Some(PathBuf::from("project.dem")));
+        assert_eq!(cfg.map, Some(PathBuf::from("cli.glb")));
+        assert_eq!(cfg.project, Some(PathBuf::from("p.sightline")));
+    }
+
+    #[test]
+    fn finds_maps_by_name() {
+        let dir = std::env::temp_dir().join(format!("sightline-maps-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("de_b")).unwrap();
+        std::fs::write(dir.join("de_a.glb"), b"").unwrap();
+        std::fs::write(dir.join("de_b").join("de_b.gltf"), b"").unwrap();
+        let cfg = Config {
+            maps_dir: Some(dir.clone()),
+            map_root: Some(dir.clone()),
+            ..Config::default()
+        };
+        assert_eq!(find_map(&cfg, "de_a"), Some(PathBuf::from("de_a.glb")));
+        assert_eq!(
+            find_map(&cfg, "de_b"),
+            Some(Path::new("de_b").join("de_b.gltf"))
+        );
+        assert_eq!(find_map(&cfg, "de_c"), None);
+        assert_eq!(find_map(&cfg, "../de_a"), None);
+        assert_eq!(
+            map_asset_path(&Path::new("de_b").join("x.gltf")),
+            "map://de_b/x.gltf"
+        );
+
+        let explicit = Config {
+            map: Some(dir.join("de_a.glb")),
+            ..cfg
+        };
+        assert_eq!(
+            find_map(&explicit, "anything"),
+            Some(PathBuf::from("de_a.glb"))
+        );
+        // A map outside the root can't load.
+        let outside = Config {
+            map: Some(std::env::temp_dir().join("elsewhere.glb")),
+            ..explicit.clone()
+        };
+        assert_eq!(find_map(&outside, "anything"), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

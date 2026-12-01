@@ -1,0 +1,1018 @@
+//! Hand camera paths to HLAE and check what CS2 recorded (Phase 3, batches
+//! in Phase 4).
+//!
+//! - **Export campath** writes the active path as an HLAE campath file
+//!   (`sightline_hlae::campath`, research §1) beside the open project, or in
+//!   the render folder when no project is open.
+//! - **Render** runs on a background thread: find HLAE, Steam and CS2
+//!   (`Installs::locate`), write a batch folder with one shot per path
+//!   (`RenderBatch::prepare`), copy the game's settings files
+//!   (`SettingsGuard::snapshot`), start CS2 through HLAE (`launch::launch`,
+//!   with the command line from `RenderBatch::command_line`, which is always
+//!   a `Cs2CommandLine` and so always carries `-insecure`), then watch the
+//!   folder until the in-game script reports done or failed, or CS2 exits.
+//!   Once CS2 has exited, the settings files it changed are put back
+//!   (`SettingsGuard::restore`, research §13).
+//! - **Frames then video** (Phase 6): when the format is an image sequence
+//!   and "Also make a video" is on, HLAE's FFmpeg turns each shot's frames
+//!   into a video once CS2 has closed (`sightline_hlae::ffmpeg`, research
+//!   §15), and with "Delete frames afterwards" the frames then go.
+//! - `--render` starts a render of the active path once the demo has
+//!   loaded, `--render-all` one of every path. Both print the report and
+//!   quit: exit code 0 if every shot passed, 1 if not.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
+
+use bevy::prelude::{
+    App, AppExit, IntoScheduleConfigs, Message, MessageReader, MessageWriter, Plugin, Res, ResMut,
+    Resource, Update, info,
+};
+use sightline_core::{CameraPath, TickRate};
+use sightline_hlae::campath::write_campath;
+use sightline_hlae::ffmpeg::{convert_to_png, find_ffmpeg, make_video};
+use sightline_hlae::guard::SettingsGuard;
+use sightline_hlae::launch::{DEFAULT_HLAE_DIR, InstallPaths, Installs, cs2_running, launch};
+use sightline_hlae::output::{
+    ImageType, RenderFormat, existing_ancestor, free_space_for, in_game_folder,
+};
+use sightline_hlae::render::{
+    BatchReport, BatchState, MAX_ANGLE_ERROR_DEG, MAX_CLOCK_DRIFT_TICKS, MAX_FOV_ERROR,
+    MAX_POS_ERROR, MAX_STEP_ERROR_FRAMES, RenderBatch, RenderReport, RenderSettings, RenderState,
+    ShotResult,
+};
+use sysinfo::Disks;
+
+use crate::demo::{AppConfig, DemoStatus, DemoTimeline};
+use crate::editor::{Notice, ProjectState, Selection};
+use crate::project::Document;
+
+/// How often the watcher looks at the render folder.
+const POLL: Duration = Duration::from_millis(500);
+/// How often it checks that CS2 is still running.
+const CS2_CHECK: Duration = Duration::from_secs(2);
+/// How long CS2 may take to show up in the process list after HLAE returns.
+const CS2_GRACE: Duration = Duration::from_secs(20);
+
+pub struct RecordPlugin;
+
+impl Plugin for RecordPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Recorder>()
+            .init_resource::<RenderEnv>()
+            .init_resource::<RenderAsk>()
+            .add_message::<ExportCampath>()
+            .add_message::<StartRender>()
+            .add_systems(Update, (export_campath, start_render).chain());
+    }
+}
+
+/// `--render` / `--render-all`: render once the demo is loaded, report,
+/// quit.
+pub struct HeadlessRenderPlugin;
+
+impl Plugin for HeadlessRenderPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Headless>()
+            .add_systems(Update, headless_render.after(start_render));
+    }
+}
+
+/// Export the active path as a campath file.
+#[derive(Message, Clone, Debug, Default)]
+pub struct ExportCampath;
+
+/// Record through HLAE: the active path, or every path when `all`.
+#[derive(Message, Clone, Debug, Default)]
+pub struct StartRender {
+    pub all: bool,
+}
+
+/// A render waiting on the recording options prompt: `Some(all)`.
+#[derive(Resource, Debug, Default)]
+pub struct RenderAsk(pub Option<bool>);
+
+/// Where the current render stands.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum RenderStage {
+    #[default]
+    Idle,
+    /// Finding installs and writing the render folder.
+    Preparing,
+    /// HLAE is starting CS2.
+    Launching {
+        dir: PathBuf,
+    },
+    /// CS2 is running the render script; `finished` of `shots` are done.
+    Recording {
+        dir: PathBuf,
+        shots: usize,
+        finished: usize,
+    },
+    /// CS2 has closed; FFmpeg is making shot `done + 1`'s PNGs (`pngs`)
+    /// or its video.
+    MakingVideo {
+        dir: PathBuf,
+        shots: usize,
+        done: usize,
+        pngs: bool,
+    },
+    Failed {
+        dir: Option<PathBuf>,
+        error: String,
+    },
+    Finished {
+        dir: PathBuf,
+        report: Box<BatchReport>,
+    },
+}
+
+impl RenderStage {
+    pub fn busy(&self) -> bool {
+        matches!(
+            self,
+            Self::Preparing
+                | Self::Launching { .. }
+                | Self::Recording { .. }
+                | Self::MakingVideo { .. }
+        )
+    }
+}
+
+/// What happened to the game's settings files around a render.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum GuardStage {
+    #[default]
+    Idle,
+    /// This many files were copied; they are checked once CS2 has closed.
+    Waiting(usize),
+    /// These files were put back (empty: none had changed).
+    Restored(Vec<PathBuf>),
+    Failed(String),
+}
+
+#[derive(Default)]
+struct Shared {
+    stage: Mutex<RenderStage>,
+    guard: Mutex<GuardStage>,
+}
+
+/// Render and export state for the UI.
+#[derive(Resource, Default)]
+pub struct Recorder {
+    shared: Arc<Shared>,
+    started: Option<Instant>,
+    /// What is being rendered: a path name, or "N paths".
+    pub label: String,
+    /// Result of the last campath export.
+    pub export: Option<Notice>,
+}
+
+impl Recorder {
+    pub fn stage(&self) -> RenderStage {
+        lock(&self.shared.stage).clone()
+    }
+
+    pub fn guard(&self) -> GuardStage {
+        lock(&self.shared.guard).clone()
+    }
+
+    /// A render is running, or is waiting for CS2 to close to put the
+    /// game's settings back.
+    pub fn busy(&self) -> bool {
+        self.stage().busy() || matches!(self.guard(), GuardStage::Waiting(_))
+    }
+
+    /// Seconds since the render started.
+    pub fn elapsed(&self) -> Option<f64> {
+        self.started.map(|t| t.elapsed().as_secs_f64())
+    }
+
+    fn set(&self, s: RenderStage) {
+        set(&self.shared.stage, s);
+    }
+}
+
+/// How often the Render tab re-checks free space and FFmpeg.
+const ENV_CHECK: Duration = Duration::from_secs(5);
+
+/// What the Render tab shows about the machine: free space where renders
+/// go, HLAE's FFmpeg, and whether the folder is inside CS2's game folder.
+/// Checked every `ENV_CHECK`, or at once when the folder changes, on a
+/// background thread: listing disks and finding the installs takes tens of
+/// milliseconds, which hitched the UI every 5 s while the drawer was open.
+/// Until the first check for the current folder is back, `ready` is false
+/// and the values are the last folder's (or the defaults).
+#[derive(Resource, Default)]
+pub struct RenderEnv {
+    key: Option<PathBuf>,
+    checked: Option<Instant>,
+    /// The check running on its thread; filled when it is done.
+    pending: Option<Arc<Mutex<Option<EnvCheck>>>>,
+    /// A check of the current folder has come back.
+    pub ready: bool,
+    /// Free bytes on the render folder's volume.
+    pub free: Option<u64>,
+    /// HLAE's FFmpeg (`sightline_hlae::ffmpeg::find_ffmpeg`).
+    pub ffmpeg: Option<PathBuf>,
+    /// The render folder is inside CS2's game folder.
+    pub in_game_folder: bool,
+    /// Why HLAE, Steam or CS2 weren't found (`None` once all three are).
+    pub installs_error: Option<String>,
+}
+
+/// One finished check, for the folder `root`.
+struct EnvCheck {
+    root: PathBuf,
+    free: Option<u64>,
+    ffmpeg: Option<PathBuf>,
+    in_game_folder: bool,
+    installs_error: Option<String>,
+}
+
+impl EnvCheck {
+    /// The slow part: disks, installs, FFmpeg. Runs off the main thread.
+    fn run(root: PathBuf, installs: &InstallPaths) -> Self {
+        let volumes: Vec<(PathBuf, u64)> = Disks::new_with_refreshed_list()
+            .list()
+            .iter()
+            .map(|d| (d.mount_point().to_path_buf(), d.available_space()))
+            .collect();
+        let free = existing_ancestor(&root).and_then(|d| free_space_for(&d, &volumes));
+        let (located, installs_error) = match Installs::locate(installs) {
+            Ok(i) => (Some(i), None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        };
+        let hlae = located.as_ref().map_or_else(
+            || {
+                installs
+                    .hlae_dir
+                    .clone()
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_HLAE_DIR))
+            },
+            |i| i.hlae_dir.clone(),
+        );
+        let ffmpeg = find_ffmpeg(&hlae);
+        let in_game_folder = located.is_some_and(|i| in_game_folder(&root, &i.cs2_exe));
+        Self {
+            root,
+            free,
+            ffmpeg,
+            in_game_folder,
+            installs_error,
+        }
+    }
+}
+
+impl RenderEnv {
+    /// Picks up a finished check and starts the next one when it is due.
+    /// Never blocks; call it every frame the drawer is shown.
+    pub fn refresh(&mut self, root: &Path, installs: &InstallPaths) {
+        if self.key.as_deref() != Some(root) {
+            self.key = Some(root.to_path_buf());
+            self.checked = None;
+            self.ready = false;
+        }
+        if let Some(slot) = &self.pending {
+            let done = lock(slot).take();
+            match done {
+                Some(c) => {
+                    self.pending = None;
+                    self.ready = self.key.as_deref() == Some(c.root.as_path());
+                    self.free = c.free;
+                    self.ffmpeg = c.ffmpeg;
+                    self.in_game_folder = c.in_game_folder;
+                    self.installs_error = c.installs_error;
+                }
+                // The thread is gone without an answer (it panicked).
+                None if Arc::strong_count(slot) == 1 => self.pending = None,
+                None => return,
+            }
+        }
+        if self.checked.is_some_and(|t| t.elapsed() < ENV_CHECK) {
+            return;
+        }
+        self.checked = Some(Instant::now());
+        let slot = Arc::new(Mutex::new(None));
+        let (out, root, installs) = (slot.clone(), root.to_path_buf(), installs.clone());
+        let spawned = std::thread::Builder::new()
+            .name("render-env".into())
+            .spawn(move || set(&out, Some(EnvCheck::run(root, &installs))));
+        if spawned.is_ok() {
+            self.pending = Some(slot);
+        }
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn set<T>(shared: &Mutex<T>, value: T) {
+    *lock(shared) = value;
+}
+
+/// Everything the render thread needs, copied out of the ECS.
+struct Request {
+    paths: Vec<CameraPath>,
+    rate: TickRate,
+    demo: PathBuf,
+    settings: RenderSettings,
+    root: PathBuf,
+    installs: InstallPaths,
+}
+
+fn run_render(req: Request, shared: &Shared) {
+    let fail = |dir: Option<&Path>, e: anyhow::Error| {
+        set(
+            &shared.stage,
+            RenderStage::Failed {
+                dir: dir.map(Path::to_path_buf),
+                error: format!("{e:#}"),
+            },
+        );
+    };
+    let installs = match Installs::locate(&req.installs) {
+        Ok(i) => i,
+        Err(e) => return fail(None, e),
+    };
+    if in_game_folder(&req.root, &installs.cs2_exe) {
+        return fail(
+            None,
+            anyhow::anyhow!(
+                "the render folder {} is inside CS2's game folder; choose another in the \
+                 Render tab",
+                req.root.display()
+            ),
+        );
+    }
+    let batch =
+        match RenderBatch::prepare(&req.paths, req.rate, &req.demo, &req.settings, &req.root) {
+            Ok(b) => b,
+            Err(e) => return fail(None, e),
+        };
+    let dir = batch.dir.clone();
+    let cmd = match batch.command_line() {
+        Ok(c) => c,
+        Err(e) => return fail(Some(&dir), e),
+    };
+    info!("render folder {}", dir.display());
+    info!("CS2 command line: {cmd}");
+    set(&shared.stage, RenderStage::Launching { dir: dir.clone() });
+    let guard = SettingsGuard::snapshot(&installs.steam_dir);
+    if let Err(e) = launch(&installs, &cmd) {
+        // CS2 didn't start for this render (it may already have been
+        // running), so there is nothing of ours to put back.
+        return fail(Some(&dir), e);
+    }
+    set(&shared.guard, GuardStage::Waiting(guard.len()));
+    let shots = batch.shots.len();
+    set(
+        &shared.stage,
+        RenderStage::Recording {
+            dir: dir.clone(),
+            shots,
+            finished: 0,
+        },
+    );
+
+    let launched = Instant::now();
+    let mut last_check = launched;
+    let mut seen_cs2 = false;
+    let outcome = loop {
+        std::thread::sleep(POLL);
+        match batch.poll() {
+            BatchState::Running { finished } => set(
+                &shared.stage,
+                RenderStage::Recording {
+                    dir: dir.clone(),
+                    shots,
+                    finished,
+                },
+            ),
+            other => break settled(&batch, other),
+        }
+        if last_check.elapsed() < CS2_CHECK {
+            continue;
+        }
+        last_check = Instant::now();
+        if cs2_running() {
+            seen_cs2 = true;
+        } else if seen_cs2 || launched.elapsed() > CS2_GRACE {
+            // The script may have finished just before CS2 quit.
+            break match batch.poll() {
+                BatchState::Running { .. } => closed_early(&batch),
+                other => settled(&batch, other),
+            };
+        }
+    };
+    // With TGAs to turn into PNGs or frames to turn into videos, the
+    // render isn't finished until that is done.
+    let png = req.settings.image_type == ImageType::Png
+        && RenderFormat::of(&req.settings) == RenderFormat::Png;
+    let video = req.settings.frames_video;
+    let after = (png || video.is_some()) && needs_video(&outcome);
+    if after {
+        set(
+            &shared.stage,
+            RenderStage::MakingVideo {
+                dir: dir.clone(),
+                shots,
+                done: 0,
+                pngs: png,
+            },
+        );
+    } else {
+        set(&shared.stage, outcome.clone());
+    }
+
+    // CS2 writes its settings files as it quits, so wait for that.
+    while cs2_running() {
+        std::thread::sleep(CS2_CHECK);
+    }
+    let restored = guard.restore(!batch.restored());
+    for p in restored.iter().flatten() {
+        info!("put back {}", p.display());
+    }
+    set(
+        &shared.guard,
+        match restored {
+            Ok(files) => GuardStage::Restored(files),
+            Err(e) => GuardStage::Failed(format!("{e:#}")),
+        },
+    );
+
+    if !after {
+        return;
+    }
+    let RenderStage::Finished { dir, mut report } = outcome else {
+        return;
+    };
+    let ffmpeg = find_ffmpeg(&installs.hlae_dir);
+    match &ffmpeg {
+        Some(f) => info!("running {} on the frames", f.display()),
+        None => info!("HLAE's FFmpeg wasn't found; the frames are kept"),
+    }
+    for (i, shot) in report.shots.iter_mut().enumerate() {
+        let RenderState::Finished(r) = &mut shot.state else {
+            continue;
+        };
+        let stage = |pngs| RenderStage::MakingVideo {
+            dir: dir.clone(),
+            shots,
+            done: i,
+            pngs,
+        };
+        if png {
+            set(&shared.stage, stage(true));
+            convert_to_png(r, ffmpeg.as_deref(), req.settings.keep_tga);
+        }
+        if let Some(kind) = video {
+            set(&shared.stage, stage(false));
+            make_video(
+                r,
+                ffmpeg.as_deref(),
+                req.settings.fps,
+                kind,
+                req.settings.delete_frames,
+            );
+        }
+    }
+    set(&shared.stage, RenderStage::Finished { dir, report });
+}
+
+/// A finished render with a shot whose frames have no video yet.
+fn needs_video(stage: &RenderStage) -> bool {
+    let RenderStage::Finished { report, .. } = stage else {
+        return false;
+    };
+    report.shots.iter().any(|s| {
+        matches!(&s.state, RenderState::Finished(r) if r.sequence.is_some() && r.video.is_none())
+    })
+}
+
+/// The stage for a batch that is over.
+fn settled(batch: &RenderBatch, state: BatchState) -> RenderStage {
+    match state {
+        BatchState::Running { .. } => closed_early(batch),
+        BatchState::Failed(error) => RenderStage::Failed {
+            dir: Some(batch.dir.clone()),
+            error,
+        },
+        BatchState::Finished(report) => RenderStage::Finished {
+            dir: batch.dir.clone(),
+            report: Box::new(report),
+        },
+    }
+}
+
+/// CS2 closed while the batch was still running.
+fn closed_early(batch: &RenderBatch) -> RenderStage {
+    let any = batch
+        .shots
+        .iter()
+        .any(|s| !matches!(s.poll(), RenderState::Running));
+    if !any {
+        return RenderStage::Failed {
+            dir: Some(batch.dir.clone()),
+            error: "CS2 closed before the recording finished (see its console)".into(),
+        };
+    }
+    let mut report = batch.report();
+    report
+        .notes
+        .insert(0, "CS2 closed before the last shot finished".into());
+    RenderStage::Finished {
+        dir: batch.dir.clone(),
+        report: Box::new(report),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_render(
+    mut requests: MessageReader<StartRender>,
+    mut rec: ResMut<Recorder>,
+    cfg: Res<AppConfig>,
+    status: Res<DemoStatus>,
+    demo: Option<Res<DemoTimeline>>,
+    doc: Res<Document>,
+    sel: Res<Selection>,
+) {
+    let Some(req) = requests.read().last().cloned() else {
+        return;
+    };
+    if rec.busy() {
+        return;
+    }
+    let refuse = |rec: &Recorder, error: String| {
+        rec.set(RenderStage::Failed { dir: None, error });
+    };
+    let (
+        DemoStatus::Ready {
+            path: demo_file, ..
+        },
+        Some(demo),
+    ) = (&*status, demo)
+    else {
+        return refuse(&rec, "Open a demo first.".into());
+    };
+    let paths: Vec<CameraPath> = if req.all {
+        doc.paths.clone()
+    } else {
+        sel.active(&doc).cloned().into_iter().collect()
+    };
+    if paths.is_empty() {
+        return refuse(&rec, "Add a camera path first.".into());
+    }
+    let rate = demo.0.tick_rate();
+    if let Some(p) = paths.iter().find(|p| p.evaluator(rate).is_none()) {
+        return refuse(
+            &rec,
+            format!(
+                "Camera path \"{}\" needs more keyframes before it can render.",
+                p.name
+            ),
+        );
+    }
+    rec.label = match paths.as_slice() {
+        [one] => one.name.clone(),
+        many => format!("{} paths", many.len()),
+    };
+    let req = Request {
+        paths,
+        rate,
+        demo: demo_file.clone(),
+        settings: doc.render.clone(),
+        root: cfg.0.render_root(doc.render.output_dir.as_deref()),
+        installs: cfg.0.installs.clone(),
+    };
+    rec.started = Some(Instant::now());
+    rec.set(RenderStage::Preparing);
+    set(&rec.shared.guard, GuardStage::Idle);
+    let shared = rec.shared.clone();
+    let spawned = std::thread::Builder::new()
+        .name("sightline-render".into())
+        .spawn(move || run_render(req, &shared));
+    if let Err(e) = spawned {
+        refuse(&rec, format!("could not start the render thread: {e}"));
+    }
+}
+
+fn export_campath(
+    mut requests: MessageReader<ExportCampath>,
+    mut rec: ResMut<Recorder>,
+    cfg: Res<AppConfig>,
+    demo: Option<Res<DemoTimeline>>,
+    doc: Res<Document>,
+    sel: Res<Selection>,
+    project: Res<ProjectState>,
+) {
+    if requests.read().last().is_none() {
+        return;
+    }
+    let Some(path) = sel.active(&doc) else {
+        rec.export = Some(Notice::Error("Add a camera path first.".into()));
+        return;
+    };
+    let rate = demo.map_or(TickRate::CS2_DEMO, |d| d.0.tick_rate());
+    let dir = project.file.as_deref().and_then(Path::parent).map_or_else(
+        || cfg.0.render_root(doc.render.output_dir.as_deref()),
+        Path::to_path_buf,
+    );
+    let file = dir.join(format!("{}.campath.xml", slug(&path.name)));
+    let result = write_campath(path, rate)
+        .map_err(anyhow::Error::from)
+        .and_then(|xml| {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&file, xml)?;
+            Ok(())
+        });
+    rec.export = Some(match result {
+        Ok(()) => Notice::Info(format!("Exported {}", file.display())),
+        Err(e) => Notice::Error(format!("Export failed: {e:#}")),
+    });
+}
+
+/// A file-name-safe version of a path name.
+pub fn slug(name: &str) -> String {
+    let s: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    if s.is_empty() { "path".into() } else { s }
+}
+
+/// One shot's verdict in a line, and its problems.
+pub fn shot_verdict(s: &ShotResult) -> (bool, String, Vec<String>) {
+    match &s.state {
+        RenderState::Finished(r) => {
+            let problems = r.problems();
+            let pass = problems.is_empty();
+            let word = if pass {
+                "PASS".to_string()
+            } else {
+                format!("FAIL ({} problem(s))", problems.len())
+            };
+            (pass, format!("\"{}\": {word}", s.name), problems)
+        }
+        RenderState::Failed(e) => (false, format!("\"{}\": FAIL", s.name), vec![e.clone()]),
+        RenderState::Running => (false, format!("\"{}\": not finished", s.name), Vec::new()),
+    }
+}
+
+/// The report as lines of text, for the UI and `--render`.
+pub fn report_lines(r: &RenderReport) -> Vec<String> {
+    let mut l = vec![
+        format!(
+            "Frames: {} recorded, {} expected ({} clock receipts)",
+            r.frames, r.expected_frames, r.clock_frames
+        ),
+        format!(
+            "Recorded t {:.4} to {:.4} s (keys {:.4} to {:.4} s)",
+            r.first_frame, r.last_frame, r.start_time, r.end_time
+        ),
+        format!(
+            "Lead-in: {:.2} frames before the first key",
+            r.lead_in_frames
+        ),
+        format!(
+            "Pose vs preview: position {:.4} u (limit {MAX_POS_ERROR}), angle {:.4}° (limit {MAX_ANGLE_ERROR_DEG}), FOV {:.4}° (limit {MAX_FOV_ERROR})",
+            r.max_pos_error, r.max_angle_error, r.max_fov_error
+        ),
+    ];
+    if let Some(t) = r.worst_frame {
+        l.push(format!("Worst frame at t {t:.4} s"));
+    }
+    l.push(format!(
+        "Clock drift: {:.3} ticks (limit {MAX_CLOCK_DRIFT_TICKS})",
+        r.max_clock_drift
+    ));
+    l.push(format!(
+        "Frame step error: {:.3} frames (limit {MAX_STEP_ERROR_FRAMES})",
+        r.max_step_error
+    ));
+    l.push(if r.roundtrip.is_empty() {
+        "HLAE round trip: identical".into()
+    } else {
+        format!("HLAE round trip: {} differences", r.roundtrip.len())
+    });
+    if let Some(seq) = &r.sequence {
+        l.push(format!(
+            "Frames: {} {} files in {}",
+            seq.frames,
+            seq.ext.to_uppercase(),
+            seq.dir.display()
+        ));
+    }
+    if let Some(n) = r.tga_deleted {
+        l.push(format!(
+            "Deleted {n} TGA files after converting them to PNG"
+        ));
+    }
+    if let Some(e) = &r.png_error {
+        l.push(format!("PNGs not made: {e}"));
+    }
+    if let Some(n) = r.frames_deleted {
+        l.push(format!("Deleted {n} frame files after making the video"));
+    }
+    if let Some(v) = &r.video {
+        l.push(format!("Video: {}", v.display()));
+    } else if let Some(e) = &r.video_error {
+        l.push(format!("Video not made: {e}"));
+    } else if let (Some(t), None) = (&r.take, &r.sequence) {
+        l.push(format!("Take: {} (no video file found)", t.display()));
+    }
+    l
+}
+
+/// The settings guard's result in words. File names only: the folders name
+/// the Steam account.
+pub fn guard_line(g: &GuardStage) -> Option<String> {
+    let name = |p: &PathBuf| {
+        p.file_name()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+    };
+    match g {
+        GuardStage::Idle => None,
+        GuardStage::Waiting(n) => Some(format!(
+            "Game settings: {n} file(s) copied; checked once CS2 closes"
+        )),
+        GuardStage::Restored(files) if files.is_empty() => Some("Game settings: unchanged".into()),
+        GuardStage::Restored(files) => Some(format!(
+            "Game settings: put back {}",
+            files.iter().map(name).collect::<Vec<_>>().join(", ")
+        )),
+        GuardStage::Failed(e) => Some(format!("Game settings: could not put back ({e})")),
+    }
+}
+
+#[derive(Resource, Default)]
+struct Headless {
+    started: bool,
+    reported: bool,
+    waiting_said: bool,
+    /// The exit has been asked for.
+    done: bool,
+    code: u8,
+}
+
+fn headless_render(
+    mut h: ResMut<Headless>,
+    cfg: Res<AppConfig>,
+    status: Res<DemoStatus>,
+    rec: Res<Recorder>,
+    mut start: MessageWriter<StartRender>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if h.done {
+        return;
+    }
+    if !h.started {
+        match &*status {
+            DemoStatus::Ready { patch, .. } => {
+                h.started = true;
+                println!("demo patch: {patch}");
+                if let Some(w) = patch.warning() {
+                    // Warn only: CS2 decides whether it plays the demo.
+                    println!("  warning: {w}");
+                }
+                start.write(StartRender {
+                    all: cfg.0.render_all,
+                });
+            }
+            DemoStatus::Failed { error, .. } => {
+                eprintln!("render: the demo did not load: {error}");
+                h.done = true;
+                exit.write(AppExit::from_code(2));
+            }
+            // `main` refuses `--render` without a demo, so `NoDemo` only
+            // means the load hasn't started yet.
+            DemoStatus::NoDemo | DemoStatus::Loading { .. } => {}
+        }
+        return;
+    }
+    if !h.reported {
+        match rec.stage() {
+            RenderStage::Finished { dir, report } => {
+                h.reported = true;
+                println!("render folder: {}", dir.display());
+                let n = report.shots.len();
+                let mut failed = 0;
+                for (i, s) in report.shots.iter().enumerate() {
+                    let (pass, line, problems) = shot_verdict(s);
+                    println!("shot {}/{n} {line}", i + 1);
+                    if let RenderState::Finished(r) = &s.state {
+                        for l in report_lines(r) {
+                            println!("  {l}");
+                        }
+                    }
+                    for p in &problems {
+                        println!("  problem: {p}");
+                    }
+                    failed += usize::from(!pass);
+                }
+                for note in &report.notes {
+                    println!("note: {note}");
+                }
+                if report.passed() {
+                    println!("PASS: every shot matches the preview");
+                } else {
+                    println!("FAIL: {failed} of {n} shot(s)");
+                    h.code = 1;
+                }
+            }
+            RenderStage::Failed { dir, error } => {
+                h.reported = true;
+                if let Some(d) = dir {
+                    eprintln!("render folder: {}", d.display());
+                }
+                eprintln!("FAIL: {error}");
+                h.code = 1;
+            }
+            _ => return,
+        }
+    }
+    // Quit only once the game's settings are back.
+    match rec.guard() {
+        GuardStage::Waiting(_) => {
+            if !h.waiting_said {
+                h.waiting_said = true;
+                println!("waiting for CS2 to close so its settings can be put back");
+            }
+            return;
+        }
+        g => {
+            if let Some(line) = guard_line(&g) {
+                println!("{line}");
+            }
+            if matches!(g, GuardStage::Failed(_)) {
+                h.code = 1;
+            }
+        }
+    }
+    h.done = true;
+    exit.write(if h.code == 0 {
+        AppExit::Success
+    } else {
+        AppExit::from_code(h.code)
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_env_checks_in_the_background_and_resets_on_a_new_folder() {
+        let installs = InstallPaths::default();
+        let a = std::env::temp_dir();
+        let b = a.join("sightline-env-test-missing");
+        let mut env = RenderEnv::default();
+        env.refresh(&a, &installs);
+        assert!(!env.ready);
+        let start = Instant::now();
+        while !env.ready {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "check never came back"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            env.refresh(&a, &installs);
+        }
+        assert!(
+            env.free.is_some(),
+            "the temp folder's volume has free space"
+        );
+        // Another folder: not ready until its own check is back.
+        env.refresh(&b, &installs);
+        assert!(!env.ready);
+        while !env.ready {
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "check never came back"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            env.refresh(&b, &installs);
+        }
+    }
+
+    #[test]
+    fn only_finished_frames_without_a_video_need_ffmpeg() {
+        use sightline_hlae::output::Sequence;
+        let frames = RenderReport {
+            sequence: Some(Sequence {
+                dir: "t/screen".into(),
+                frames: 3,
+                ext: "tga".into(),
+            }),
+            ..Default::default()
+        };
+        let stage = |r: RenderReport| RenderStage::Finished {
+            dir: "b".into(),
+            report: Box::new(BatchReport {
+                shots: vec![ShotResult {
+                    name: "a".into(),
+                    dir: "b/01-a".into(),
+                    state: RenderState::Finished(Box::new(r)),
+                }],
+                notes: vec![],
+                restored: true,
+            }),
+        };
+        assert!(needs_video(&stage(frames.clone())));
+        let made = RenderReport {
+            video: Some("t/video.mp4".into()),
+            ..frames
+        };
+        assert!(!needs_video(&stage(made)));
+        assert!(!needs_video(&stage(RenderReport::default())));
+        assert!(!needs_video(&RenderStage::Failed {
+            dir: None,
+            error: String::new(),
+        }));
+    }
+
+    #[test]
+    fn slugs_are_file_safe() {
+        assert_eq!(slug("Door shot #2"), "Door_shot__2");
+        assert_eq!(slug(""), "path");
+        assert_eq!(slug(&"x".repeat(60)).len(), 40);
+    }
+
+    #[test]
+    fn report_lines_name_every_check() {
+        let r = RenderReport {
+            frames: 241,
+            expected_frames: 241,
+            clock_frames: 241,
+            worst_frame: Some(32.5),
+            lead_in_frames: 2.5,
+            ..RenderReport::default()
+        };
+        let text = report_lines(&r).join("\n");
+        for word in [
+            "Frames: 241",
+            "Lead-in: 2.50",
+            "Pose vs preview",
+            "Clock drift",
+            "Frame step",
+            "round trip",
+        ] {
+            assert!(text.contains(word), "{word} missing from\n{text}");
+        }
+    }
+
+    #[test]
+    fn shot_verdicts_and_guard_lines() {
+        let failed = ShotResult {
+            name: "Door".into(),
+            dir: PathBuf::new(),
+            state: RenderState::Failed("the seek did not land".into()),
+        };
+        let (pass, line, problems) = shot_verdict(&failed);
+        assert!(!pass);
+        assert_eq!(line, "\"Door\": FAIL");
+        assert_eq!(problems, ["the seek did not land"]);
+
+        assert_eq!(guard_line(&GuardStage::Idle), None);
+        let put_back = GuardStage::Restored(vec![
+            PathBuf::from("userdata").join("1").join("cs2_video.txt"),
+        ]);
+        let line = guard_line(&put_back).unwrap();
+        assert_eq!(line, "Game settings: put back cs2_video.txt");
+        assert!(!line.contains("userdata"), "no account folders");
+    }
+
+    #[test]
+    fn only_running_stages_are_busy() {
+        assert!(!RenderStage::Idle.busy());
+        assert!(RenderStage::Preparing.busy());
+        assert!(
+            RenderStage::Recording {
+                dir: PathBuf::new(),
+                shots: 2,
+                finished: 1,
+            }
+            .busy()
+        );
+        assert!(
+            !RenderStage::Failed {
+                dir: None,
+                error: String::new()
+            }
+            .busy()
+        );
+        let rec = Recorder::default();
+        assert!(!rec.busy());
+        set(&rec.shared.guard, GuardStage::Waiting(2));
+        assert!(rec.busy(), "still waiting to put the settings back");
+    }
+}

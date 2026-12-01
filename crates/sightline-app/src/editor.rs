@@ -1,0 +1,1187 @@
+//! Phase 2 editing: camera paths and their keyframes, selection, viewport
+//! picking and dragging, undo/redo, the path camera preview, and opening and
+//! saving `.sightline` projects.
+//!
+//! The editable state is [`Document`]. Every edit, from any system or the
+//! UI, changes the document in place; [`settle_history`] turns finished
+//! edits into undo steps (see [`History`]). Nothing here converts
+//! coordinates itself: positions go through `sightline_core::coords` (via
+//! `scene::world_pos` and `coords::world_to_source`).
+
+use std::path::{Path, PathBuf};
+
+use bevy::prelude::*;
+use bevy::window::PrimaryWindow;
+use bevy_egui::input::EguiWantsInput;
+use sightline_core::coords;
+use sightline_core::interp::{DoubleInterp, QuatInterp};
+use sightline_core::{CamPose, CameraKey, CameraPath, PathEvaluator, QEulerAngles, Tick, TickRate};
+
+use crate::bindings::{Action, Bindings};
+use crate::camera::{CameraMove, FlyCam, PathView, ViewportCamera, ViewportRect};
+use crate::demo::{AppConfig, DemoStatus, DemoTimeline, OpenDemo};
+use crate::key_gizmo::KeyGizmo;
+use crate::playback::{self, Playback};
+use crate::project::{Document, FreeCamera, History, ProjectFile, ViewState, with_extension};
+use crate::scene::{MapStatus, world_pos};
+use crate::settings::RecentProject;
+
+pub struct EditorPlugin;
+
+impl Plugin for EditorPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<Document>()
+            .init_resource::<History>()
+            .init_resource::<Selection>()
+            .init_resource::<ProjectState>()
+            .init_resource::<PathPreview>()
+            .init_resource::<KeyDrag>()
+            .init_resource::<crate::key_gizmo::KeyGizmo>()
+            .add_message::<OpenProject>()
+            .add_message::<SaveProject>()
+            .add_message::<NewProject>()
+            .add_message::<ProjectEvent>()
+            .add_message::<Invoke>()
+            .insert_gizmo_config(
+                crate::path_view::PathGizmos,
+                crate::path_view::path_gizmo_config(),
+            )
+            .insert_gizmo_config(
+                crate::key_gizmo::KeyGizmos,
+                crate::key_gizmo::key_gizmo_config(),
+            )
+            .add_systems(Startup, load_startup_project)
+            .add_systems(
+                Update,
+                (
+                    (open_project, new_project, save_project),
+                    jump_on_demo_load
+                        .run_if(resource_exists_and_changed::<DemoTimeline>)
+                        .after(playback::reset_on_new_demo)
+                        .after(crate::camera::frame_new_demo),
+                    hotkeys,
+                    crate::key_gizmo::key_gizmo,
+                    pick_and_drag,
+                    settle_history,
+                    update_path_view
+                        .after(playback::advance_clock)
+                        .before(crate::camera::apply_transform),
+                    crate::path_view::draw_paths,
+                )
+                    .chain(),
+            );
+    }
+}
+
+/// The project read for `--project`, handed over by `main`.
+#[derive(Resource, Default)]
+pub struct StartupProject(pub Option<ProjectFile>);
+
+#[derive(Message, Clone, Debug)]
+pub struct OpenProject(pub PathBuf);
+
+#[derive(Message, Clone, Debug)]
+pub struct SaveProject(pub PathBuf);
+
+#[derive(Message, Clone, Debug, Default)]
+pub struct NewProject;
+
+/// An editor action chosen in a menu or toolbar (Add key, Delete key,
+/// Undo, Redo, Free/Path camera): handled exactly like its hotkey.
+#[derive(Message, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invoke(pub Action);
+
+/// What happened to the project file: feeds the recent list (`files`) and
+/// the unsaved-changes guard, which waits for `Saved` before going on.
+#[derive(Message, Clone, Debug, PartialEq)]
+pub enum ProjectEvent {
+    Opened(RecentProject),
+    Saved(RecentProject),
+    SaveFailed,
+}
+
+/// The recent-list entry for a project file.
+pub fn recent_entry(file: &Path, map: Option<&Path>, paths: usize) -> RecentProject {
+    RecentProject {
+        path: absolute(file),
+        map: map
+            .and_then(Path::file_stem)
+            .map(|s| s.to_string_lossy().into_owned()),
+        paths,
+        opened: crate::settings::unix_now(),
+    }
+}
+
+/// The active path, and the selected key on it.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Selection {
+    pub path: usize,
+    pub key: Option<usize>,
+}
+
+impl Selection {
+    /// Keep the indices valid after the document changed under them.
+    pub fn clamp(&mut self, doc: &Document) {
+        self.path = self.path.min(doc.paths.len().saturating_sub(1));
+        let keys = doc.paths.get(self.path).map_or(0, |p| p.keys().len());
+        if self.key.is_some_and(|k| k >= keys) {
+            self.key = None;
+        }
+    }
+
+    pub fn active<'a>(&self, doc: &'a Document) -> Option<&'a CameraPath> {
+        doc.paths.get(self.path)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Notice {
+    Info(String),
+    Error(String),
+}
+
+/// Project file state (window title, unsaved mark, notices).
+#[derive(Resource, Debug, Default)]
+pub struct ProjectState {
+    /// The file the document was last opened from or saved to.
+    pub file: Option<PathBuf>,
+    /// The document as last opened or saved, for the unsaved-changes mark.
+    saved: Document,
+    pub message: Option<Notice>,
+    /// Playhead and free camera to put back once the project's demo has
+    /// loaded (project v2 `view`).
+    pub pending_view: Option<ViewState>,
+}
+
+impl ProjectState {
+    pub fn is_dirty(&self, doc: &Document) -> bool {
+        self.saved != *doc
+    }
+
+    pub fn info(&mut self, s: impl Into<String>) {
+        self.message = Some(Notice::Info(s.into()));
+    }
+
+    pub fn error(&mut self, s: impl Into<String>) {
+        self.message = Some(Notice::Error(s.into()));
+    }
+
+    fn opened(&mut self, file: Option<PathBuf>, doc: &Document) {
+        self.file = file;
+        self.saved = doc.clone();
+    }
+}
+
+/// Why the path camera is or isn't showing, for the UI.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
+pub enum PathPreview {
+    /// The free camera is wanted.
+    #[default]
+    Off,
+    NoDemo,
+    NoPath,
+    /// Not enough keys for the path's interpolators (HLAE `CanEval`).
+    NeedsKeys {
+        have: usize,
+        need: usize,
+    },
+    /// The playhead is outside the path and `hold` is off.
+    OutsideRange,
+    Showing,
+}
+
+/// A keyframe being dragged in the viewport.
+#[derive(Resource, Default, Debug)]
+pub struct KeyDrag(Option<Drag>);
+
+#[derive(Debug, Clone, Copy)]
+struct Drag {
+    path: usize,
+    key: usize,
+    /// Plane the key moves in (renderer space).
+    point: Vec3,
+    normal: Vec3,
+    /// Key position minus the grab point, so the key doesn't jump.
+    offset: Vec3,
+}
+
+// ---------------------------------------------------------------------------
+// Pure edits (unit tested).
+
+/// A name like "Path 3" not used by any path yet.
+pub fn unique_path_name(doc: &Document) -> String {
+    (1..)
+        .map(|n| format!("Path {n}"))
+        .find(|name| doc.paths.iter().all(|p| &p.name != name))
+        .expect("unbounded")
+}
+
+/// Add an empty path and make it active.
+pub fn new_path(doc: &mut Document, sel: &mut Selection) {
+    doc.paths.push(CameraPath::new(unique_path_name(doc)));
+    *sel = Selection {
+        path: doc.paths.len() - 1,
+        key: None,
+    };
+}
+
+/// Add (or replace, on the same tick) a key on the active path, creating
+/// the first path if there is none. Returns true if a key was replaced.
+pub fn add_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool {
+    if doc.paths.is_empty() {
+        new_path(doc, sel);
+    }
+    sel.clamp(doc);
+    let path = &mut doc.paths[sel.path];
+    let replaced = path.keys().iter().any(|k| k.tick == key.tick);
+    sel.key = Some(path.insert(key));
+    replaced
+}
+
+/// Remove the selected key. Returns false if nothing was selected.
+pub fn delete_selected(doc: &mut Document, sel: &mut Selection) -> bool {
+    let Some(k) = sel.key else {
+        return false;
+    };
+    let Some(path) = doc.paths.get_mut(sel.path) else {
+        return false;
+    };
+    if k >= path.keys().len() {
+        return false;
+    }
+    path.remove(k);
+    sel.key = None;
+    true
+}
+
+/// Remove the active path.
+pub fn delete_path(doc: &mut Document, sel: &mut Selection) {
+    if sel.path < doc.paths.len() {
+        doc.paths.remove(sel.path);
+    }
+    sel.key = None;
+    sel.clamp(doc);
+}
+
+/// Change one key, keeping the path sorted and following the key with the
+/// selection. False (nothing changed) when its new tick is taken.
+pub fn edit_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool {
+    let (Some(path), Some(i)) = (doc.paths.get_mut(sel.path), sel.key) else {
+        return false;
+    };
+    match path.replace(i, key) {
+        Some(j) => {
+            sel.key = Some(j);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Where a ray meets a plane, in front of the ray's origin.
+pub fn ray_plane(origin: Vec3, dir: Vec3, point: Vec3, normal: Vec3) -> Option<Vec3> {
+    let denom = normal.dot(dir);
+    if denom.abs() < 1e-6 {
+        return None;
+    }
+    let t = normal.dot(point - origin) / denom;
+    (t > 0.0).then(|| origin + dir * t)
+}
+
+/// The pose a new key takes: the path camera's if it is showing, else the
+/// free camera's (no roll).
+pub fn current_pose(view: &PathView, cam: &FlyCam) -> CamPose {
+    view.pose.unwrap_or_else(|| {
+        let key = CameraKey::from_euler(Tick::new(0.0), cam.pos, cam.angles(), cam.fov);
+        CamPose {
+            pos: key.pos,
+            rot: key.rot,
+            fov: key.fov,
+        }
+    })
+}
+
+/// A key at `tick` with `pose`.
+pub fn key_at(tick: Tick, pose: CamPose) -> CameraKey {
+    CameraKey {
+        tick,
+        pos: pose.pos,
+        rot: pose.rot,
+        fov: pose.fov,
+    }
+}
+
+/// The free camera's angles for a key (roll can't be shown by the free
+/// camera, so it is dropped).
+pub fn free_camera_angles(key: &CameraKey) -> QEulerAngles {
+    let a = key.rot.to_euler();
+    QEulerAngles { roll: 0.0, ..a }
+}
+
+/// Fewest keys the path's interpolators need (HLAE `CanEval`).
+pub fn keys_needed(path: &CameraPath) -> usize {
+    path.position_interp
+        .min_keys()
+        .max(path.rotation_interp.min_keys())
+        .max(path.fov_interp.min_keys())
+}
+
+/// The Path card's one-switch view of a path's three interpolators.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Smoothing {
+    /// HLAE `linear` position and FOV, `sLinear` rotation (2 keys).
+    Linear,
+    /// HLAE `cubic` position and FOV, `sCubic` rotation (4 keys, HLAE's
+    /// default).
+    Cubic,
+    /// Anything else, set per channel under Advanced.
+    Custom,
+}
+
+impl Smoothing {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Linear => "Linear",
+            Self::Cubic => "Cubic",
+            Self::Custom => "Custom",
+        }
+    }
+}
+
+/// Which [`Smoothing`] a path's interpolators amount to.
+pub fn smoothing(path: &CameraPath) -> Smoothing {
+    use DoubleInterp as D;
+    use QuatInterp as Q;
+    match (path.position_interp, path.rotation_interp, path.fov_interp) {
+        (D::Linear, Q::SLinear, D::Linear) => Smoothing::Linear,
+        (D::Cubic, Q::SCubic, D::Cubic) => Smoothing::Cubic,
+        _ => Smoothing::Custom,
+    }
+}
+
+/// Set all three interpolators at once. `Custom` leaves them as they are.
+pub fn set_smoothing(path: &mut CameraPath, s: Smoothing) {
+    let (pos, rot) = match s {
+        Smoothing::Linear => (DoubleInterp::Linear, QuatInterp::SLinear),
+        Smoothing::Cubic => (DoubleInterp::Cubic, QuatInterp::SCubic),
+        Smoothing::Custom => return,
+    };
+    path.position_interp = pos;
+    path.rotation_interp = rot;
+    path.fov_interp = pos;
+}
+
+/// The key before (or after, with `forward`) `tick` on `path`: the
+/// transport's key navigator. Keys on the playhead's own (rounded) tick
+/// don't count, so pressing it again moves on.
+pub fn neighbour_key(path: &CameraPath, tick: Tick, forward: bool) -> Option<usize> {
+    let here = tick.round();
+    let keys = path.keys();
+    if forward {
+        keys.iter().position(|k| k.tick.round() > here)
+    } else {
+        keys.iter().rposition(|k| k.tick.round() < here)
+    }
+}
+
+/// Status of the path camera for `tick`.
+pub fn preview_status(
+    path: Option<&CameraPath>,
+    eval: Option<&PathEvaluator>,
+    tick: Tick,
+) -> PathPreview {
+    let Some(path) = path else {
+        return PathPreview::NoPath;
+    };
+    if !path.can_eval() {
+        return PathPreview::NeedsKeys {
+            have: path.keys().len(),
+            need: keys_needed(path),
+        };
+    }
+    match eval.and_then(|e| e.eval_tick(tick)) {
+        Some(_) => PathPreview::Showing,
+        None => PathPreview::OutsideRange,
+    }
+}
+
+/// The view saved with a project (project v2 `view`).
+pub fn view_state(tick: Tick, cam: &FlyCam, view: &PathView, sel: &Selection) -> ViewState {
+    ViewState {
+        tick: Some(tick.0),
+        camera: Some(FreeCamera {
+            pos: cam.pos,
+            pitch: cam.pitch,
+            yaw: cam.yaw,
+            fov: cam.fov,
+            speed: cam.speed,
+        }),
+        path_camera: view.wanted,
+        path: sel.path,
+        key: sel.key,
+    }
+}
+
+/// The view to restore for a project: its saved view, or for a version 1
+/// file (no view) the first key of the first path.
+pub fn view_to_restore(saved: Option<&ViewState>, doc: &Document) -> ViewState {
+    saved.cloned().unwrap_or_else(|| ViewState {
+        tick: first_key_tick(doc).map(|t| t.0),
+        ..ViewState::default()
+    })
+}
+
+/// Put back the saved selection and Free/Path choice (clamped to the
+/// document).
+pub fn apply_selection(v: &ViewState, doc: &Document, sel: &mut Selection, view: &mut PathView) {
+    *sel = Selection {
+        path: v.path,
+        key: v.key,
+    };
+    sel.clamp(doc);
+    view.wanted = v.path_camera;
+    view.next = CameraMove::Cut;
+}
+
+/// Put back the saved playhead (clamped to the demo) and free camera.
+pub fn apply_pose(
+    v: &ViewState,
+    range: Option<(Tick, Tick)>,
+    playback: &mut Playback,
+    cam: &mut FlyCam,
+) {
+    if let (Some(t), Some((lo, hi))) = (v.tick, range) {
+        playback.tick = Tick::new(t).clamp(lo, hi);
+        playback.playing = false;
+    }
+    if let Some(c) = v.camera {
+        cam.pos = c.pos;
+        cam.pitch = c.pitch;
+        cam.yaw = c.yaw;
+        cam.fov = c.fov;
+        cam.speed = c.speed;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Systems.
+
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+fn load_startup_project(
+    mut startup: ResMut<StartupProject>,
+    cfg: Res<AppConfig>,
+    mut doc: ResMut<Document>,
+    mut history: ResMut<History>,
+    mut state: ResMut<ProjectState>,
+    mut view: ResMut<PathView>,
+    mut sel: ResMut<Selection>,
+    mut events: MessageWriter<ProjectEvent>,
+) {
+    view.wanted = cfg.0.path_camera;
+    view.next = CameraMove::Cut;
+    let Some(project) = startup.0.take() else {
+        return;
+    };
+    doc.paths = project.paths;
+    doc.render = project.render.clone();
+    history.reset(&doc);
+    state.opened(cfg.0.project.clone(), &doc);
+    // The command line wins over the saved view.
+    let mut v = view_to_restore(project.view.as_ref(), &doc);
+    v.path_camera |= cfg.0.path_camera;
+    if cfg.0.start_tick.is_some() {
+        v.tick = None;
+    }
+    apply_selection(&v, &doc, &mut sel, &mut view);
+    state.pending_view = Some(v);
+    if let Some(f) = &cfg.0.project {
+        state.info(format!("Opened {}", short_name(f)));
+        events.write(ProjectEvent::Opened(recent_entry(
+            f,
+            project.map.as_deref(),
+            doc.paths.len(),
+        )));
+    }
+}
+
+fn first_key_tick(doc: &Document) -> Option<Tick> {
+    doc.paths.first()?.tick_range().map(|r| r.0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_project(
+    mut requests: MessageReader<OpenProject>,
+    mut cfg: ResMut<AppConfig>,
+    demo_status: Res<DemoStatus>,
+    demo: Option<Res<DemoTimeline>>,
+    mut doc: ResMut<Document>,
+    mut history: ResMut<History>,
+    mut sel: ResMut<Selection>,
+    mut state: ResMut<ProjectState>,
+    mut playback: ResMut<Playback>,
+    mut cam: Single<&mut FlyCam>,
+    mut view: ResMut<PathView>,
+    mut open_demo: MessageWriter<OpenDemo>,
+    mut events: MessageWriter<ProjectEvent>,
+) {
+    let Some(OpenProject(file)) = requests.read().last().cloned() else {
+        return;
+    };
+    if demo_status.is_loading() {
+        state.error("Wait for the demo to finish loading, then open the project.");
+        return;
+    }
+    let file = with_extension(&file);
+    let project = match ProjectFile::read(&file) {
+        Ok(p) => p,
+        Err(e) => {
+            state.error(format!("{e:#}"));
+            return;
+        }
+    };
+    doc.paths = project.paths;
+    doc.render = project.render.clone();
+    history.reset(&doc);
+    let v = view_to_restore(project.view.as_ref(), &doc);
+    apply_selection(&v, &doc, &mut sel, &mut view);
+    state.opened(Some(file.clone()), &doc);
+    let mut note = String::new();
+
+    let mut reload = false;
+    if let Some(map) = &project.map {
+        if cfg.0.map_relative(map).is_some() {
+            reload |= cfg.0.map.as_ref() != Some(map);
+            cfg.0.map = Some(map.clone());
+        } else {
+            note = format!(
+                " Its map ({}) is outside the folder this session loads maps from; \
+                 restart with --project to load it.",
+                map.display()
+            );
+        }
+    }
+    let current = current_demo(&demo_status, &cfg.0);
+    if let Some(d) = &project.demo {
+        reload |= current.as_ref() != Some(d);
+        cfg.0.demo = Some(d.clone());
+    }
+    match (&cfg.0.demo, reload || demo.is_none()) {
+        (Some(d), true) => {
+            state.pending_view = Some(v);
+            open_demo.write(OpenDemo(d.clone()));
+        }
+        _ => {
+            let range = demo.as_ref().and_then(|d| d.0.tick_range());
+            apply_pose(&v, range, &mut playback, &mut cam);
+        }
+    }
+    state.info(format!("Opened {}.{note}", short_name(&file)));
+    events.write(ProjectEvent::Opened(recent_entry(
+        &file,
+        project.map.as_deref(),
+        doc.paths.len(),
+    )));
+}
+
+fn new_project(
+    mut requests: MessageReader<NewProject>,
+    mut doc: ResMut<Document>,
+    mut history: ResMut<History>,
+    mut sel: ResMut<Selection>,
+    mut state: ResMut<ProjectState>,
+) {
+    if requests.read().last().is_none() {
+        return;
+    }
+    *doc = Document::default();
+    history.reset(&doc);
+    *sel = Selection::default();
+    state.opened(None, &doc);
+    state.info("New project.");
+}
+
+/// The demo the session is showing or loading.
+fn current_demo(status: &DemoStatus, cfg: &crate::config::Config) -> Option<PathBuf> {
+    match status {
+        DemoStatus::Loading { path, .. }
+        | DemoStatus::Ready { path, .. }
+        | DemoStatus::Failed { path, .. } => Some(path.clone()),
+        DemoStatus::NoDemo => cfg.demo.clone(),
+    }
+}
+
+fn absolute(p: &Path) -> PathBuf {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
+}
+
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+fn save_project(
+    mut requests: MessageReader<SaveProject>,
+    cfg: Res<AppConfig>,
+    demo_status: Res<DemoStatus>,
+    map: Res<MapStatus>,
+    doc: Res<Document>,
+    playback: Res<Playback>,
+    cam: Single<&FlyCam>,
+    view: Res<PathView>,
+    sel: Res<Selection>,
+    mut state: ResMut<ProjectState>,
+    mut events: MessageWriter<ProjectEvent>,
+) {
+    let Some(SaveProject(file)) = requests.read().last().cloned() else {
+        return;
+    };
+    let file = with_extension(&file);
+    let demo = current_demo(&demo_status, &cfg.0).map(|p| absolute(&p));
+    let map_file = match &*map {
+        MapStatus::Loading { path, .. }
+        | MapStatus::Loaded { path }
+        | MapStatus::Failed { path, .. } => cfg.0.map_root.as_ref().map(|root| root.join(path)),
+        _ => None,
+    }
+    .or_else(|| cfg.0.map.clone())
+    .map(|p| absolute(&p));
+    let entry = recent_entry(&file, map_file.as_deref(), doc.paths.len());
+    let mut project = ProjectFile::new(demo, map_file, doc.paths.clone());
+    project.render = doc.render.clone();
+    project.view = Some(view_state(playback.tick, &cam, &view, &sel));
+    match project.write(&file) {
+        Ok(()) => {
+            state.opened(Some(file.clone()), &doc);
+            state.info(format!("Saved {}", short_name(&file)));
+            events.write(ProjectEvent::Saved(entry));
+        }
+        Err(e) => {
+            state.error(format!("{e:#}"));
+            events.write(ProjectEvent::SaveFailed);
+        }
+    }
+}
+
+/// Put back the project's saved playhead and camera once its demo has
+/// loaded (after the demo was framed, so a saved camera wins).
+fn jump_on_demo_load(
+    demo: Res<DemoTimeline>,
+    mut state: ResMut<ProjectState>,
+    mut playback: ResMut<Playback>,
+    mut cam: Single<&mut FlyCam>,
+) {
+    let Some(v) = state.pending_view.take() else {
+        return;
+    };
+    apply_pose(&v, demo.0.tick_range(), &mut playback, &mut cam);
+}
+
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+fn hotkeys(
+    keys: Res<ButtonInput<KeyCode>>,
+    wants: Res<EguiWantsInput>,
+    mut invoked: MessageReader<Invoke>,
+    bindings: Res<Bindings>,
+    demo: Option<Res<DemoTimeline>>,
+    playback: Res<Playback>,
+    cam: Single<&FlyCam>,
+    mut view: ResMut<PathView>,
+    mut doc: ResMut<Document>,
+    mut history: ResMut<History>,
+    mut sel: ResMut<Selection>,
+    mut state: ResMut<ProjectState>,
+) {
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let mut actions = if wants.wants_any_keyboard_input() {
+        Vec::new()
+    } else {
+        bindings.fired(|k| keys.just_pressed(k), shift, ctrl)
+    };
+    actions.extend(invoked.read().map(|i| i.0));
+    for action in actions {
+        match action {
+            Action::AddKeyframe => {
+                if demo.is_none() {
+                    state.error("Open a demo before adding keyframes.");
+                    continue;
+                }
+                let tick = Tick::from_int(playback.tick.round());
+                let key = key_at(tick, current_pose(&view, &cam));
+                let replaced = add_key(&mut doc, &mut sel, key);
+                let verb = if replaced { "Replaced" } else { "Added" };
+                state.info(format!("{verb} a keyframe at tick {}.", tick.round()));
+            }
+            Action::DeleteKeyframe => {
+                delete_selected(&mut doc, &mut sel);
+            }
+            Action::ToggleCamera => view.wanted = !view.wanted,
+            Action::Undo => {
+                history.undo(&mut doc);
+                sel.clamp(&doc);
+            }
+            Action::Redo => {
+                history.redo(&mut doc);
+                sel.clamp(&doc);
+            }
+            // File actions: crate::files.
+            Action::Save
+            | Action::SaveAs
+            | Action::NewProject
+            | Action::OpenProject
+            | Action::OpenDemo
+            | Action::Settings
+            | Action::PlayPause
+            | Action::TickBack
+            | Action::TickForward
+            | Action::SecondBack
+            | Action::SecondForward
+            | Action::PrevRound
+            | Action::NextRound
+            | Action::DebugOverlay => {}
+        }
+    }
+}
+
+/// Pixels within which a click picks a key.
+const PICK_RADIUS: f32 = 14.0;
+
+/// Left-click a keyframe gizmo to select it; drag to move it on the plane
+/// facing the camera (hold Alt to move it horizontally instead).
+#[allow(clippy::too_many_arguments)]
+fn pick_and_drag(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    egui: Res<EguiWantsInput>,
+    rect: Res<ViewportRect>,
+    view: Res<PathView>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform), With<ViewportCamera>>,
+    gizmo: Res<KeyGizmo>,
+    mut drag: ResMut<KeyDrag>,
+    mut doc: ResMut<Document>,
+    mut sel: ResMut<Selection>,
+) {
+    // A drag on the aiming gizmo's handles is the gizmo's.
+    if gizmo.grabbing() {
+        drag.0 = None;
+        return;
+    }
+    let (camera, gt) = *camera;
+    let cursor = window.cursor_position();
+    if !buttons.pressed(MouseButton::Left) {
+        drag.0 = None;
+    }
+
+    if let (Some(d), Some(c)) = (drag.0, cursor) {
+        let Ok(ray) = camera.viewport_to_world(gt, c) else {
+            return;
+        };
+        let Some(hit) = ray_plane(ray.origin, *ray.direction, d.point, d.normal) else {
+            return;
+        };
+        let w = hit + d.offset;
+        let pos = coords::world_to_source([f64::from(w.x), f64::from(w.y), f64::from(w.z)]);
+        if let Some(key) = doc
+            .paths
+            .get(d.path)
+            .and_then(|p| p.keys().get(d.key))
+            .copied()
+            && key.pos != pos
+        {
+            doc.paths[d.path].replace(d.key, CameraKey { pos, ..key });
+        }
+        return;
+    }
+
+    if !buttons.just_pressed(MouseButton::Left) || view.pose.is_some() {
+        return;
+    }
+    let Some(c) = cursor else {
+        return;
+    };
+    if !rect.contains(c)
+        || egui.is_pointer_over_area()
+        || egui.is_using_pointer()
+        || egui.is_popup_open()
+    {
+        return;
+    }
+
+    let mut best: Option<(f32, usize, usize, Vec3)> = None;
+    for (pi, path) in doc.paths.iter().enumerate() {
+        for (ki, key) in path.keys().iter().enumerate() {
+            let w = world_pos(key.pos);
+            let Ok(p) = camera.world_to_viewport(gt, w) else {
+                continue;
+            };
+            let d = p.distance(c);
+            if d <= PICK_RADIUS && best.is_none_or(|b| d < b.0) {
+                best = Some((d, pi, ki, w));
+            }
+        }
+    }
+    let Some((_, path, key, w)) = best else {
+        sel.key = None;
+        return;
+    };
+    *sel = Selection {
+        path,
+        key: Some(key),
+    };
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    let normal = if alt {
+        let [x, y, z] = coords::source_dir_to_world([0.0, 0.0, 1.0]);
+        Vec3::new(x as f32, y as f32, z as f32)
+    } else {
+        *gt.forward()
+    };
+    let Ok(ray) = camera.viewport_to_world(gt, c) else {
+        return;
+    };
+    // An edge-on plane gives no hit: the key is selected but can't move.
+    let Some(grab) = ray_plane(ray.origin, *ray.direction, w, normal) else {
+        return;
+    };
+    drag.0 = Some(Drag {
+        path,
+        key,
+        point: w,
+        normal,
+        offset: w - grab,
+    });
+}
+
+/// Turn finished edits into an undo step: once no mouse button is held and
+/// no text field has focus, any change since the last step is committed.
+fn settle_history(
+    buttons: Res<ButtonInput<MouseButton>>,
+    egui: Res<EguiWantsInput>,
+    doc: Res<Document>,
+    mut history: ResMut<History>,
+    mut sel: ResMut<Selection>,
+) {
+    sel.clamp(&doc);
+    if buttons.get_pressed().next().is_some() || egui.wants_any_keyboard_input() {
+        return;
+    }
+    history.commit(&doc);
+}
+
+/// Cached evaluator for the active path.
+#[derive(Default)]
+struct EvalCache {
+    path: Option<CameraPath>,
+    rate: Option<TickRate>,
+    eval: Option<PathEvaluator>,
+}
+
+fn update_path_view(
+    demo: Option<Res<DemoTimeline>>,
+    doc: Res<Document>,
+    sel: Res<Selection>,
+    playback: Res<Playback>,
+    mut cache: Local<EvalCache>,
+    mut view: ResMut<PathView>,
+    mut preview: ResMut<PathPreview>,
+) {
+    let (status, pose) = match (&demo, view.wanted) {
+        (_, false) => (PathPreview::Off, None),
+        (None, true) => (PathPreview::NoDemo, None),
+        (Some(demo), true) => {
+            let rate = demo.0.tick_rate();
+            let path = sel.active(&doc);
+            if cache.path.as_ref() != path || cache.rate != Some(rate) {
+                cache.path = path.cloned();
+                cache.rate = Some(rate);
+                cache.eval = path.and_then(|p| p.evaluator(rate));
+            }
+            let status = preview_status(path, cache.eval.as_ref(), playback.tick);
+            let pose = cache.eval.as_ref().and_then(|e| e.eval_tick(playback.tick));
+            (status, pose)
+        }
+    };
+    if *preview != status {
+        *preview = status;
+    }
+    if view.pose != pose {
+        view.pose = pose;
+    }
+    let aspect = doc.render.aspect();
+    if view.aspect != aspect {
+        view.aspect = aspect;
+    }
+}
+
+/// A file's name for messages; the full path is in the window title.
+fn short_name(p: &Path) -> String {
+    p.file_name().map_or_else(
+        || p.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(tick: i32, x: f64) -> CameraKey {
+        CameraKey::from_euler(
+            Tick::from_int(tick),
+            [x, 0.0, 0.0],
+            QEulerAngles::default(),
+            90.0,
+        )
+    }
+
+    #[test]
+    fn smoothing_reads_and_sets_all_three_interpolators() {
+        let mut p = CameraPath::new("p");
+        assert_eq!(smoothing(&p), Smoothing::Cubic, "HLAE's default");
+        set_smoothing(&mut p, Smoothing::Linear);
+        assert_eq!(p.position_interp, DoubleInterp::Linear);
+        assert_eq!(p.rotation_interp, QuatInterp::SLinear);
+        assert_eq!(p.fov_interp, DoubleInterp::Linear);
+        assert_eq!(smoothing(&p), Smoothing::Linear);
+        assert_eq!(keys_needed(&p), 2);
+        p.fov_interp = DoubleInterp::Cubic;
+        assert_eq!(smoothing(&p), Smoothing::Custom);
+        set_smoothing(&mut p, Smoothing::Custom);
+        assert_eq!(p.fov_interp, DoubleInterp::Cubic, "Custom changes nothing");
+        set_smoothing(&mut p, Smoothing::Cubic);
+        assert_eq!(smoothing(&p), Smoothing::Cubic);
+        assert_eq!(keys_needed(&p), 4);
+    }
+
+    #[test]
+    fn neighbour_key_skips_the_playhead_tick() {
+        let mut doc = Document::default();
+        let mut sel = Selection::default();
+        for t in [100, 200, 300] {
+            add_key(&mut doc, &mut sel, key(t, 0.0));
+        }
+        let p = &doc.paths[0];
+        assert_eq!(neighbour_key(p, Tick::from_int(50), false), None);
+        assert_eq!(neighbour_key(p, Tick::from_int(50), true), Some(0));
+        assert_eq!(neighbour_key(p, Tick::from_int(200), true), Some(2));
+        assert_eq!(neighbour_key(p, Tick::from_int(200), false), Some(0));
+        assert_eq!(neighbour_key(p, Tick::new(200.3), false), Some(0));
+        assert_eq!(neighbour_key(p, Tick::from_int(250), false), Some(1));
+        assert_eq!(neighbour_key(p, Tick::from_int(300), true), None);
+    }
+
+    #[test]
+    fn first_key_creates_a_path_and_selects_the_key() {
+        let mut doc = Document::default();
+        let mut sel = Selection::default();
+        assert!(!add_key(&mut doc, &mut sel, key(100, 1.0)));
+        assert_eq!(doc.paths.len(), 1);
+        assert_eq!(doc.paths[0].name, "Path 1");
+        assert_eq!(sel.key, Some(0));
+        // Earlier tick: inserted before, selection follows it.
+        add_key(&mut doc, &mut sel, key(50, 2.0));
+        assert_eq!(sel.key, Some(0));
+        assert_eq!(doc.paths[0].keys()[1].tick, Tick::from_int(100));
+        // Same tick replaces.
+        assert!(add_key(&mut doc, &mut sel, key(100, 3.0)));
+        assert_eq!(doc.paths[0].keys().len(), 2);
+        assert_eq!(doc.paths[0].keys()[1].pos[0], 3.0);
+    }
+
+    #[test]
+    fn delete_and_new_paths() {
+        let mut doc = Document::default();
+        let mut sel = Selection::default();
+        assert!(!delete_selected(&mut doc, &mut sel));
+        add_key(&mut doc, &mut sel, key(1, 0.0));
+        assert!(delete_selected(&mut doc, &mut sel));
+        assert!(doc.paths[0].keys().is_empty());
+        assert_eq!(sel.key, None);
+
+        new_path(&mut doc, &mut sel);
+        assert_eq!(doc.paths[1].name, "Path 2");
+        assert_eq!(sel.path, 1);
+        doc.paths[0].name = "Path 3".into();
+        sel.path = 0;
+        delete_path(&mut doc, &mut sel);
+        assert_eq!(doc.paths.len(), 1);
+        assert_eq!(unique_path_name(&doc), "Path 1");
+        delete_path(&mut doc, &mut sel);
+        assert!(doc.paths.is_empty());
+        assert_eq!(sel, Selection::default());
+    }
+
+    #[test]
+    fn edit_key_follows_and_refuses_collisions() {
+        let mut doc = Document::default();
+        let mut sel = Selection::default();
+        for t in [0, 64, 128] {
+            add_key(&mut doc, &mut sel, key(t, 0.0));
+        }
+        sel.key = Some(0);
+        assert!(edit_key(&mut doc, &mut sel, key(200, 0.0)));
+        assert_eq!(sel.key, Some(2));
+        assert!(!edit_key(&mut doc, &mut sel, key(64, 0.0)));
+        assert_eq!(doc.paths[0].keys()[2].tick, Tick::from_int(200));
+    }
+
+    #[test]
+    fn selection_clamps() {
+        let mut doc = Document::default();
+        let mut sel = Selection {
+            path: 3,
+            key: Some(5),
+        };
+        sel.clamp(&doc);
+        assert_eq!(sel, Selection::default());
+        add_key(&mut doc, &mut sel, key(0, 0.0));
+        sel.key = Some(1);
+        sel.clamp(&doc);
+        assert_eq!(sel.key, None);
+    }
+
+    #[test]
+    fn ray_meets_plane_only_in_front() {
+        let hit = ray_plane(Vec3::ZERO, Vec3::NEG_Z, Vec3::new(0.0, 0.0, -10.0), Vec3::Z);
+        assert_eq!(hit, Some(Vec3::new(0.0, 0.0, -10.0)));
+        assert_eq!(
+            ray_plane(Vec3::ZERO, Vec3::Z, Vec3::new(0.0, 0.0, -10.0), Vec3::Z),
+            None
+        );
+        assert_eq!(
+            ray_plane(Vec3::ZERO, Vec3::X, Vec3::new(0.0, 0.0, -10.0), Vec3::Z),
+            None
+        );
+    }
+
+    #[test]
+    fn preview_status_explains_itself() {
+        let rate = TickRate::CS2_DEMO;
+        assert_eq!(
+            preview_status(None, None, Tick::new(0.0)),
+            PathPreview::NoPath
+        );
+        let mut p = CameraPath::new("a");
+        for t in [0, 64] {
+            p.insert(key(t, 0.0));
+        }
+        assert_eq!(
+            preview_status(Some(&p), None, Tick::new(0.0)),
+            PathPreview::NeedsKeys { have: 2, need: 4 }
+        );
+        p.position_interp = DoubleInterp::Linear;
+        p.rotation_interp = QuatInterp::SLinear;
+        p.fov_interp = DoubleInterp::Linear;
+        let e = p.evaluator(rate);
+        assert_eq!(
+            preview_status(Some(&p), e.as_ref(), Tick::new(32.0)),
+            PathPreview::Showing
+        );
+        assert_eq!(
+            preview_status(Some(&p), e.as_ref(), Tick::new(65.0)),
+            PathPreview::OutsideRange
+        );
+    }
+
+    #[test]
+    fn recent_entry_names_the_map_by_its_stem() {
+        let e = recent_entry(
+            Path::new(r"C:\p\shots.sightline"),
+            Some(Path::new(r"C:\maps\de_inferno.glb")),
+            3,
+        );
+        assert_eq!(e.map.as_deref(), Some("de_inferno"));
+        assert_eq!(e.paths, 3);
+        assert_eq!(e.name(), "shots");
+    }
+
+    #[test]
+    fn free_camera_drops_roll() {
+        let k = CameraKey::from_euler(
+            Tick::new(0.0),
+            [0.0; 3],
+            QEulerAngles {
+                pitch: 10.0,
+                yaw: 20.0,
+                roll: 30.0,
+            },
+            90.0,
+        );
+        let a = free_camera_angles(&k);
+        assert!((a.pitch - 10.0).abs() < 1e-9 && (a.yaw - 20.0).abs() < 1e-9);
+        assert_eq!(a.roll, 0.0);
+    }
+
+    #[test]
+    fn saved_view_round_trips_and_v1_falls_back_to_first_key() {
+        let mut doc = Document::default();
+        let mut sel = Selection::default();
+        add_key(&mut doc, &mut sel, key(100, 0.0));
+        add_key(&mut doc, &mut sel, key(200, 1.0));
+
+        // Version 1 file: no view, so the playhead goes to the first key.
+        let v1 = view_to_restore(None, &doc);
+        assert_eq!(v1.tick, Some(100.0));
+        assert!(v1.camera.is_none());
+
+        let cam = FlyCam {
+            pos: [1.0, 2.0, 3.0],
+            pitch: 10.0,
+            yaw: -20.0,
+            fov: 70.0,
+            speed: 900.0,
+        };
+        let view = PathView {
+            wanted: true,
+            ..default()
+        };
+        let saved = view_state(
+            Tick::new(150.0),
+            &cam,
+            &view,
+            &Selection {
+                path: 0,
+                key: Some(1),
+            },
+        );
+
+        let mut playback = Playback::default();
+        let mut cam2 = FlyCam::default();
+        let mut view2 = PathView::default();
+        let mut sel2 = Selection::default();
+        apply_selection(&saved, &doc, &mut sel2, &mut view2);
+        apply_pose(
+            &saved,
+            Some((Tick::new(0.0), Tick::new(1000.0))),
+            &mut playback,
+            &mut cam2,
+        );
+        assert_eq!(playback.tick, Tick::new(150.0));
+        assert_eq!(cam2.pos, cam.pos);
+        assert_eq!(
+            (cam2.pitch, cam2.yaw, cam2.fov, cam2.speed),
+            (10.0, -20.0, 70.0, 900.0)
+        );
+        assert!(view2.wanted);
+        assert_eq!(
+            sel2,
+            Selection {
+                path: 0,
+                key: Some(1)
+            }
+        );
+
+        // Clamped to the demo and to the document.
+        let far = ViewState {
+            tick: Some(5000.0),
+            path: 7,
+            key: Some(9),
+            ..ViewState::default()
+        };
+        apply_selection(&far, &doc, &mut sel2, &mut view2);
+        apply_pose(
+            &far,
+            Some((Tick::new(0.0), Tick::new(1000.0))),
+            &mut playback,
+            &mut cam2,
+        );
+        assert_eq!(playback.tick, Tick::new(1000.0));
+        assert_eq!(sel2, Selection { path: 0, key: None });
+    }
+}

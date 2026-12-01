@@ -1,0 +1,440 @@
+//! The Settings window (Phase 5): File > Settings, Ctrl+, or the start
+//! screen. Four pages, all saved to the user's settings file
+//! (`settings::UserSettingsFile`, `%APPDATA%\Sightline\settings.ron`):
+//!
+//! - Paths: HLAE, Steam, cs2.exe, Source2Viewer-CLI, map folder and render
+//!   folder, each with Browse and Clear. The command line and
+//!   `sightline.local.ron` win over them (`Config::load`).
+//! - Render presets: rename and delete (they are saved from the Render tab).
+//! - Keys: rebind any action by pressing the new chord; unbind; reset all.
+//!   Movement keys are listed but not rebindable yet.
+//! - Interface: show the start screen at launch, the recording options
+//!   before each render, reduce motion, UI scale.
+
+use bevy::prelude::{App, ButtonInput, KeyCode, Plugin, Res, ResMut, Resource};
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
+use egui::{Id, RichText};
+
+use crate::bindings::{Action, Bindings, Chord, chord_label};
+use crate::demo::AppConfig;
+use crate::files::{AppCommand, PathSetting, PickFor};
+use crate::menu::{SettingsPage, Toasts, Windows};
+use crate::settings::UserSettingsFile;
+use crate::ui::{PASS, WARN};
+
+pub struct SettingsWindowPlugin;
+
+impl Plugin for SettingsWindowPlugin {
+    fn build(&self, app: &mut App) {
+        app.init_resource::<SettingsUi>()
+            .add_systems(EguiPrimaryContextPass, settings_window);
+    }
+}
+
+/// UI state that isn't saved.
+#[derive(Resource, Default)]
+struct SettingsUi {
+    /// The action waiting for a key press on the Keys page.
+    capturing: Option<Action>,
+    /// What a capture changed, shown under the list.
+    note: Option<String>,
+    /// Preset being renamed and its new name.
+    renaming: Option<(String, String)>,
+}
+
+/// Keys that are only modifiers: a chord needs a key with them.
+const MODIFIERS: [KeyCode; 6] = [
+    KeyCode::ShiftLeft,
+    KeyCode::ShiftRight,
+    KeyCode::ControlLeft,
+    KeyCode::ControlRight,
+    KeyCode::AltLeft,
+    KeyCode::AltRight,
+];
+
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+fn settings_window(
+    mut contexts: EguiContexts,
+    mut windows: ResMut<Windows>,
+    mut state: ResMut<SettingsUi>,
+    mut user: ResMut<UserSettingsFile>,
+    mut bindings: ResMut<Bindings>,
+    mut toasts: ResMut<Toasts>,
+    keys: Res<ButtonInput<KeyCode>>,
+    cfg: Res<AppConfig>,
+    mut commands: bevy::prelude::MessageWriter<AppCommand>,
+) -> bevy::prelude::Result {
+    if !windows.settings {
+        state.capturing = None;
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?.clone();
+    let mut save = false;
+
+    // A key press while capturing becomes the action's chord.
+    if let Some(action) = state.capturing {
+        let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+        if let Some(&key) = keys.get_just_pressed().find(|k| !MODIFIERS.contains(k)) {
+            state.capturing = None;
+            if key == KeyCode::Escape {
+                state.note = None;
+            } else {
+                let chord = Chord { key, shift, ctrl };
+                let lost = bindings.rebind(action, chord);
+                state.note = Some(if lost.is_empty() {
+                    format!("{} is now {}.", action.label(), chord_label(chord))
+                } else {
+                    format!(
+                        "{} is now {}; taken from {}.",
+                        action.label(),
+                        chord_label(chord),
+                        lost.iter()
+                            .map(|a| a.label())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                });
+                user.settings.keys = bindings.overrides();
+                save = true;
+            }
+        }
+    }
+
+    let mut open = true;
+    let mut open_hlae = false;
+    egui::Window::new("Settings")
+        .id(Id::new("settings_window"))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(true)
+        .default_size([680.0, 460.0])
+        .show(&ctx, |ui| {
+            if let Some(e) = &user.error {
+                ui.colored_label(WARN, format!("The settings file can't be saved: {e}"));
+                ui.separator();
+            }
+            ui.horizontal_top(|ui| {
+                ui.vertical(|ui| {
+                    ui.set_width(120.0);
+                    for (page, label) in [
+                        (SettingsPage::Paths, "Paths"),
+                        (SettingsPage::Presets, "Render presets"),
+                        (SettingsPage::Keys, "Keys"),
+                        (SettingsPage::Interface, "Interface"),
+                    ] {
+                        ui.selectable_value(&mut windows.settings_page, page, label);
+                    }
+                });
+                ui.separator();
+                ui.vertical(|ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| match windows.settings_page {
+                            SettingsPage::Paths => {
+                                paths_page(ui, &user, &cfg, &mut commands);
+                                ui.add_space(6.0);
+                                if ui.button("Install or update HLAE...").clicked() {
+                                    open_hlae = true;
+                                }
+                            }
+                            SettingsPage::Presets => {
+                                save |= presets_page(ui, &mut user, &mut state);
+                            }
+                            SettingsPage::Keys => {
+                                save |= keys_page(ui, &mut user, &mut bindings, &mut state);
+                            }
+                            SettingsPage::Interface => save |= interface_page(ui, &mut user),
+                        });
+                });
+            });
+        });
+    if !open {
+        windows.settings = false;
+    }
+    if open_hlae {
+        windows.open_hlae();
+    }
+    if save && let Err(e) = user.save() {
+        toasts.push(format!("Settings not saved: {e:#}"), true);
+    }
+    Ok(())
+}
+
+fn paths_page(
+    ui: &mut egui::Ui,
+    user: &UserSettingsFile,
+    cfg: &AppConfig,
+    commands: &mut bevy::prelude::MessageWriter<AppCommand>,
+) {
+    ui.weak("Used when the command line and sightline.local.ron don't give them.");
+    ui.add_space(6.0);
+    egui::Grid::new("paths")
+        .num_columns(4)
+        .spacing(egui::vec2(10.0, 6.0))
+        .show(ui, |ui| {
+            for s in PathSetting::ALL {
+                ui.label(s.label());
+                match s.get(&user.settings.paths) {
+                    Some(p) => {
+                        let ok = crate::files::exists_cached(p);
+                        ui.label(RichText::new(p.display().to_string()).monospace())
+                            .on_hover_text(p.display().to_string());
+                        ui.colored_label(
+                            if ok { PASS } else { WARN },
+                            if ok { "found" } else { "missing" },
+                        );
+                    }
+                    None => {
+                        let in_use = in_use(s, &cfg.0);
+                        ui.weak(in_use.as_ref().map_or_else(
+                            || "not set".to_owned(),
+                            |p| format!("in use: {}", p.display()),
+                        ));
+                        let ok = in_use.is_some_and(|p| crate::files::exists_cached(&p));
+                        ui.colored_label(
+                            if ok { PASS } else { WARN },
+                            if ok { "found" } else { "not found" },
+                        );
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Browse...").clicked() {
+                        commands.write(AppCommand::Pick(PickFor::Setting(s)));
+                    }
+                    if s.get(&user.settings.paths).is_some() && ui.small_button("Clear").clicked() {
+                        commands.write(AppCommand::SetPath(s, None));
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    ui.add_space(6.0);
+    ui.weak("A new map folder is used from the next start.");
+}
+
+/// What the app uses now for a path the settings leave unset.
+fn in_use(s: PathSetting, cfg: &crate::config::Config) -> Option<std::path::PathBuf> {
+    match s {
+        PathSetting::Hlae => Some(
+            cfg.installs
+                .hlae_dir
+                .clone()
+                .unwrap_or_else(|| sightline_hlae::launch::DEFAULT_HLAE_DIR.into()),
+        ),
+        PathSetting::Steam => cfg.installs.steam_dir.clone(),
+        PathSetting::Cs2 => cfg.installs.cs2_exe.clone(),
+        PathSetting::Source2Viewer => cli_in_use(cfg.source2viewer_cli.as_deref()),
+        PathSetting::Maps => cfg.map_root.clone().or_else(|| cfg.maps_dir.clone()),
+        PathSetting::Render => Some(cfg.render_dir.clone()),
+    }
+}
+
+/// The Source2Viewer-CLI `find_cli` picks, remembered for 2 s: it lists the
+/// tools folder, and the Paths page is drawn every frame.
+fn cli_in_use(set: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    use std::sync::{Mutex, PoisonError};
+    use std::time::{Duration, Instant};
+    type Memo = Option<(
+        Option<std::path::PathBuf>,
+        Instant,
+        Option<std::path::PathBuf>,
+    )>;
+    static MEMO: Mutex<Memo> = Mutex::new(None);
+    let mut memo = MEMO.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((key, at, found)) = memo.as_ref()
+        && key.as_deref() == set
+        && at.elapsed() < Duration::from_secs(2)
+    {
+        return found.clone();
+    }
+    let found =
+        crate::map_import::find_cli(set, crate::map_import::default_tools_dir().as_deref()).ok();
+    *memo = Some((set.map(Into::into), Instant::now(), found.clone()));
+    found
+}
+
+/// Returns whether to save.
+fn presets_page(ui: &mut egui::Ui, user: &mut UserSettingsFile, state: &mut SettingsUi) -> bool {
+    let presets = &mut user.settings.presets;
+    if presets.is_empty() {
+        ui.weak("No presets yet. Save one from the Render tab of the properties panel.");
+        return false;
+    }
+    let names: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
+    let mut delete = None;
+    let mut rename = None;
+    egui::Grid::new("presets")
+        .num_columns(3)
+        .spacing(egui::vec2(10.0, 6.0))
+        .show(ui, |ui| {
+            for p in presets.iter() {
+                match &mut state.renaming {
+                    Some((old, new)) if *old == p.name => {
+                        let r = ui.text_edit_singleline(new);
+                        let taken = names.iter().any(|n| n == new.trim() && *n != *old);
+                        let valid = !new.trim().is_empty() && !taken;
+                        ui.horizontal(|ui| {
+                            if ui.add_enabled(valid, egui::Button::new("Rename")).clicked()
+                                || (valid
+                                    && r.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                            {
+                                rename = Some((old.clone(), new.trim().to_owned()));
+                            }
+                            if ui.button("Cancel").clicked() {
+                                rename = Some((old.clone(), old.clone()));
+                            }
+                        });
+                        if taken {
+                            ui.colored_label(WARN, "name in use");
+                        } else {
+                            ui.label("");
+                        }
+                    }
+                    _ => {
+                        ui.label(&p.name);
+                        let s = &p.settings;
+                        ui.weak(format!("{}x{} at {} fps", s.width, s.height, s.fps));
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Rename").clicked() {
+                                state.renaming = Some((p.name.clone(), p.name.clone()));
+                            }
+                            if ui.small_button("Delete").clicked() {
+                                delete = Some(p.name.clone());
+                            }
+                        });
+                    }
+                }
+                ui.end_row();
+            }
+        });
+    let mut save = false;
+    if let Some((old, new)) = rename {
+        state.renaming = None;
+        if old != new
+            && let Some(p) = presets.iter_mut().find(|p| p.name == old)
+        {
+            p.name = new;
+            save = true;
+        }
+    }
+    if let Some(name) = delete {
+        save |= user.settings.remove(&name);
+    }
+    save
+}
+
+/// Returns whether to save.
+fn keys_page(
+    ui: &mut egui::Ui,
+    user: &mut UserSettingsFile,
+    bindings: &mut Bindings,
+    state: &mut SettingsUi,
+) -> bool {
+    let mut save = false;
+    let shadowed = bindings.shadowed();
+    egui::Grid::new("keys")
+        .num_columns(3)
+        .striped(true)
+        .spacing(egui::vec2(10.0, 4.0))
+        .show(ui, |ui| {
+            for action in Action::ALL {
+                ui.label(action.label());
+                if state.capturing == Some(action) {
+                    let r = ui.add(egui::Button::new(
+                        RichText::new("Press a key (Esc cancels)").color(WARN),
+                    ));
+                    // Hold keyboard focus so the app's hotkeys don't fire.
+                    ui.memory_mut(|m| m.request_focus(r.id));
+                } else {
+                    let label = bindings.chords_label(action);
+                    let text = if label.is_empty() {
+                        "-".to_owned()
+                    } else {
+                        label
+                    };
+                    let mut t = RichText::new(text).monospace();
+                    if shadowed.contains(&action) {
+                        t = t.color(WARN);
+                    }
+                    let r = ui.add(egui::Label::new(t));
+                    if shadowed.contains(&action) {
+                        r.on_hover_text("A movement key shadows this; it only works with Ctrl.");
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.small_button("Rebind").clicked() {
+                        state.capturing = Some(action);
+                        state.note = None;
+                    }
+                    if ui.small_button("Unbind").clicked() {
+                        bindings.unbind(action);
+                        user.settings.keys = bindings.overrides();
+                        save = true;
+                    }
+                });
+                ui.end_row();
+            }
+        });
+    ui.add_space(6.0);
+    if let Some(n) = &state.note {
+        ui.label(n);
+    }
+    let m = &bindings.movement;
+    ui.weak(format!(
+        "Fly: {} {} {} {}, up/down {} {}, faster {} (not rebindable yet)",
+        chord_label(Chord::key(m.forward)),
+        chord_label(Chord::key(m.left)),
+        chord_label(Chord::key(m.back)),
+        chord_label(Chord::key(m.right)),
+        chord_label(Chord::key(m.up)),
+        chord_label(Chord::key(m.down)),
+        chord_label(Chord::key(m.fast)),
+    ));
+    if ui.button("Reset all keys to defaults").clicked() {
+        *bindings = Bindings::default();
+        user.settings.keys = None;
+        state.capturing = None;
+        state.note = Some("Keys reset to the defaults.".into());
+        save = true;
+    }
+    save
+}
+
+/// Returns whether to save.
+fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
+    let mut save = ui
+        .checkbox(
+            &mut user.settings.show_start_screen,
+            "Show the start screen at launch",
+        )
+        .changed();
+    save |= ui
+        .checkbox(
+            &mut user.settings.ask_before_render,
+            "Show the recording options before every render",
+        )
+        .changed();
+    save |= ui
+        .checkbox(&mut user.settings.reduce_motion, "Reduce motion")
+        .on_hover_text(
+            "Turn off camera glides, slides, pulses and other animations.              Playback and renders are never animated either way.",
+        )
+        .changed();
+    ui.horizontal(|ui| {
+        ui.label("UI scale");
+        let r = ui.add(
+            egui::Slider::new(&mut user.settings.ui_scale, 0.75..=2.0)
+                .step_by(0.05)
+                .fixed_decimals(2),
+        );
+        // Save once the slider is let go, not on every frame of a drag.
+        save |= r.drag_stopped() || (r.changed() && !r.dragged());
+        if ui.button("Reset").clicked() {
+            user.settings.ui_scale = 1.0;
+            save = true;
+        }
+    });
+    save
+}

@@ -1,0 +1,19 @@
+[package]
+name = "sightline-hlae"
+version = "0.1.0"
+description = "Sightline HLAE integration: campath export, CS2 launch through HLAE, console scripts, render settings (Phase 3)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+sightline-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+ring.workspace = true
+
+[lints]
+workspace = true

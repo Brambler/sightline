@@ -1,0 +1,38 @@
+# Build, test, lint and format check on every push to main and every pull request.
+# Runs on GitHub's windows-2025 runner (Rust, WiX 3.14 and the Windows SDK
+# preinstalled).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  # The toolchain the checks were last run with locally, so clippy's lints match.
+  RUST_TOOLCHAIN: "1.99.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal -c clippy,rustfmt
+          rustup default $env:RUST_TOOLCHAIN
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --check
+      - run: cargo build
+      - run: cargo test
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p sightline-app --features windowed -- -D warnings

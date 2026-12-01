@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="440" viewBox="0 0 1200 440" role="img" aria-labelledby="title">
+  <title id="title">Sightline</title>
+  <defs>
+    <linearGradient id="path-color" x1="0" y1="45" x2="0" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFB020"/>
+      <stop offset="1" stop-color="#FF6A13"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="440" fill="#121417"/>
+  <g transform="translate(232.120 102.676) scale(0.89)">
+    <g fill="none" stroke="url(#path-color)" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke-width="16" d="M176 49 C148 39 111 39 86 51 C61 63 53 86 68 102 C80 115 101 119 126 121 C154 123.24 175.5 132 182 150 C189.5 170.77 174 190.5 150 198 C131 203.94 111 202 87 202"/>
+      <circle cx="65" cy="202" r="17" stroke-width="6.5"/>
+      <path stroke-width="5" opacity=".86" d="M38 188 v-7 a6 6 0 0 1 6-6 h7 M79 175 h7 a6 6 0 0 1 6 6 v7 M92 216 v7 a6 6 0 0 1-6 6 h-7 M51 229 h-7 a6 6 0 0 1-6-6 v-7"/>
+    </g>
+    <g fill="#F5F3EE">
+      <circle cx="176" cy="49" r="5.65"/>
+      <circle cx="126" cy="121" r="5.65"/>
+      <circle cx="150" cy="198" r="5.65"/>
+    </g>
+  </g>
+  <g fill="#F5F3EE" transform="translate(463.712 255.000)">
+    <g transform="scale(1 -0.04758668)">
+      <path transform="translate(-2.107) scale(0.05139361 1)" d="M939 1271 732 1088Q623 1240 510 1240Q455 1240 420.0 1210.5Q385 1181 385 1144Q385 1107 410 1074Q444 1030 615 885Q775 751 809 716Q894 630 929.5 551.5Q965 473 965 380Q965 199 840.0 81.0Q715 -37 514 -37Q357 -37 240.5 40.0Q124 117 41 282L276 424Q382 229 520 229Q592 229 641.0 271.0Q690 313 690 368Q690 418 653.0 468.0Q616 518 490 621Q250 817 180.0 923.5Q110 1030 110 1136Q110 1289 226.5 1398.5Q343 1508 514 1508Q624 1508 723.5 1457.0Q823 1406 939 1271Z"/>
+      <path transform="translate(50.381) scale(0.05139361 1)" d="M148 1471H426V0H148Z"/>
+      <path transform="translate(78.033) scale(0.05139361 1)" d="M1526 1231 1329 1036Q1142 1234 893 1234Q676 1234 529.5 1090.0Q383 946 383 740Q383 527 535.0 379.0Q687 231 910 231Q1055 231 1154.5 292.0Q1254 353 1315 483H889V746H1629L1631 684Q1631 491 1531.0 318.0Q1431 145 1272.0 54.0Q1113 -37 899 -37Q670 -37 490.5 62.5Q311 162 206.5 346.0Q102 530 102 743Q102 1035 295 1251Q524 1508 891 1508Q1083 1508 1250 1437Q1391 1377 1526 1231Z"/>
+      <path transform="translate(164.273) scale(0.05139361 1)" d="M167 1471H451V916H943V1471H1226V0H943V645H451V0H167Z"/>
+      <path transform="translate(236.600) scale(0.05139361 1)" d="M23 1471H836V1195H568V0H284V1195H23Z"/>
+      <path transform="translate(280.931) scale(0.05139361 1)" d="M168 1471H448V267H856V0H168Z"/>
+      <path transform="translate(326.817) scale(0.05139361 1)" d="M148 1471H426V0H148Z"/>
+      <path transform="translate(351.025) scale(0.05139361 1)" d="M169 1471H437L1068 503V1471H1348V0H1079L449 965V0H169Z"/>
+      <path transform="translate(422.619) scale(0.05139361 1)" d="M169 1471H972V1197H447V931H972V662H447V275H972V0H169Z"/>
+    </g>
+  </g>
+</svg>

@@ -1,0 +1,91 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Sightline's Windows installer (WiX Toolset v3.14). Build it with build.ps1,
+  which passes the version, the release exe, the icon and the notice:
+
+    candle -ext WixUIExtension -ext WixUtilExtension -arch x64
+           -dVersion=0.1.0 -dExe=... -dIcon=... -dNotice=... sightline.wxs
+    light  -ext WixUIExtension -ext WixUtilExtension sightline.wixobj
+
+  Per machine (Program Files, needs elevation). Installs sightline.exe and
+  its icon only: no HLAE, FFmpeg, Valve files or demos. The finish page's
+  "Launch Sightline" box starts it with the hlae-check flag, which opens the
+  HLAE window and checks HLAE's latest release. Sources: docs/research.md §20.5.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*"
+           Name="Sightline"
+           Language="1033"
+           Version="$(var.Version)"
+           Manufacturer="Sightline"
+           UpgradeCode="57ED3A70-912C-446C-B0AF-7A8A12976324">
+    <Package InstallerVersion="500"
+             Compressed="yes"
+             InstallScope="perMachine"
+             Platform="x64"
+             Description="Sightline $(var.Version) installer"
+             Comments="Plans and renders camera paths for CS2 demos through HLAE." />
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Sightline is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="SightlineIcon.exe" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="SightlineIcon.exe" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFiles64Folder">
+        <Directory Id="INSTALLFOLDER" Name="Sightline" />
+      </Directory>
+      <Directory Id="ProgramMenuFolder" />
+    </Directory>
+
+    <DirectoryRef Id="INSTALLFOLDER">
+      <Component Id="SightlineExe" Guid="A46423E8-9706-4658-B9EB-80F38A137951" Win64="yes">
+        <!-- Advertised, so its key path is the exe: a non-advertised one
+             needs an HKCU key path (ICE38/ICE43/ICE57). ICE50 wants an
+             advertised shortcut's icon id to end like the key file (.exe);
+             the icon itself is an .ico. -->
+        <File Id="SightlineExe" Source="$(var.Exe)" Name="sightline.exe" KeyPath="yes">
+          <Shortcut Id="StartMenuShortcut"
+                    Directory="ProgramMenuFolder"
+                    Name="Sightline"
+                    Description="Plan and render camera paths for CS2 demos"
+                    WorkingDirectory="INSTALLFOLDER"
+                    Icon="SightlineIcon.exe"
+                    Advertise="yes" />
+        </File>
+        <!-- Double-clicking a .sightline project opens it. -->
+        <ProgId Id="Sightline.Project" Description="Sightline project" Icon="SightlineIco">
+          <Extension Id="sightline" ContentType="application/x-sightline">
+            <Verb Id="open" Command="Open" TargetFile="SightlineExe" Argument="--project &quot;%1&quot;" />
+          </Extension>
+        </ProgId>
+        <File Id="SightlineIco" Source="$(var.Icon)" Name="sightline.ico" />
+      </Component>
+    </DirectoryRef>
+
+
+    <Feature Id="Main" Title="Sightline" Level="1" Absent="disallow">
+      <ComponentRef Id="SightlineExe" />
+    </Feature>
+
+    <!-- Dialogs: welcome, notice, folder, ready, progress, finish. -->
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.Notice)" />
+    <UIRef Id="WixUI_InstallDir" />
+    <UIRef Id="WixUI_ErrorProgressText" />
+
+    <!-- Finish page: "Launch Sightline", ticked. It runs the installed exe
+         as the user who ran the installer (type 18 custom action from the UI
+         sequence), with the hlae-check flag so the HLAE window opens first. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Sightline and check for HLAE" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <CustomAction Id="LaunchApplication"
+                  FileKey="SightlineExe"
+                  ExeCommand="--hlae-check"
+                  Return="asyncNoWait" />
+    <UI>
+      <Publish Dialog="ExitDialog" Control="Finish" Event="DoAction" Value="LaunchApplication">WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed</Publish>
+    </UI>
+  </Product>
+</Wix>

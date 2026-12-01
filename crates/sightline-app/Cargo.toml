@@ -1,0 +1,46 @@
+[package]
+name = "sightline-app"
+version = "0.1.0"
+description = "Sightline desktop app (Bevy + bevy_egui)."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "sightline"
+path = "src/main.rs"
+
+[dependencies]
+sightline-core.workspace = true
+sightline-demo.workspace = true
+sightline-hlae.workspace = true
+sightline-source2.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+ron.workspace = true
+bevy.workspace = true
+bevy_egui = { workspace = true, features = ["render", "default_fonts", "manage_clipboard"] }
+rfd.workspace = true
+sysinfo = { version = "0.39", default-features = false, features = ["disk"] }
+# Checks that a system fallback font parses before egui gets it (egui panics
+# on a bad font; theme.rs). The version egui's epaint already uses, so it adds
+# nothing to the build.
+skrifa = { version = "0.44.0", default-features = false }
+
+# The window's icon (window_icon.rs). Same version bevy_winit already uses;
+# default features off, so it adds nothing to the build.
+[target.'cfg(windows)'.dependencies]
+winit = { version = "0.30.13", default-features = false }
+
+[features]
+# The installer's build (tools/installer/build.ps1): a Windows GUI program, so
+# no console window opens behind the app. Console output (--help, --render's
+# report) is then not shown; `cargo run` builds keep the console.
+windowed = []
+
+[lints]
+workspace = true
+
+[build-dependencies]
+embed-resource = "3.0.12"

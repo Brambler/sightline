@@ -1,0 +1,13 @@
+[package]
+name = "sightline-source2"
+version = "0.1.0"
+description = "Sightline readers for Valve's Source 2 files (Phase 7): LZ4 blocks, and later VPKs, compiled resources, KV3, materials and textures. No dependencies."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

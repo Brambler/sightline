@@ -1,0 +1,46 @@
+# Builds the MSI and publishes a GitHub release when a version tag is pushed:
+#   git tag v0.1.0 && git push origin v0.1.0
+# The tag must match the version in crates/sightline-app/Cargo.toml.
+# Runs on GitHub's windows-2025 runner; see ci.yml.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+env:
+  RUST_TOOLCHAIN: "1.99.0"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  msi:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
+          rustup default $env:RUST_TOOLCHAIN
+      - uses: Swatinem/rust-cache@v2
+      - name: Check the tag matches the app version
+        run: |
+          $toml = Get-Content crates\sightline-app\Cargo.toml -Raw
+          if ($toml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "no version in Cargo.toml" }
+          if ("v$($Matches[1])" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME != app version v$($Matches[1])" }
+      - name: Test
+        run: cargo test --release
+      - name: Build the MSI
+        run: powershell -ExecutionPolicy Bypass -File tools\installer\build.ps1
+      - name: Checksum
+        run: |
+          Get-ChildItem target\installer\*.msi | ForEach-Object {
+            $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+            "$h  $($_.Name)" | Set-Content -NoNewline -Encoding ascii "$($_.FullName).sha256"
+          }
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem target\installer\*.msi, target\installer\*.sha256).FullName --title "Sightline $env:GITHUB_REF_NAME" --generate-notes

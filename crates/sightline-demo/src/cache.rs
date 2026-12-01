@@ -1,0 +1,649 @@
+//! On-disk timeline cache, so a demo is parsed once.
+//!
+//! One file per demo, `<cache_dir>/<fnv1a64(path)>.sltimeline`, little-endian:
+//!
+//! ```text
+//! magic "SLTL", u32 format version
+//! str parser id            (PARSER_ID; a parser upgrade invalidates)
+//! u64 demo size, u64 demo mtime (ns since the Unix epoch)
+//! payload: info (map, tick rate, patch), players, frames, samples, grenades,
+//!          effects, rounds, kills
+//! ```
+//!
+//! `str` is a u32 byte length plus UTF-8; lists are a u32 count plus items.
+//! A cache whose header does not match the demo on disk is ignored and
+//! rewritten. Cache files are local-only (`.gitignore`: `*.sltimeline`).
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
+
+use anyhow::{Context as _, Result, bail};
+use sightline_core::TickRate;
+
+use crate::parse::{PARSER_ID, parse_demo};
+use crate::timeline::{
+    AreaEffect, DemoInfo, EffectKind, Frame, GrenadeKind, GrenadeTrack, KillEvent, Player,
+    PlayerSample, RoundSpan, Team, Timeline, TrackPoint,
+};
+
+const MAGIC: &[u8; 4] = b"SLTL";
+/// 2: the demo's patch version and the kill feed (Phase 4).
+/// 3: body yaw, agent, crouched and airborne per sample (Phase 8).
+const FORMAT_VERSION: u32 = 3;
+const EXTENSION: &str = "sltimeline";
+
+/// `%LOCALAPPDATA%\Sightline\cache` on Windows, `$XDG_CACHE_HOME/sightline`
+/// or `~/.cache/sightline` elsewhere.
+pub fn default_cache_dir() -> Option<PathBuf> {
+    if let Some(d) = std::env::var_os("LOCALAPPDATA") {
+        return Some(PathBuf::from(d).join("Sightline").join("cache"));
+    }
+    if let Some(d) = std::env::var_os("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(d).join("sightline"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache").join("sightline"))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadSource {
+    Cache,
+    Parsed,
+}
+
+pub struct Loaded {
+    pub timeline: Timeline,
+    pub source: LoadSource,
+    /// The cache could not be read or written; the timeline is still good.
+    pub warning: Option<String>,
+}
+
+/// Identity of the demo file the cache must match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    size: u64,
+    mtime_ns: u64,
+}
+
+fn stamp(demo: &Path) -> Result<Stamp> {
+    let meta = fs::metadata(demo).with_context(|| format!("reading {}", demo.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+    Ok(Stamp {
+        size: meta.len(),
+        mtime_ns,
+    })
+}
+
+/// FNV-1a 64, stable across Rust versions (unlike `DefaultHasher`).
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Cache file for `demo` under `cache_dir`.
+pub fn cache_path(cache_dir: &Path, demo: &Path) -> PathBuf {
+    let abs = fs::canonicalize(demo).unwrap_or_else(|_| demo.to_path_buf());
+    let key = fnv1a64(abs.to_string_lossy().as_bytes());
+    cache_dir.join(format!("{key:016x}.{EXTENSION}"))
+}
+
+/// Load the demo's timeline from the cache if it is current, else parse the
+/// demo and write the cache. `cache_dir: None` always parses.
+pub fn load_or_parse(demo: &Path, cache_dir: Option<&Path>) -> Result<Loaded> {
+    let st = stamp(demo)?;
+    let mut warning = None;
+    if let Some(dir) = cache_dir {
+        let path = cache_path(dir, demo);
+        if path.exists() {
+            match read_cache(&path, st) {
+                Ok(Some(timeline)) => {
+                    return Ok(Loaded {
+                        timeline,
+                        source: LoadSource::Cache,
+                        warning: None,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => warning = Some(format!("ignoring cache {}: {e:#}", path.display())),
+            }
+        }
+    }
+    let timeline = parse_demo(demo)?;
+    if let Some(dir) = cache_dir
+        && let Err(e) = write_cache(&cache_path(dir, demo), st, &timeline)
+    {
+        warning = Some(format!("could not write cache: {e:#}"));
+    }
+    Ok(Loaded {
+        timeline,
+        source: LoadSource::Parsed,
+        warning,
+    })
+}
+
+/// `Ok(None)` when the file is a valid cache for another version of the demo
+/// or of the format.
+fn read_cache(path: &Path, want: Stamp) -> Result<Option<Timeline>> {
+    let bytes = fs::read(path)?;
+    let mut r = Reader { b: &bytes };
+    if r.take(4)? != MAGIC {
+        bail!("not a Sightline timeline cache");
+    }
+    if r.u32()? != FORMAT_VERSION || r.str()? != PARSER_ID {
+        return Ok(None);
+    }
+    let got = Stamp {
+        size: r.u64()?,
+        mtime_ns: r.u64()?,
+    };
+    if got != want {
+        return Ok(None);
+    }
+    let tl = decode(&mut r)?;
+    if !r.b.is_empty() {
+        bail!("{} trailing bytes", r.b.len());
+    }
+    Ok(Some(tl))
+}
+
+fn write_cache(path: &Path, st: Stamp, tl: &Timeline) -> Result<()> {
+    let mut w = Writer::default();
+    w.0.extend_from_slice(MAGIC);
+    w.u32(FORMAT_VERSION);
+    w.str(PARSER_ID);
+    w.u64(st.size);
+    w.u64(st.mtime_ns);
+    encode(&mut w, tl);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // Write then rename, so a crash never leaves a half-written cache.
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, &w.0)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+fn encode(w: &mut Writer, tl: &Timeline) {
+    w.str(&tl.info.map_name);
+    w.f64(tl.info.tick_rate.hz());
+    w.opt_i32(tl.info.patch_version);
+    w.len(tl.players.len());
+    for p in &tl.players {
+        w.str(&p.name);
+        w.opt_u64(p.steamid);
+    }
+    w.len(tl.frames.len());
+    for f in &tl.frames {
+        w.i32(f.tick);
+        w.u32(f.start);
+    }
+    w.len(tl.samples.len());
+    for s in &tl.samples {
+        w.u16(s.player);
+        w.u8(s.team.num());
+        w.u8(u8::from(s.alive));
+        w.vec3(s.pos);
+        w.f32(s.pitch);
+        w.f32(s.yaw);
+        w.f32(s.body_yaw);
+        w.u16(s.agent);
+        w.u8(u8::from(s.crouched) | u8::from(s.airborne) << 1);
+    }
+    w.len(tl.grenades.len());
+    for g in &tl.grenades {
+        w.u8(grenade_code(g.kind));
+        w.u8(g.team.num());
+        w.i32(g.start_tick);
+        w.i32(g.end_tick);
+        w.len(g.points.len());
+        for p in &g.points {
+            w.i32(p.tick);
+            w.vec3(p.pos);
+        }
+    }
+    w.len(tl.effects.len());
+    for e in &tl.effects {
+        w.u8(match e.kind {
+            EffectKind::Smoke => 0,
+            EffectKind::Fire => 1,
+        });
+        w.u8(e.team.num());
+        w.i32(e.start_tick);
+        w.i32(e.end_tick);
+        w.vec3(e.pos);
+    }
+    w.len(tl.rounds.len());
+    for r in &tl.rounds {
+        w.i32(r.num);
+        w.opt_i32(r.start_tick);
+        w.opt_i32(r.freeze_end_tick);
+        w.i32(r.end_tick);
+        w.opt_i32(r.official_end_tick);
+        w.u8(r.winner.num());
+    }
+    w.len(tl.kills.len());
+    for k in &tl.kills {
+        w.i32(k.tick);
+        w.opt_u16(k.attacker);
+        w.opt_u16(k.victim);
+        w.u8(k.attacker_team.num());
+        w.u8(k.victim_team.num());
+        w.str(&k.weapon);
+        w.u8(u8::from(k.headshot));
+    }
+}
+
+fn decode(r: &mut Reader) -> Result<Timeline> {
+    let info = DemoInfo {
+        map_name: r.str()?,
+        tick_rate: TickRate::new(r.f64()?).context("bad tick rate")?,
+        patch_version: r.opt_i32()?,
+    };
+    let players = r.list(|r| {
+        Ok(Player {
+            name: r.str()?,
+            steamid: r.opt_u64()?,
+        })
+    })?;
+    let frames = r.list(|r| {
+        Ok(Frame {
+            tick: r.i32()?,
+            start: r.u32()?,
+        })
+    })?;
+    let samples = r.list(|r| {
+        let mut s = PlayerSample {
+            player: r.u16()?,
+            team: Team::from_num(i32::from(r.u8()?)),
+            alive: r.u8()? != 0,
+            pos: r.vec3()?,
+            pitch: r.f32()?,
+            yaw: r.f32()?,
+            body_yaw: r.f32()?,
+            agent: r.u16()?,
+            crouched: false,
+            airborne: false,
+        };
+        let flags = r.u8()?;
+        s.crouched = flags & 1 != 0;
+        s.airborne = flags & 2 != 0;
+        Ok(s)
+    })?;
+    let grenades = r.list(|r| {
+        Ok(GrenadeTrack {
+            kind: grenade_kind(r.u8()?),
+            team: Team::from_num(i32::from(r.u8()?)),
+            start_tick: r.i32()?,
+            end_tick: r.i32()?,
+            points: r.list(|r| {
+                Ok(TrackPoint {
+                    tick: r.i32()?,
+                    pos: r.vec3()?,
+                })
+            })?,
+        })
+    })?;
+    let effects = r.list(|r| {
+        Ok(AreaEffect {
+            kind: if r.u8()? == 0 {
+                EffectKind::Smoke
+            } else {
+                EffectKind::Fire
+            },
+            team: Team::from_num(i32::from(r.u8()?)),
+            start_tick: r.i32()?,
+            end_tick: r.i32()?,
+            pos: r.vec3()?,
+        })
+    })?;
+    let rounds = r.list(|r| {
+        Ok(RoundSpan {
+            num: r.i32()?,
+            start_tick: r.opt_i32()?,
+            freeze_end_tick: r.opt_i32()?,
+            end_tick: r.i32()?,
+            official_end_tick: r.opt_i32()?,
+            winner: Team::from_num(i32::from(r.u8()?)),
+        })
+    })?;
+    let kills = r.list(|r| {
+        Ok(KillEvent {
+            tick: r.i32()?,
+            attacker: r.opt_u16()?,
+            victim: r.opt_u16()?,
+            attacker_team: Team::from_num(i32::from(r.u8()?)),
+            victim_team: Team::from_num(i32::from(r.u8()?)),
+            weapon: r.str()?,
+            headshot: r.u8()? != 0,
+        })
+    })?;
+
+    // Frames must index into samples in order, or seeking would panic.
+    let n = samples.len();
+    let ok = frames
+        .windows(2)
+        .all(|w| w[0].tick < w[1].tick && w[0].start < w[1].start)
+        && frames.iter().all(|f| (f.start as usize) < n)
+        && samples
+            .iter()
+            .all(|s| usize::from(s.player) < players.len())
+        && kills.iter().all(|k| {
+            [k.attacker, k.victim]
+                .into_iter()
+                .flatten()
+                .all(|i| usize::from(i) < players.len())
+        });
+    if !ok {
+        bail!("inconsistent frame table");
+    }
+    Ok(Timeline {
+        info,
+        players,
+        frames,
+        samples,
+        travelled: Vec::new(),
+        grenades,
+        effects,
+        rounds,
+        kills,
+    }
+    .measured())
+}
+
+fn grenade_code(k: GrenadeKind) -> u8 {
+    match k {
+        GrenadeKind::Smoke => 0,
+        GrenadeKind::He => 1,
+        GrenadeKind::Flash => 2,
+        GrenadeKind::Molotov => 3,
+        GrenadeKind::Decoy => 4,
+        GrenadeKind::Other => 255,
+    }
+}
+
+fn grenade_kind(c: u8) -> GrenadeKind {
+    match c {
+        0 => GrenadeKind::Smoke,
+        1 => GrenadeKind::He,
+        2 => GrenadeKind::Flash,
+        3 => GrenadeKind::Molotov,
+        4 => GrenadeKind::Decoy,
+        _ => GrenadeKind::Other,
+    }
+}
+
+#[derive(Default)]
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn u8(&mut self, v: u8) {
+        self.0.push(v);
+    }
+    fn u16(&mut self, v: u16) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u32(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn i32(&mut self, v: i32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn u64(&mut self, v: u64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f32(&mut self, v: f32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn f64(&mut self, v: f64) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn vec3(&mut self, v: [f32; 3]) {
+        v.into_iter().for_each(|c| self.f32(c));
+    }
+    fn len(&mut self, n: usize) {
+        self.u32(u32::try_from(n).expect("list under 4G items"));
+    }
+    fn str(&mut self, s: &str) {
+        self.len(s.len());
+        self.0.extend_from_slice(s.as_bytes());
+    }
+    fn opt_u64(&mut self, v: Option<u64>) {
+        self.u8(u8::from(v.is_some()));
+        self.u64(v.unwrap_or(0));
+    }
+    fn opt_i32(&mut self, v: Option<i32>) {
+        self.u8(u8::from(v.is_some()));
+        self.i32(v.unwrap_or(0));
+    }
+    fn opt_u16(&mut self, v: Option<u16>) {
+        self.u8(u8::from(v.is_some()));
+        self.u16(v.unwrap_or(0));
+    }
+}
+
+struct Reader<'a> {
+    b: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+        if self.b.len() < n {
+            bail!("truncated cache");
+        }
+        let (head, rest) = self.b.split_at(n);
+        self.b = rest;
+        Ok(head)
+    }
+    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+        Ok(self.take(N)?.try_into().expect("take returned N bytes"))
+    }
+    fn u8(&mut self) -> Result<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16> {
+        Ok(u16::from_le_bytes(self.array()?))
+    }
+    fn u32(&mut self) -> Result<u32> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+    fn i32(&mut self) -> Result<i32> {
+        Ok(i32::from_le_bytes(self.array()?))
+    }
+    fn u64(&mut self) -> Result<u64> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+    fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_le_bytes(self.array()?))
+    }
+    fn f64(&mut self) -> Result<f64> {
+        Ok(f64::from_le_bytes(self.array()?))
+    }
+    fn vec3(&mut self) -> Result<[f32; 3]> {
+        Ok([self.f32()?, self.f32()?, self.f32()?])
+    }
+    fn str(&mut self) -> Result<String> {
+        let n = self.u32()? as usize;
+        Ok(std::str::from_utf8(self.take(n)?)?.to_owned())
+    }
+    fn opt_u64(&mut self) -> Result<Option<u64>> {
+        let some = self.u8()? != 0;
+        let v = self.u64()?;
+        Ok(some.then_some(v))
+    }
+    fn opt_i32(&mut self) -> Result<Option<i32>> {
+        let some = self.u8()? != 0;
+        let v = self.i32()?;
+        Ok(some.then_some(v))
+    }
+    fn opt_u16(&mut self) -> Result<Option<u16>> {
+        let some = self.u8()? != 0;
+        let v = self.u16()?;
+        Ok(some.then_some(v))
+    }
+    /// A u32 count, then that many items. The count is checked against the
+    /// remaining bytes so a corrupt file cannot request a huge allocation.
+    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let n = self.u32()? as usize;
+        if n > self.b.len() {
+            bail!("truncated cache");
+        }
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(item(self)?);
+        }
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sightline_core::Tick;
+
+    fn sample_timeline() -> Timeline {
+        let s = |player, x| PlayerSample {
+            player,
+            team: Team::Ct,
+            alive: true,
+            pos: [x, 2.0, 3.0],
+            pitch: -10.5,
+            yaw: 170.25,
+            body_yaw: 150.5,
+            agent: 5036,
+            crouched: true,
+            airborne: player == 1,
+        };
+        Timeline::new(
+            DemoInfo {
+                map_name: "de_test".into(),
+                tick_rate: TickRate::CS2_DEMO,
+                patch_version: Some(14201),
+            },
+            vec![
+                Player {
+                    name: "a".into(),
+                    steamid: Some(7),
+                },
+                Player {
+                    name: "bot ü".into(),
+                    steamid: None,
+                },
+            ],
+            vec![(5, s(0, 1.0)), (5, s(1, 2.0)), (9, s(0, 4.0))],
+            vec![GrenadeTrack {
+                kind: GrenadeKind::Flash,
+                team: Team::T,
+                start_tick: 5,
+                end_tick: 40,
+                points: vec![TrackPoint {
+                    tick: 5,
+                    pos: [1.0, 1.0, 1.0],
+                }],
+            }],
+            vec![AreaEffect {
+                kind: EffectKind::Fire,
+                team: Team::T,
+                start_tick: 6,
+                end_tick: 400,
+                pos: [0.5; 3],
+            }],
+            vec![RoundSpan {
+                num: 1,
+                start_tick: None,
+                freeze_end_tick: Some(2),
+                end_tick: 9,
+                official_end_tick: None,
+                winner: Team::Ct,
+            }],
+        )
+        .with_kills(vec![
+            KillEvent {
+                tick: 7,
+                attacker: Some(1),
+                victim: Some(0),
+                attacker_team: Team::T,
+                victim_team: Team::Ct,
+                weapon: "ak47".into(),
+                headshot: true,
+            },
+            KillEvent {
+                tick: 3,
+                attacker: None,
+                victim: Some(1),
+                attacker_team: Team::None,
+                victim_team: Team::T,
+                weapon: "world".into(),
+                headshot: false,
+            },
+        ])
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("sightline-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = temp_dir("cache-rt");
+        let path = dir.join("x.sltimeline");
+        let st = Stamp {
+            size: 123,
+            mtime_ns: 456,
+        };
+        let tl = sample_timeline();
+        write_cache(&path, st, &tl).unwrap();
+        let back = read_cache(&path, st).unwrap().unwrap();
+        assert_eq!(back, tl);
+        let mut out = Vec::new();
+        back.players_at(Tick::new(7.0), &mut out);
+        assert_eq!(out[0].pos[0], 2.5);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stale_cache_is_ignored() {
+        let dir = temp_dir("cache-stale");
+        let path = dir.join("x.sltimeline");
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        write_cache(&path, st, &sample_timeline()).unwrap();
+        let other = Stamp {
+            size: 1,
+            mtime_ns: 3,
+        };
+        assert!(read_cache(&path, other).unwrap().is_none());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn truncated_cache_is_an_error() {
+        let dir = temp_dir("cache-trunc");
+        let path = dir.join("x.sltimeline");
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        write_cache(&path, st, &sample_timeline()).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
+        assert!(read_cache(&path, st).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn fnv_is_stable() {
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+}

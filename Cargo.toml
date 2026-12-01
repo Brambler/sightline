@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/sightline-core",
+    "crates/sightline-demo",
+    "crates/sightline-hlae",
+    "crates/sightline-source2",
+    "crates/sightline-app",
+    "spikes/demo-spike",
+]
+default-members = [
+    "crates/sightline-core",
+    "crates/sightline-demo",
+    "crates/sightline-hlae",
+    "crates/sightline-source2",
+    "crates/sightline-app",
+    "spikes/demo-spike",
+]
+
+[workspace.package]
+edition = "2024"
+# bevy 0.20.1 needs 1.97.1 (bevy_egui 0.43 needs 1.95).
+rust-version = "1.97.1"
+publish = false
+license = "MIT"
+
+[workspace.dependencies]
+sightline-core = { path = "crates/sightline-core" }
+sightline-demo = { path = "crates/sightline-demo" }
+sightline-hlae = { path = "crates/sightline-hlae" }
+sightline-source2 = { path = "crates/sightline-source2" }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ron = "0.12"
+awpy = "3.3.1"
+bevy = { version = "0.20.1", default-features = false, features = ["3d"] }
+bevy_egui = { version = "0.43.1", default-features = false }
+# Native file dialogs (owner-approved for Phase 5). Run on a background thread.
+rfd = "0.17.2"
+# HLAE install/update (owner-approved 2026-11-30, research §20). Both were
+# already in Cargo.lock: ureq as a build dependency, ring through rustls.
+ureq = "3.5.2"
+ring = "0.17.14"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+
+# Bevy and awpy are slow unoptimised; our own crates stay debuggable.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3

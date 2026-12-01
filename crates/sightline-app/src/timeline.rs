@@ -1,0 +1,1707 @@
+//! The timeline panel (UI Phase 3): the transport, then a ruler and one
+//! track per camera path, all on one tick axis that zooms and pans.
+//!
+//! - The view is a tick span inside the demo (`TimelineView`). The wheel
+//!   (or Ctrl+wheel, or a pinch) zooms about the pointer and a sideways
+//!   scroll pans. Fit demo, Fit round and Fit path frame those spans. When
+//!   the playhead moves out of the view (playing, jumping to a round), the
+//!   view pages along.
+//! - The ruler shows round spans and numbers, freeze-time ends, kill
+//!   markers (hover lists the kills, click jumps) and a time grid. Click or
+//!   drag on it to scrub.
+//! - Each path's track shows its span and keys. Click a track to make its
+//!   path active; click a key to select it and go to it. Drag empty track
+//!   space, or middle-drag anywhere, to pan.
+//! - Drag a key to move it in time: whole ticks, inside the demo, never
+//!   onto another key (`editor::edit_key` refuses a taken tick).
+//!   `editor::settle_history` commits the drag as one undo step once the
+//!   button is released.
+//! - Right-click a key for Go to, Set from view and Delete; empty track
+//!   space for Add key at playhead and Fit path.
+//! - A path's triangle expands its Position, Rotation and FOV lanes. Each
+//!   shows its value at the playhead and has a key navigator; Rotation
+//!   draws its pitch and yaw curves and FOV its curve, with the same
+//!   `PathEvaluator` the path camera uses.
+
+use bevy::prelude::MessageWriter;
+use bevy_egui::egui;
+use egui::{
+    Align2, Color32, CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke,
+    UiBuilder, vec2,
+};
+use sightline_core::{CamPose, CameraKey, PathEvaluator, Tick, TickRate};
+use sightline_demo::{KillEvent, Player, RoundSpan, Timeline};
+
+use crate::bindings::{Action, Bindings};
+use crate::camera::FlyCam;
+use crate::editor::{self, Invoke};
+use crate::playback::Playback;
+use crate::theme;
+use crate::ui::{Editor, round_at, transport, with_chord};
+
+/// Width of the name column left of the tracks.
+const NAME_W: f32 = 220.0;
+/// Space kept free at either end of the axis so end keys aren't cut.
+const AXIS_PAD_LEFT: f32 = 6.0;
+const AXIS_PAD_RIGHT: f32 = 12.0;
+/// Ruler height. From the top: round numbers, freeze-end ticks, kill
+/// markers, then the time grid's labels.
+const RULER_H: f32 = 50.0;
+const TRACK_H: f32 = 24.0;
+const LANE_H: f32 = 24.0;
+/// The tracks scroll (scroll bar only: the wheel zooms) past this height.
+const TRACKS_MAX: f32 = 168.0;
+const KEY_SIZE: f32 = 5.0;
+const LANE_KEY_SIZE: f32 = 4.0;
+/// Centre of the kill-marker row, from the ruler's top.
+const KILL_Y: f32 = 29.0;
+const KILL_SIZE: f32 = 3.0;
+/// Kills listed in one marker's hover text before "and N more".
+const KILL_TIPS: usize = 6;
+/// The narrowest view, in seconds.
+const MIN_SPAN_SECONDS: f64 = 0.5;
+/// Fit round and Fit path leave this share of the span free at each end.
+const FIT_PAD: f64 = 0.06;
+/// Time-grid labels are at least this many points apart.
+const GRID_POINTS: f32 = 90.0;
+/// Seconds between grid labels, smallest first.
+const GRID_STEPS: [f64; 14] = [
+    0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0,
+];
+/// Zoom per point of wheel scroll (e^(-k·dy)).
+const ZOOM_PER_POINT: f64 = 0.004;
+/// Smallest value range a lane curve is stretched to (degrees).
+const CURVE_MIN_RANGE: f64 = 10.0;
+/// Points between curve samples.
+const CURVE_STEP: f32 = 2.0;
+
+/// The tick axis shared by the ruler and every track: `range` maps onto
+/// `x0..x1`. Unclamped both ways; painters clip to their row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Axis {
+    pub range: (f64, f64),
+    pub x0: f32,
+    pub x1: f32,
+}
+
+impl Axis {
+    pub fn x(&self, tick: f64) -> f32 {
+        let span = (self.range.1 - self.range.0).max(1e-9);
+        self.x0 + (self.x1 - self.x0) * ((tick - self.range.0) / span) as f32
+    }
+
+    pub fn tick(&self, x: f32) -> f64 {
+        let w = (self.x1 - self.x0).max(1e-6);
+        self.range.0 + (self.range.1 - self.range.0) * f64::from((x - self.x0) / w)
+    }
+
+    pub fn ticks_per_point(&self) -> f64 {
+        (self.range.1 - self.range.0) / f64::from((self.x1 - self.x0).max(1e-6))
+    }
+
+    /// The marker nearest to `x` within `radius` points.
+    pub fn hit(&self, x: f32, ticks: &[f64], radius: f32) -> Option<usize> {
+        ticks
+            .iter()
+            .enumerate()
+            .map(|(i, &t)| (i, (self.x(t) - x).abs()))
+            .filter(|&(_, d)| d <= radius)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
+    /// Every marker within `radius` points of `x`, in marker order.
+    pub fn near(&self, x: f32, ticks: &[f64], radius: f32) -> Vec<usize> {
+        ticks
+            .iter()
+            .enumerate()
+            .filter(|&(_, &t)| (self.x(t) - x).abs() <= radius)
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+/// `range` kept inside `full` and at least `min_span` wide (or the whole
+/// of `full` when that is narrower). The width is kept when it fits.
+pub fn clamp_view((a, b): (f64, f64), full: (f64, f64), min_span: f64) -> (f64, f64) {
+    let whole = (full.1 - full.0).max(0.0);
+    let span = (b - a).max(min_span.min(whole)).min(whole);
+    let a = a.clamp(full.0, full.1 - span);
+    (a, a + span)
+}
+
+/// Zoom by `factor` (below 1 zooms in) keeping `anchor` at the same place
+/// on screen. The wheel uses [`zoom_at`]; this is its still-view case.
+#[cfg(test)]
+pub fn zoom_about(
+    range: (f64, f64),
+    anchor: f64,
+    factor: f64,
+    full: (f64, f64),
+    min_span: f64,
+) -> (f64, f64) {
+    let old = range.1 - range.0;
+    let at = if old > 0.0 {
+        ((anchor - range.0) / old).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    zoom_at(range, anchor, at, factor, full, min_span)
+}
+
+/// Zoom `range`'s span by `factor`, putting `anchor` at `at` (0 left edge,
+/// 1 right edge). While an earlier zoom still eases in, the range drawn is
+/// not `range`, so the wheel passes where the pointer is on screen.
+pub fn zoom_at(
+    range: (f64, f64),
+    anchor: f64,
+    at: f64,
+    factor: f64,
+    full: (f64, f64),
+    min_span: f64,
+) -> (f64, f64) {
+    let whole = (full.1 - full.0).max(0.0);
+    let span = ((range.1 - range.0) * factor).clamp(min_span.min(whole), whole);
+    let a = anchor - at.clamp(0.0, 1.0) * span;
+    clamp_view((a, a + span), full, min_span)
+}
+
+/// Pan by `dt` ticks, stopping at the demo's ends.
+pub fn pan_by(range: (f64, f64), dt: f64, full: (f64, f64)) -> (f64, f64) {
+    clamp_view((range.0 + dt, range.1 + dt), full, 0.0)
+}
+
+/// The view after the playhead moved to `tick`: unchanged while the tick
+/// is in view, else paged so the playhead sits a tenth of the way in.
+pub fn follow(range: (f64, f64), tick: f64, full: (f64, f64)) -> (f64, f64) {
+    if (range.0..=range.1).contains(&tick) {
+        return range;
+    }
+    let span = range.1 - range.0;
+    clamp_view((tick - span * 0.1, tick + span * 0.9), full, 0.0)
+}
+
+/// A view framing `a..b` with a margin at each end.
+pub fn fit(a: f64, b: f64, full: (f64, f64), min_span: f64) -> (f64, f64) {
+    let pad = (b - a).max(0.0) * FIT_PAD;
+    let span = ((b - a) + 2.0 * pad).max(min_span);
+    let mid = (a + b) / 2.0;
+    clamp_view((mid - span / 2.0, mid + span / 2.0), full, min_span)
+}
+
+/// Where a dragged key lands: the pointer's tick less where on the key it
+/// was grabbed, rounded to a whole tick, inside the demo.
+pub fn drag_tick(pointer: f64, offset: f64, full: (f64, f64)) -> f64 {
+    (pointer - offset)
+        .round()
+        .clamp(full.0.ceil(), full.1.floor().max(full.0.ceil()))
+}
+
+/// Seconds between time-grid labels at `seconds_per_point`.
+pub fn grid_step(seconds_per_point: f64, min_points: f32) -> f64 {
+    GRID_STEPS
+        .iter()
+        .copied()
+        .find(|s| s / seconds_per_point.max(1e-12) >= f64::from(min_points))
+        .unwrap_or(3600.0)
+}
+
+/// A grid label: `m:ss`, or `m:ss.s` when the step is under a second.
+pub fn clock(seconds: f64, step: f64) -> String {
+    let s = seconds.max(0.0);
+    if step < 1.0 {
+        let t = (s * 10.0).round() as i64;
+        format!("{}:{:02}.{}", t / 600, (t / 10) % 60, t % 10)
+    } else {
+        let t = s.round() as i64;
+        format!("{}:{:02}", t / 60, t % 60)
+    }
+}
+
+/// `next` moved by whole turns to be within 180° of `prev`, so a yaw curve
+/// doesn't jump at ±180°.
+pub fn unwrap_deg(prev: f64, next: f64) -> f64 {
+    next - 360.0 * ((next - prev) / 360.0).round()
+}
+
+/// One lane under an expanded path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lane {
+    Position,
+    Rotation,
+    Fov,
+}
+
+impl Lane {
+    pub const ALL: [Self; 3] = [Self::Position, Self::Rotation, Self::Fov];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Position => "Position",
+            Self::Rotation => "Rotation",
+            Self::Fov => "FOV",
+        }
+    }
+
+    /// The lane's value at the playhead (`None`: outside the path).
+    pub fn value(self, pose: Option<&CamPose>) -> String {
+        let Some(p) = pose else {
+            return "–".to_owned();
+        };
+        match self {
+            Self::Position => format!("{:.0}  {:.0}  {:.0}", p.pos[0], p.pos[1], p.pos[2]),
+            Self::Rotation => {
+                let a = p.game_angles();
+                format!("{:.0}°  {:.0}°  {:.0}°", a.pitch, a.yaw, a.roll)
+            }
+            Self::Fov => format!("{:.1}°", p.fov),
+        }
+    }
+
+    fn tip(self) -> &'static str {
+        match self {
+            Self::Position => "Position at the playhead: X, Y, Z in Source units",
+            Self::Rotation => {
+                "Angles at the playhead: pitch, yaw, roll. The curves are yaw (bright) and pitch"
+            }
+            Self::Fov => "Field of view at the playhead, and its curve",
+        }
+    }
+}
+
+/// The timeline's own state: the view, which paths are expanded and what
+/// the pointer is doing.
+#[derive(Default)]
+pub struct TimelineView {
+    /// The visible ticks; `None` shows the whole demo.
+    range: Option<(f64, f64)>,
+    /// The demo's tick range the view was made for.
+    full: (f64, f64),
+    /// Expanded paths, by index.
+    expanded: Vec<bool>,
+    drag: Option<KeyDrag>,
+    /// The target of the open right-click menu.
+    menu: Option<MenuTarget>,
+    /// The playhead last frame, to page the view only when it moves.
+    last_tick: Option<f64>,
+    /// Last frame's timeline area and axis, for the wheel.
+    last: Option<(Rect, Axis)>,
+    /// A zoom or Fit easing in: the range shown when it started, and when
+    /// (egui time, seconds).
+    ease: Option<((f64, f64), f64)>,
+    /// The range drawn this frame: `range()`, or on its way there.
+    shown: Option<(f64, f64)>,
+    /// Each path's key ticks last frame, to spot a key being added.
+    last_keys: Vec<Vec<f64>>,
+    /// The key that was just added (path, tick) and when, for its pop.
+    pop: Option<(usize, f64, f64)>,
+}
+
+/// How long a zoom or Fit takes to ease in, in seconds.
+pub const ZOOM_TIME: f64 = 0.18;
+/// How long a new key's diamond takes to pop in, in seconds.
+pub const POP_TIME: f64 = 0.25;
+
+#[derive(Clone, Copy, Debug)]
+struct KeyDrag {
+    path: usize,
+    /// Pointer tick less key tick when grabbed.
+    offset: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MenuTarget {
+    path: usize,
+    key: Option<usize>,
+}
+
+impl TimelineView {
+    fn range(&self) -> (f64, f64) {
+        self.range.unwrap_or(self.full)
+    }
+
+    /// Change the target range. An easing in progress carries on towards it.
+    fn set(&mut self, r: (f64, f64)) {
+        self.range = Some(r);
+    }
+
+    /// Change the range at once, ending any easing (drag-pan).
+    fn jump(&mut self, r: (f64, f64)) {
+        self.range = Some(r);
+        self.ease = None;
+        self.shown = None;
+    }
+
+    /// Ease from what is shown to `r` (`None`: the whole demo), over
+    /// [`ZOOM_TIME`], or at once with Reduce motion.
+    fn ease_to(&mut self, r: Option<(f64, f64)>, now: f64, motion: bool) {
+        let from = self.shown();
+        self.range = r;
+        self.ease = (motion && from != self.range()).then_some((from, now));
+    }
+
+    /// The range drawn this frame.
+    fn shown(&self) -> (f64, f64) {
+        self.shown.unwrap_or_else(|| self.range())
+    }
+
+    /// Work out this frame's shown range. True while it is still easing.
+    fn step(&mut self, now: f64) -> bool {
+        let to = self.range();
+        let shown = self.ease.and_then(|(from, start)| {
+            let p = crate::camera::progress(now - start, ZOOM_TIME)?;
+            let t = f64::from(egui::emath::easing::cubic_out(p));
+            Some((from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t))
+        });
+        if shown.is_none() {
+            self.ease = None;
+        }
+        self.shown = shown;
+        shown.is_some()
+    }
+
+    /// Spot a key added since last frame (K, Add key, the context menu) and
+    /// start its pop.
+    fn watch_keys(&mut self, keys: Vec<Vec<f64>>, now: f64, motion: bool) {
+        if let Some((path, tick)) = crate::path_view::added_key(&self.last_keys, &keys) {
+            self.pop = motion.then_some((path, tick, now));
+        }
+        self.last_keys = keys;
+    }
+
+    /// The size of key `tick` on path `path`, as a multiple of its normal
+    /// size: it springs up from nothing (with a little overshoot) when it
+    /// was just added.
+    fn key_scale(&self, path: usize, tick: f64, now: f64) -> f32 {
+        match self.pop {
+            Some((p, t, start)) if p == path && t == tick => {
+                crate::camera::progress(now - start, POP_TIME)
+                    .map_or(1.0, |p| egui::emath::easing::back_out(p).max(0.0))
+            }
+            _ => 1.0,
+        }
+    }
+
+    fn expanded(&self, i: usize) -> bool {
+        self.expanded.get(i).copied().unwrap_or(false)
+    }
+
+    fn toggle(&mut self, i: usize) {
+        if self.expanded.len() <= i {
+            self.expanded.resize(i + 1, false);
+        }
+        self.expanded[i] = !self.expanded[i];
+    }
+
+    /// Start over for a new demo.
+    fn sync(&mut self, full: (f64, f64)) {
+        if self.full != full {
+            *self = Self {
+                full,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn timeline_panel(
+    ui: &mut egui::Ui,
+    tl: Option<&Timeline>,
+    playback: &mut Playback,
+    bindings: &Bindings,
+    invoke: &mut MessageWriter<Invoke>,
+    ed: &mut Editor,
+    cam: &FlyCam,
+    view: &mut TimelineView,
+) {
+    ui.add_space(4.0);
+    let Some((tl, (lo, hi))) = tl.and_then(|t| Some((t, t.tick_range()?))) else {
+        ui.weak("Timeline: load a demo to scrub.");
+        ui.add_space(4.0);
+        return;
+    };
+    transport(ui, tl, (lo, hi), playback, bindings, invoke, ed);
+    ui.add_space(4.0);
+
+    let rate = tl.tick_rate();
+    let full = (lo.0, hi.0);
+    let min_span = rate.ticks_in(MIN_SPAN_SECONDS);
+    view.sync(full);
+    let now = ui.input(|i| i.time);
+    let keys = ed
+        .doc
+        .paths
+        .iter()
+        .map(|p| p.keys().iter().map(|k| k.tick.0).collect())
+        .collect();
+    view.watch_keys(keys, now, theme::motion(ui.ctx()));
+    if view.drag.is_some_and(|d| d.path >= ed.doc.paths.len()) {
+        view.drag = None;
+    }
+    wheel(ui, view, full, min_span);
+    let tick = playback.tick.0;
+    if view.last_tick != Some(tick) && view.drag.is_none() {
+        if let Some(r) = view.range {
+            view.set(follow(r, tick, full));
+        }
+        view.last_tick = Some(tick);
+    }
+    if let Some(r) = view.range {
+        view.set(clamp_view(r, full, min_span));
+    }
+
+    let top = ui.cursor().min.y;
+    let axis = ruler(ui, tl, rate, full, min_span, playback, ed, view);
+    let grid = grid_lines(&axis, rate, lo.0);
+
+    ui.spacing_mut().item_spacing.y = 1.0;
+    egui::ScrollArea::vertical()
+        .id_salt("timeline-tracks")
+        .max_height(TRACKS_MAX)
+        .auto_shrink([false, true])
+        .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            if ed.doc.paths.is_empty() {
+                empty_track(ui, &axis, &grid, full, bindings, playback, view);
+            }
+            for i in 0..ed.doc.paths.len() {
+                path_track(
+                    ui, &axis, &grid, rate, full, i, bindings, playback, invoke, ed, cam, view,
+                );
+            }
+        });
+    let area = Rect::from_min_max(
+        Pos2::new(axis.x0 - AXIS_PAD_LEFT, top),
+        Pos2::new(axis.x1 + AXIS_PAD_RIGHT, ui.cursor().min.y),
+    );
+    view.last = Some((area, axis));
+    ui.add_space(4.0);
+}
+
+/// Wheel zoom and sideways-scroll pan over last frame's tracks.
+fn wheel(ui: &egui::Ui, view: &mut TimelineView, full: (f64, f64), min_span: f64) {
+    let Some((area, axis)) = view.last else {
+        return;
+    };
+    let (pointer, scroll, zoom) = ui
+        .ctx()
+        .input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta, i.zoom_delta()));
+    let Some(p) = pointer.filter(|p| area.contains(*p)) else {
+        return;
+    };
+    // Only when nothing (a popup, a window) is over the timeline.
+    if ui.ctx().layer_id_at(p) != Some(ui.layer_id()) {
+        return;
+    }
+    // `axis` is what was drawn last frame, so the tick under the pointer is
+    // the one the user sees there, even while an earlier zoom eases in; it
+    // stays at the pointer's place on screen once this zoom lands.
+    let mut factor = (-f64::from(scroll.y) * ZOOM_PER_POINT).exp();
+    if (zoom - 1.0).abs() > f32::EPSILON {
+        factor /= f64::from(zoom);
+    }
+    let zooming = (factor - 1.0).abs() > 1e-9;
+    let mut r = view.range();
+    if zooming {
+        let x = p.x.clamp(axis.x0, axis.x1);
+        let at = f64::from((x - axis.x0) / (axis.x1 - axis.x0).max(1.0));
+        r = zoom_at(r, axis.tick(x), at, factor, full, min_span);
+    }
+    if scroll.x != 0.0 {
+        r = pan_by(r, -f64::from(scroll.x) * axis.ticks_per_point(), full);
+    }
+    if r != view.range() {
+        if zooming {
+            let now = ui.input(|i| i.time);
+            view.ease_to(Some(r), now, theme::motion(ui.ctx()));
+        } else {
+            view.jump(r);
+        }
+    }
+}
+
+/// Grid positions (ticks) and labels for the visible span.
+fn grid_lines(axis: &Axis, rate: TickRate, lo: f64) -> Vec<(f64, String)> {
+    let hz = rate.hz();
+    let step = grid_step(axis.ticks_per_point() / hz, GRID_POINTS);
+    let s0 = (axis.range.0 - lo) / hz;
+    let s1 = (axis.range.1 - lo) / hz;
+    let first = (s0 / step).ceil() as i64;
+    let last = (s1 / step).floor() as i64;
+    (first..=last.max(first - 1))
+        .take(200)
+        .map(|k| {
+            let s = k as f64 * step;
+            (lo + s * hz, clock(s, step))
+        })
+        .collect()
+}
+
+/// A timeline row: the name column (filled by `name`) and the track area,
+/// which senses clicks and drags.
+fn row(
+    ui: &mut egui::Ui,
+    salt: impl std::hash::Hash + std::fmt::Debug,
+    height: f32,
+    name: impl FnOnce(&mut egui::Ui, Rect),
+) -> (Rect, egui::Response) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        let (nr, _) = ui.allocate_exact_size(vec2(NAME_W, height), Sense::hover());
+        let mut child = ui.new_child(
+            UiBuilder::new()
+                .id_salt(salt)
+                .max_rect(nr.shrink2(vec2(6.0, 0.0)))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        name(&mut child, nr);
+        let (r, resp) = ui.allocate_exact_size(
+            vec2(ui.available_width().max(1.0), height),
+            Sense::click_and_drag(),
+        );
+        (r, resp)
+    })
+    .inner
+}
+
+fn small_button(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(RichText::new(text).size(12.0)).min_size(vec2(0.0, 22.0)),
+    )
+    .on_hover_text(tip)
+    .on_disabled_hover_text(tip)
+    .clicked()
+}
+
+/// The ruler with the Fit buttons in its name column. Returns the axis
+/// every track uses.
+#[allow(clippy::too_many_arguments)]
+fn ruler(
+    ui: &mut egui::Ui,
+    tl: &Timeline,
+    rate: TickRate,
+    full: (f64, f64),
+    min_span: f64,
+    playback: &mut Playback,
+    ed: &Editor,
+    view: &mut TimelineView,
+) -> Axis {
+    let tick = playback.tick.0;
+    let round = round_at(&tl.rounds, tick).map(round_span);
+    let path = ed.sel.active(&ed.doc).and_then(|p| p.tick_range());
+    let mut fit_to = None;
+    let (rect, resp) = row(ui, "tl-ruler", RULER_H, |ui, _| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.weak("Fit");
+        if small_button(ui, view.range.is_some(), "Demo", "Show the whole demo") {
+            fit_to = Some(None);
+        }
+        if small_button(ui, round.is_some(), "Round", "Show the playhead's round") {
+            fit_to = round.map(Some);
+        }
+        if small_button(ui, path.is_some(), "Path", "Show the active path") {
+            fit_to = path.map(|(a, b)| Some((a.0, b.0)));
+        }
+    });
+    let now = ui.input(|i| i.time);
+    match fit_to {
+        Some(None) => view.ease_to(None, now, theme::motion(ui.ctx())),
+        Some(Some((a, b))) => {
+            view.ease_to(
+                Some(fit(a, b, full, min_span)),
+                now,
+                theme::motion(ui.ctx()),
+            );
+        }
+        None => {}
+    }
+    if view.step(now) {
+        ui.ctx().request_repaint();
+    }
+    let axis = Axis {
+        range: view.shown(),
+        x0: rect.left() + AXIS_PAD_LEFT,
+        x1: rect.right() - AXIS_PAD_RIGHT,
+    };
+    RulerBar {
+        axis,
+        tick,
+        rounds: &tl.rounds,
+        kills: &tl.kills,
+        players: &tl.players,
+        rate,
+        lo: full.0,
+    }
+    .show(ui, rect, resp, full, playback, view);
+    axis
+}
+
+/// A round's span: freeze time to the next round's freeze time.
+fn round_span(r: &RoundSpan) -> (f64, f64) {
+    (
+        f64::from(r.start_tick.unwrap_or(r.end_tick)),
+        f64::from(r.official_end_tick.unwrap_or(r.end_tick)),
+    )
+}
+
+/// One kill-feed line, e.g. `A killed B (ak47, headshot)`. Names come from
+/// the demo, so this is for the UI only.
+fn kill_line(k: &KillEvent, players: &[Player]) -> String {
+    let name = |i: Option<u16>, none: &'static str| {
+        i.and_then(|i| players.get(usize::from(i)))
+            .map_or(none, |p| p.name.as_str())
+    };
+    let hs = if k.headshot { ", headshot" } else { "" };
+    format!(
+        "{} killed {} ({}{hs})",
+        name(k.attacker, "The world"),
+        name(k.victim, "a player"),
+        k.weapon
+    )
+}
+
+struct RulerBar<'a> {
+    axis: Axis,
+    tick: f64,
+    rounds: &'a [RoundSpan],
+    kills: &'a [KillEvent],
+    /// For the kill markers' hover text (names stay in the UI).
+    players: &'a [Player],
+    rate: TickRate,
+    lo: f64,
+}
+
+impl RulerBar<'_> {
+    fn show(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        mut resp: egui::Response,
+        full: (f64, f64),
+        playback: &mut Playback,
+        view: &mut TimelineView,
+    ) {
+        let axis = self.axis;
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, ui.visuals().extreme_bg_color);
+
+        let band = theme::egui_rgb(theme::S2);
+        let text = theme::egui_rgb(theme::MUTED);
+        for (i, r) in self.rounds.iter().enumerate() {
+            let (start, end) = round_span(r);
+            let a = axis.x(start);
+            let b = axis.x(end);
+            if b < rect.left() || a > rect.right() {
+                continue;
+            }
+            if i % 2 == 0 {
+                painter.rect_filled(
+                    Rect::from_min_max(Pos2::new(a, rect.top()), Pos2::new(b, rect.bottom())),
+                    0.0,
+                    band,
+                );
+            }
+            if let Some(fe) = r.freeze_end_tick {
+                let x = axis.x(f64::from(fe));
+                painter.line_segment(
+                    [
+                        Pos2::new(x, rect.top() + 14.0),
+                        Pos2::new(x, rect.top() + 22.0),
+                    ],
+                    Stroke::new(1.0, text),
+                );
+            }
+            // The number sticks to the left edge while its round is in view.
+            let left = a.max(rect.left());
+            if b - left > 18.0 {
+                painter.text(
+                    Pos2::new(left + 3.0, rect.top() + 2.0),
+                    Align2::LEFT_TOP,
+                    r.num.to_string(),
+                    FontId::proportional(10.0),
+                    text,
+                );
+            }
+        }
+
+        // The time grid along the bottom.
+        let grid_y = rect.bottom();
+        for (t, label) in grid_lines(&axis, self.rate, self.lo) {
+            let x = axis.x(t);
+            painter.line_segment(
+                [Pos2::new(x, grid_y - 4.0), Pos2::new(x, grid_y)],
+                Stroke::new(1.0, text),
+            );
+            painter.text(
+                Pos2::new(x + 3.0, grid_y - 1.0),
+                Align2::LEFT_BOTTOM,
+                label,
+                FontId::proportional(10.0),
+                text.gamma_multiply(0.8),
+            );
+        }
+
+        // Kill markers in the attacker's team colour; a light ring for a
+        // headshot.
+        let outline = theme::egui_rgb(theme::S0);
+        let kill_y = rect.top() + KILL_Y;
+        let kill_ticks: Vec<f64> = self.kills.iter().map(|k| f64::from(k.tick)).collect();
+        for (k, &t) in self.kills.iter().zip(&kill_ticks) {
+            let ring = if k.headshot {
+                theme::egui_rgb(theme::TEXT)
+            } else {
+                outline
+            };
+            painter.circle(
+                Pos2::new(axis.x(t), kill_y),
+                KILL_SIZE,
+                theme::team_egui(k.attacker_team),
+                Stroke::new(1.0, ring),
+            );
+        }
+        let on_kill_row = |y: f32| (y - kill_y).abs() <= KILL_SIZE + 3.0;
+        if let Some(p) = resp.hover_pos()
+            && on_kill_row(p.y)
+        {
+            let hits = axis.near(p.x, &kill_ticks, KILL_SIZE + 2.0);
+            if !hits.is_empty() {
+                resp = resp.on_hover_ui_at_pointer(|ui| {
+                    for &i in hits.iter().take(KILL_TIPS) {
+                        ui.label(kill_line(&self.kills[i], self.players));
+                    }
+                    if hits.len() > KILL_TIPS {
+                        ui.weak(format!("and {} more", hits.len() - KILL_TIPS));
+                    }
+                    ui.weak("Click to jump to the kill");
+                });
+            }
+        }
+
+        let x = axis.x(self.tick);
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(2.0, theme::egui_rgb(theme::ACCENT)),
+        );
+        painter.circle_filled(
+            Pos2::new(x, rect.top() + 3.0),
+            4.0,
+            theme::egui_rgb(theme::ACCENT_START),
+        );
+
+        if resp.dragged_by(PointerButton::Middle) {
+            pan(view, &axis, resp.drag_delta().x, full);
+            ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+            return;
+        }
+        let Some(pos) = resp.interact_pointer_pos() else {
+            return;
+        };
+        if resp.clicked()
+            && on_kill_row(pos.y)
+            && let Some(i) = axis.hit(pos.x, &kill_ticks, KILL_SIZE + 2.0)
+        {
+            playback.playing = false;
+            playback.tick = Tick::from_int(self.kills[i].tick).clamp(Tick(full.0), Tick(full.1));
+            return;
+        }
+        if resp.clicked() || resp.dragged_by(PointerButton::Primary) {
+            scrub(playback, &axis, pos.x, full);
+        }
+    }
+}
+
+/// Move the playhead to `x`, kept inside the view (so a scrub dragged past
+/// the end doesn't page the view) and the demo.
+fn scrub(playback: &mut Playback, axis: &Axis, x: f32, full: (f64, f64)) {
+    let t = axis
+        .tick(x.clamp(axis.x0, axis.x1))
+        .clamp(axis.range.0, axis.range.1)
+        .clamp(full.0, full.1);
+    playback.playing = false;
+    playback.tick = Tick::new(t);
+}
+
+fn pan(view: &mut TimelineView, axis: &Axis, dx: f32, full: (f64, f64)) {
+    if dx != 0.0 {
+        let r = pan_by(view.range(), -f64::from(dx) * axis.ticks_per_point(), full);
+        view.jump(r);
+    }
+}
+
+/// Track background: faint grid lines and the playhead.
+fn track_back(painter: &egui::Painter, rect: Rect, axis: &Axis, grid: &[(f64, String)], tick: f64) {
+    let line = theme::egui_rgb(theme::LINE);
+    for (t, _) in grid {
+        let x = axis.x(*t);
+        painter.line_segment(
+            [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+            Stroke::new(1.0, line),
+        );
+    }
+    let x = axis.x(tick);
+    painter.line_segment(
+        [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+        Stroke::new(2.0, theme::egui_rgb(theme::ACCENT)),
+    );
+}
+
+fn diamond(painter: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
+    // Painted: egui's fonts have no U+25C6.
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x, c.y - r),
+            Pos2::new(c.x + r, c.y),
+            Pos2::new(c.x, c.y + r),
+            Pos2::new(c.x - r, c.y),
+        ],
+        fill,
+        Stroke::new(1.0, theme::egui_rgb(theme::S0)),
+    ));
+}
+
+/// The row shown when there are no paths: scrub and pan still work.
+fn empty_track(
+    ui: &mut egui::Ui,
+    axis: &Axis,
+    grid: &[(f64, String)],
+    full: (f64, f64),
+    bindings: &Bindings,
+    playback: &mut Playback,
+    view: &mut TimelineView,
+) {
+    let (rect, resp) = row(ui, "tl-empty", TRACK_H, |ui, _| {
+        ui.weak("No camera paths");
+    });
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+    track_back(&painter, rect, axis, grid, playback.tick.0);
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        with_chord(
+            "Add a key to start a camera path",
+            &bindings.chords_label(Action::AddKeyframe),
+        ),
+        FontId::proportional(12.0),
+        ui.visuals().weak_text_color(),
+    );
+    if resp.dragged() {
+        pan(view, axis, resp.drag_delta().x, full);
+        ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
+    } else if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        scrub(playback, axis, p.x, full);
+    }
+}
+
+/// What a right-click menu item asks for.
+enum MenuAct {
+    GoTo(usize),
+    SetFromView(usize),
+    Delete(usize),
+    AddKey,
+    FitPath,
+}
+
+/// A path's track and, when expanded, its lanes.
+#[allow(clippy::too_many_arguments)]
+fn path_track(
+    ui: &mut egui::Ui,
+    axis: &Axis,
+    grid: &[(f64, String)],
+    rate: TickRate,
+    full: (f64, f64),
+    i: usize,
+    bindings: &Bindings,
+    playback: &mut Playback,
+    invoke: &mut MessageWriter<Invoke>,
+    ed: &mut Editor,
+    cam: &FlyCam,
+    view: &mut TimelineView,
+) {
+    let active = ed.sel.path == i;
+    let expanded = view.expanded(i);
+    let path = &ed.doc.paths[i];
+    let name = path.name.clone();
+    let keys: Vec<f64> = path.keys().iter().map(|k| k.tick.0).collect();
+    let span = path.tick_range().map(|(a, b)| (a.0, b.0));
+    let accent = theme::egui_rgb(theme::ACCENT);
+
+    let mut toggle = false;
+    let mut pick = false;
+    let (rect, resp) = row(ui, ("tl-track", i), TRACK_H, |ui, nr| {
+        if active {
+            ui.painter()
+                .rect_filled(nr, 2.0, theme::egui_rgb(theme::S2));
+            ui.painter().rect_filled(
+                Rect::from_min_size(nr.min, vec2(3.0, nr.height())),
+                0.0,
+                accent,
+            );
+        }
+        let (ar, ares) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+        let colour = if ares.hovered() {
+            theme::egui_rgb(theme::TEXT)
+        } else {
+            theme::egui_rgb(theme::MUTED)
+        };
+        expander(ui.painter(), ar.center(), expanded, colour);
+        if ares
+            .on_hover_text(if expanded {
+                "Hide the Position, Rotation and FOV lanes"
+            } else {
+                "Show the Position, Rotation and FOV lanes"
+            })
+            .clicked()
+        {
+            toggle = true;
+        }
+        let text = if active {
+            RichText::new(&name)
+                .font(theme::semibold(13.0))
+                .color(theme::egui_rgb(theme::TEXT))
+        } else {
+            RichText::new(&name).color(theme::egui_rgb(theme::MUTED))
+        };
+        ui.scope(|ui| {
+            ui.set_max_width(NAME_W - 90.0);
+            if ui
+                .add(egui::Label::new(text).sense(Sense::click()).truncate())
+                .on_hover_text("Make this the active path")
+                .clicked()
+            {
+                pick = true;
+            }
+        });
+        let n = keys.len();
+        ui.painter().text(
+            Pos2::new(nr.right() - 8.0, nr.center().y),
+            Align2::RIGHT_CENTER,
+            if n == 1 {
+                "1 key".to_owned()
+            } else {
+                format!("{n} keys")
+            },
+            FontId::proportional(11.0),
+            ui.visuals().weak_text_color(),
+        );
+    });
+    if toggle {
+        view.toggle(i);
+    }
+    if pick && !active {
+        ed.sel.path = i;
+        ed.sel.key = None;
+    }
+
+    // Track: span band and keys.
+    let painter = ui.painter_at(rect);
+    let fill = if active {
+        theme::egui_rgb(theme::S2)
+    } else {
+        ui.visuals().extreme_bg_color
+    };
+    painter.rect_filled(rect, 2.0, fill);
+    track_back(&painter, rect, axis, grid, playback.tick.0);
+    let key_y = rect.center().y;
+    let now = ui.input(|inp| inp.time);
+    let dim = if active { 1.0 } else { 0.45 };
+    if let Some((a, b)) = span {
+        let (a, b) = (axis.x(a), axis.x(b));
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(a, key_y - 1.5),
+                Pos2::new(b.max(a + 1.0), key_y + 1.5),
+            ),
+            1.0,
+            accent.gamma_multiply(0.5 * dim),
+        );
+    }
+    for (k, &t) in keys.iter().enumerate() {
+        let fill = if active && ed.sel.key == Some(k) {
+            accent
+        } else {
+            theme::egui_rgb(theme::KEY_DOT).gamma_multiply(dim)
+        };
+        let size = KEY_SIZE * view.key_scale(i, t, now);
+        if (size - KEY_SIZE).abs() > f32::EPSILON {
+            ui.ctx().request_repaint();
+        }
+        diamond(&painter, Pos2::new(axis.x(t), key_y), size, fill);
+    }
+    let mut act = None;
+    path_input(
+        ui, &resp, axis, full, i, key_y, KEY_SIZE, &keys, playback, ed, view,
+    );
+    context_menu(&resp, i, &keys, bindings, view, &mut act);
+
+    if expanded {
+        let eval = ed.doc.paths[i].evaluator(rate);
+        let pose = eval.as_ref().and_then(|e| e.eval_tick(playback.tick));
+        for lane in Lane::ALL {
+            let mut nav = None;
+            let (rect, resp) = row(ui, ("tl-lane", i, lane.label()), LANE_H, |ui, nr| {
+                ui.add_space(22.0);
+                ui.label(
+                    RichText::new(lane.label())
+                        .size(12.0)
+                        .color(theme::egui_rgb(theme::MUTED)),
+                )
+                .on_hover_text(lane.tip());
+                ui.painter().text(
+                    Pos2::new(nr.right() - 40.0, nr.center().y),
+                    Align2::RIGHT_CENTER,
+                    lane.value(pose.as_ref()),
+                    FontId::monospace(11.0),
+                    theme::egui_rgb(theme::TEXT),
+                );
+                nav = lane_nav(ui, nr, &ed.doc.paths[i], playback.tick);
+            });
+            if let Some(k) = nav {
+                go_to(i, k, &keys, full, playback, ed);
+            }
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+            track_back(&painter, rect, axis, grid, playback.tick.0);
+            if let Some(e) = &eval
+                && let Some((a, b)) = span
+            {
+                lane_curve(&painter, rect, axis, rate, e, (a, b), lane);
+            }
+            let y = rect.center().y;
+            for (k, &t) in keys.iter().enumerate() {
+                let fill = if active && ed.sel.key == Some(k) {
+                    accent
+                } else {
+                    theme::egui_rgb(theme::KEY_DOT).gamma_multiply(0.8 * dim)
+                };
+                diamond(&painter, Pos2::new(axis.x(t), y), LANE_KEY_SIZE, fill);
+            }
+            path_input(
+                ui,
+                &resp,
+                axis,
+                full,
+                i,
+                y,
+                LANE_KEY_SIZE,
+                &keys,
+                playback,
+                ed,
+                view,
+            );
+            context_menu(&resp, i, &keys, bindings, view, &mut act);
+        }
+    }
+
+    match act {
+        Some(MenuAct::GoTo(k)) => go_to(i, k, &keys, full, playback, ed),
+        Some(MenuAct::SetFromView(k)) => {
+            select(ed, i, Some(k));
+            let tick = ed.doc.paths[i].keys()[k].tick;
+            let pose = editor::current_pose(&ed.view, cam);
+            editor::edit_key(&mut ed.doc, &mut ed.sel, editor::key_at(tick, pose));
+        }
+        Some(MenuAct::Delete(k)) => {
+            select(ed, i, Some(k));
+            editor::delete_selected(&mut ed.doc, &mut ed.sel);
+        }
+        Some(MenuAct::AddKey) => {
+            select(ed, i, None);
+            invoke.write(Invoke(Action::AddKeyframe));
+        }
+        Some(MenuAct::FitPath) => {
+            if let Some((a, b)) = span {
+                let min_span = rate.ticks_in(MIN_SPAN_SECONDS);
+                let now = ui.input(|i| i.time);
+                view.ease_to(
+                    Some(fit(a, b, full, min_span)),
+                    now,
+                    theme::motion(ui.ctx()),
+                );
+            }
+        }
+        None => {}
+    }
+}
+
+/// The expand triangle: pointing right when closed, down when open.
+fn expander(p: &egui::Painter, c: Pos2, open: bool, colour: Color32) {
+    let pts = if open {
+        vec![
+            Pos2::new(c.x - 4.5, c.y - 2.5),
+            Pos2::new(c.x + 4.5, c.y - 2.5),
+            Pos2::new(c.x, c.y + 3.0),
+        ]
+    } else {
+        vec![
+            Pos2::new(c.x - 2.5, c.y - 4.5),
+            Pos2::new(c.x + 3.0, c.y),
+            Pos2::new(c.x - 2.5, c.y + 4.5),
+        ]
+    };
+    p.add(egui::Shape::convex_polygon(pts, colour, Stroke::NONE));
+}
+
+/// A lane's key navigator (previous / next key from the playhead), two
+/// painted arrows at the name column's right edge. Returns the key to go to.
+fn lane_nav(
+    ui: &mut egui::Ui,
+    nr: Rect,
+    path: &sightline_core::CameraPath,
+    tick: Tick,
+) -> Option<usize> {
+    let mut go = None;
+    for (forward, dx) in [(false, -26.0), (true, -12.0)] {
+        let target = editor::neighbour_key(path, tick, forward);
+        let r = Rect::from_center_size(Pos2::new(nr.right() + dx, nr.center().y), vec2(14.0, 16.0));
+        let resp = ui.interact(
+            r,
+            ui.id().with(("lane-nav", forward)),
+            if target.is_some() {
+                Sense::click()
+            } else {
+                Sense::hover()
+            },
+        );
+        let colour = if target.is_none() {
+            ui.visuals().weak_text_color().gamma_multiply(0.5)
+        } else if resp.hovered() {
+            theme::egui_rgb(theme::TEXT)
+        } else {
+            theme::egui_rgb(theme::MUTED)
+        };
+        let c = r.center();
+        let (tip, base) = if forward {
+            (c.x + 3.5, c.x - 2.5)
+        } else {
+            (c.x - 3.5, c.x + 2.5)
+        };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                Pos2::new(base, c.y - 4.5),
+                Pos2::new(tip, c.y),
+                Pos2::new(base, c.y + 4.5),
+            ],
+            colour,
+            Stroke::NONE,
+        ));
+        let resp = resp.on_hover_text(if forward { "Next key" } else { "Previous key" });
+        if resp.clicked() {
+            go = target;
+        }
+    }
+    go
+}
+
+/// A lane's curve over the path's visible span: Rotation draws yaw and
+/// pitch, FOV its value. Position has none.
+fn lane_curve(
+    painter: &egui::Painter,
+    rect: Rect,
+    axis: &Axis,
+    rate: TickRate,
+    eval: &PathEvaluator,
+    span: (f64, f64),
+    lane: Lane,
+) {
+    if lane == Lane::Position {
+        return;
+    }
+    let a = span.0.max(axis.range.0);
+    let b = span.1.min(axis.range.1);
+    if b <= a {
+        return;
+    }
+    let (xa, xb) = (axis.x(a), axis.x(b));
+    let n = (((xb - xa) / CURVE_STEP).ceil() as usize).clamp(1, 2000);
+    let mut yaw: Vec<f64> = Vec::with_capacity(n + 1);
+    let mut pitch: Vec<f64> = Vec::with_capacity(n + 1);
+    let mut xs = Vec::with_capacity(n + 1);
+    for s in 0..=n {
+        let x = xa + (xb - xa) * s as f32 / n as f32;
+        let t = axis.tick(x).clamp(a, b);
+        let pose = eval.eval_raw(rate.seconds(Tick::new(t)));
+        xs.push(x);
+        match lane {
+            Lane::Rotation => {
+                let g = pose.game_angles();
+                let y = yaw.last().map_or(g.yaw, |&p| unwrap_deg(p, g.yaw));
+                yaw.push(y);
+                pitch.push(g.pitch);
+            }
+            _ => yaw.push(pose.fov),
+        }
+    }
+    let (mut lo, mut hi) = yaw
+        .iter()
+        .chain(&pitch)
+        .fold((f64::MAX, f64::MIN), |(l, h), &v| (l.min(v), h.max(v)));
+    if hi - lo < CURVE_MIN_RANGE {
+        let mid = (lo + hi) / 2.0;
+        lo = mid - CURVE_MIN_RANGE / 2.0;
+        hi = mid + CURVE_MIN_RANGE / 2.0;
+    }
+    let (top, bottom) = (rect.top() + 4.0, rect.bottom() - 4.0);
+    let to_pts = |vals: &[f64]| -> Vec<Pos2> {
+        xs.iter()
+            .zip(vals)
+            .map(|(&x, &v)| {
+                let f = ((v - lo) / (hi - lo)) as f32;
+                Pos2::new(x, bottom - (bottom - top) * f)
+            })
+            .collect()
+    };
+    if !pitch.is_empty() {
+        painter.add(egui::Shape::line(
+            to_pts(&pitch),
+            Stroke::new(1.25, theme::egui_rgb(theme::MUTED).gamma_multiply(0.8)),
+        ));
+    }
+    painter.add(egui::Shape::line(
+        to_pts(&yaw),
+        Stroke::new(
+            1.5,
+            theme::egui_rgb(theme::ACCENT_START).gamma_multiply(0.9),
+        ),
+    ));
+}
+
+fn select(ed: &mut Editor, path: usize, key: Option<usize>) {
+    ed.sel.path = path;
+    ed.sel.key = key;
+}
+
+fn go_to(
+    path: usize,
+    key: usize,
+    keys: &[f64],
+    full: (f64, f64),
+    playback: &mut Playback,
+    ed: &mut Editor,
+) {
+    let Some(&t) = keys.get(key) else {
+        return;
+    };
+    select(ed, path, Some(key));
+    playback.playing = false;
+    playback.tick = Tick::new(t.clamp(full.0, full.1));
+}
+
+/// Pointer handling shared by a path's track and lanes: click a key to
+/// select it and go to it, click elsewhere to make the path active and
+/// scrub, drag a key in time, drag elsewhere (or middle-drag) to pan.
+#[allow(clippy::too_many_arguments)]
+fn path_input(
+    ui: &egui::Ui,
+    resp: &egui::Response,
+    axis: &Axis,
+    full: (f64, f64),
+    i: usize,
+    key_y: f32,
+    size: f32,
+    keys: &[f64],
+    playback: &mut Playback,
+    ed: &mut Editor,
+    view: &mut TimelineView,
+) {
+    let hit_at = |p: Pos2| {
+        ((p.y - key_y).abs() <= size + 5.0)
+            .then(|| axis.hit(p.x, keys, size + 3.0))
+            .flatten()
+    };
+    let ctx = ui.ctx();
+    if view.drag.is_none()
+        && let Some(p) = resp.hover_pos()
+        && hit_at(p).is_some()
+    {
+        ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+    }
+    if resp.drag_started_by(PointerButton::Primary) {
+        let origin = ctx.input(|inp| inp.pointer.press_origin());
+        if let Some(o) = origin
+            && let Some(k) = hit_at(o)
+        {
+            select(ed, i, Some(k));
+            view.drag = Some(KeyDrag {
+                path: i,
+                offset: axis.tick(o.x) - keys[k],
+            });
+        }
+    }
+    let mine = view.drag.filter(|d| d.path == i);
+    if let Some(d) = mine
+        && resp.dragged_by(PointerButton::Primary)
+    {
+        ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+        if let Some(p) = resp.interact_pointer_pos()
+            && ed.sel.path == i
+            && let Some(k) = ed.sel.key
+            && let Some(&key) = ed.doc.paths[i].keys().get(k)
+        {
+            let t = drag_tick(axis.tick(p.x), d.offset, full);
+            if key.tick.0 != t {
+                // A taken tick is refused; the key waits until the pointer
+                // passes it.
+                editor::edit_key(
+                    &mut ed.doc,
+                    &mut ed.sel,
+                    CameraKey {
+                        tick: Tick::new(t),
+                        ..key
+                    },
+                );
+            }
+        }
+    } else if resp.dragged() {
+        pan(view, axis, resp.drag_delta().x, full);
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+    }
+    if resp.drag_stopped() {
+        view.drag = None;
+    }
+    if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if let Some(k) = hit_at(p) {
+            go_to(i, k, keys, full, playback, ed);
+        } else {
+            if ed.sel.path != i {
+                select(ed, i, None);
+            }
+            scrub(playback, axis, p.x, full);
+        }
+    }
+    if resp.secondary_clicked() {
+        let key = resp.interact_pointer_pos().and_then(hit_at);
+        if ed.sel.path != i || key.is_some() {
+            select(ed, i, key);
+        }
+        view.menu = Some(MenuTarget { path: i, key });
+    }
+}
+
+/// The right-click menu on a path's rows.
+fn context_menu(
+    resp: &egui::Response,
+    i: usize,
+    keys: &[f64],
+    bindings: &Bindings,
+    view: &TimelineView,
+    act: &mut Option<MenuAct>,
+) {
+    let target = view.menu.filter(|m| m.path == i);
+    resp.context_menu(
+        |ui| match target.and_then(|m| m.key).filter(|&k| k < keys.len()) {
+            Some(k) => {
+                ui.weak(format!("Key {} · tick {:.0}", k + 1, keys[k]));
+                if ui.button("Go to").clicked() {
+                    *act = Some(MenuAct::GoTo(k));
+                }
+                if ui
+                    .button("Set from view")
+                    .on_hover_text(
+                        "Replace this key's position, angles and FOV with the current view",
+                    )
+                    .clicked()
+                {
+                    *act = Some(MenuAct::SetFromView(k));
+                }
+                ui.separator();
+                if ui
+                    .button(with_chord(
+                        "Delete key",
+                        &bindings.chords_label(Action::DeleteKeyframe),
+                    ))
+                    .clicked()
+                {
+                    *act = Some(MenuAct::Delete(k));
+                }
+            }
+            None => {
+                if ui
+                    .button(with_chord(
+                        "Add key at playhead",
+                        &bindings.chords_label(Action::AddKeyframe),
+                    ))
+                    .clicked()
+                {
+                    *act = Some(MenuAct::AddKey);
+                }
+                if ui
+                    .add_enabled(!keys.is_empty(), egui::Button::new("Fit path"))
+                    .clicked()
+                {
+                    *act = Some(MenuAct::FitPath);
+                }
+            }
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sightline_core::{QEulerAngles, Quaternion};
+    use sightline_demo::Team;
+
+    const FULL: (f64, f64) = (0.0, 10_000.0);
+
+    fn axis() -> Axis {
+        Axis {
+            range: (100.0, 300.0),
+            x0: 10.0,
+            x1: 110.0,
+        }
+    }
+
+    #[test]
+    fn axis_maps_both_ways_unclamped() {
+        let a = axis();
+        assert_eq!(a.x(200.0), 60.0);
+        assert_eq!(a.tick(60.0), 200.0);
+        assert_eq!(a.x(400.0), 160.0);
+        assert_eq!(a.tick(-40.0), 0.0);
+        assert_eq!(a.ticks_per_point(), 2.0);
+    }
+
+    #[test]
+    fn hit_picks_the_nearest_marker_and_near_lists_all() {
+        let a = Axis {
+            range: (0.0, 100.0),
+            x0: 0.0,
+            x1: 100.0,
+        };
+        let keys = [10.0, 14.0, 80.0];
+        assert_eq!(a.hit(13.0, &keys, 5.0), Some(1));
+        assert_eq!(a.hit(11.0, &keys, 5.0), Some(0));
+        assert_eq!(a.hit(50.0, &keys, 5.0), None);
+        assert_eq!(a.hit(50.0, &[], 5.0), None);
+        assert_eq!(a.near(12.0, &keys, 2.0), vec![0, 1]);
+        assert!(a.near(50.0, &keys, 2.0).is_empty());
+    }
+
+    #[test]
+    fn views_stay_inside_the_demo_and_above_the_minimum() {
+        assert_eq!(clamp_view((-50.0, 50.0), FULL, 10.0), (0.0, 100.0));
+        assert_eq!(
+            clamp_view((9_990.0, 10_090.0), FULL, 10.0),
+            (9_900.0, 10_000.0)
+        );
+        assert_eq!(clamp_view((500.0, 502.0), FULL, 32.0), (500.0, 532.0));
+        assert_eq!(clamp_view((-5.0, 20_000.0), FULL, 32.0), FULL);
+        // A demo shorter than the minimum shows all of it.
+        assert_eq!(clamp_view((0.0, 5.0), (0.0, 10.0), 32.0), (0.0, 10.0));
+    }
+
+    #[test]
+    fn zoom_keeps_the_anchor_in_place() {
+        let r = (1_000.0, 3_000.0);
+        let z = zoom_about(r, 1_500.0, 0.5, FULL, 32.0);
+        assert_eq!(z, (1_250.0, 2_250.0));
+        // The anchor is a quarter of the way in, before and after.
+        assert_eq!((1_500.0 - z.0) / (z.1 - z.0), 0.25);
+        // Out as far as the demo goes, and in no further than the minimum.
+        assert_eq!(zoom_about(r, 2_000.0, 100.0, FULL, 32.0), FULL);
+        let tight = zoom_about(r, 2_000.0, 1e-6, FULL, 32.0);
+        assert!((tight.1 - tight.0 - 32.0).abs() < 1e-9);
+        assert!(tight.0 <= 2_000.0 && 2_000.0 <= tight.1);
+    }
+
+    #[test]
+    fn pan_stops_at_the_ends() {
+        assert_eq!(pan_by((100.0, 300.0), 50.0, FULL), (150.0, 350.0));
+        assert_eq!(pan_by((100.0, 300.0), -500.0, FULL), (0.0, 200.0));
+        assert_eq!(pan_by((9_000.0, 9_500.0), 900.0, FULL), (9_500.0, 10_000.0));
+    }
+
+    #[test]
+    fn view_pages_only_when_the_playhead_leaves_it() {
+        let r = (1_000.0, 2_000.0);
+        assert_eq!(follow(r, 1_500.0, FULL), r);
+        assert_eq!(follow(r, 2_500.0, FULL), (2_400.0, 3_400.0));
+        assert_eq!(follow(r, 50.0, FULL), (0.0, 1_000.0));
+    }
+
+    #[test]
+    fn fit_pads_and_respects_the_minimum() {
+        let f = fit(1_000.0, 2_000.0, FULL, 32.0);
+        assert!((f.0 - 940.0).abs() < 1e-9 && (f.1 - 2_060.0).abs() < 1e-9);
+        // One key: the minimum span, centred on it.
+        assert_eq!(fit(500.0, 500.0, FULL, 32.0), (484.0, 516.0));
+        assert_eq!(fit(0.0, 10_000.0, FULL, 32.0), FULL);
+    }
+
+    #[test]
+    fn dragged_keys_land_on_whole_ticks_inside_the_demo() {
+        assert_eq!(drag_tick(1_000.4, 0.0, FULL), 1_000.0);
+        assert_eq!(drag_tick(1_000.6, 0.0, FULL), 1_001.0);
+        // Grabbed 2.3 ticks right of the key's centre.
+        assert_eq!(drag_tick(1_010.0, 2.3, FULL), 1_008.0);
+        assert_eq!(drag_tick(-40.0, 0.0, FULL), 0.0);
+        assert_eq!(drag_tick(12_000.0, 0.0, FULL), 10_000.0);
+    }
+
+    #[test]
+    fn grid_steps_and_labels() {
+        // 64 ticks/s, 2 ticks per point: 1/32 s per point, 90 pt is 2.8 s.
+        assert_eq!(grid_step(1.0 / 32.0, 90.0), 5.0);
+        assert_eq!(grid_step(0.001, 90.0), 0.1);
+        assert_eq!(grid_step(100.0, 90.0), 3600.0);
+        assert_eq!(clock(75.0, 5.0), "1:15");
+        assert_eq!(clock(59.6, 1.0), "1:00");
+        assert_eq!(clock(61.25, 0.25), "1:01.3");
+        assert_eq!(clock(-1.0, 1.0), "0:00");
+    }
+
+    #[test]
+    fn grid_lines_cover_the_view() {
+        let rate = TickRate::CS2_DEMO;
+        // 640 ticks (10 s) over 640 points: grid every 2 s (90 pt is 1.4 s).
+        let a = Axis {
+            range: (6_400.0, 7_040.0),
+            x0: 0.0,
+            x1: 640.0,
+        };
+        let g = grid_lines(&a, rate, 0.0);
+        let labels: Vec<&str> = g.iter().map(|(_, l)| l.as_str()).collect();
+        assert_eq!(labels, ["1:40", "1:42", "1:44", "1:46", "1:48", "1:50"]);
+        assert_eq!(g[0].0, 6_400.0);
+    }
+
+    #[test]
+    fn yaw_unwraps_across_the_seam() {
+        assert_eq!(unwrap_deg(170.0, -170.0), 190.0);
+        assert_eq!(unwrap_deg(-170.0, 170.0), -190.0);
+        assert_eq!(unwrap_deg(10.0, 20.0), 20.0);
+        assert_eq!(unwrap_deg(350.0, -5.0), 355.0);
+    }
+
+    #[test]
+    fn lane_values_read_at_the_playhead() {
+        let pose = CamPose {
+            pos: [-1234.4, 567.6, 89.0],
+            rot: Quaternion::from_euler(QEulerAngles {
+                pitch: 10.0,
+                yaw: -90.0,
+                roll: 0.0,
+            }),
+            fov: 75.25,
+        };
+        assert_eq!(Lane::Position.value(Some(&pose)), "-1234  568  89");
+        assert_eq!(Lane::Rotation.value(Some(&pose)), "10°  -90°  0°");
+        assert_eq!(Lane::Fov.value(Some(&pose)), "75.2°");
+        assert_eq!(Lane::Fov.value(None), "–");
+    }
+
+    #[test]
+    fn a_new_demo_resets_the_view() {
+        let mut v = TimelineView::default();
+        v.sync(FULL);
+        v.set((10.0, 500.0));
+        v.toggle(2);
+        assert!(v.expanded(2) && !v.expanded(0));
+        v.sync(FULL);
+        assert_eq!(v.range(), (10.0, 500.0));
+        v.sync((0.0, 20_000.0));
+        assert_eq!(v.range(), (0.0, 20_000.0));
+        assert!(!v.expanded(2));
+    }
+
+    #[test]
+    fn kill_lines_name_both_sides() {
+        let players = [
+            Player {
+                name: "Alpha".into(),
+                steamid: None,
+            },
+            Player {
+                name: "Bravo".into(),
+                steamid: None,
+            },
+        ];
+        let mut k = KillEvent {
+            tick: 10,
+            attacker: Some(0),
+            victim: Some(1),
+            attacker_team: Team::T,
+            victim_team: Team::Ct,
+            weapon: "ak47".into(),
+            headshot: true,
+        };
+        assert_eq!(
+            kill_line(&k, &players),
+            "Alpha killed Bravo (ak47, headshot)"
+        );
+        k.attacker = None;
+        k.victim = Some(9);
+        k.headshot = false;
+        assert_eq!(kill_line(&k, &players), "The world killed a player (ak47)");
+    }
+
+    #[test]
+    fn zoom_lands_the_anchor_under_the_pointer() {
+        // Mid-ease: the target is 2000..4000 but 0..10000 is drawn, and the
+        // pointer is 80% across, over tick 8000. Zooming in again puts 8000
+        // 80% across the new target, where the pointer is.
+        let r = zoom_at((2000.0, 4000.0), 8000.0, 0.8, 0.5, FULL, 10.0);
+        assert!((r.1 - r.0 - 1000.0).abs() < 1e-9);
+        assert!((r.0 + 0.8 * 1000.0 - 8000.0).abs() < 1e-9);
+        // When nothing eases, it is zoom_about.
+        assert_eq!(
+            zoom_at((2000.0, 4000.0), 2500.0, 0.25, 0.5, FULL, 10.0),
+            zoom_about((2000.0, 4000.0), 2500.0, 0.5, FULL, 10.0),
+        );
+    }
+
+    #[test]
+    fn zoom_eases_to_its_target() {
+        let mut v = TimelineView {
+            full: FULL,
+            ..TimelineView::default()
+        };
+        v.ease_to(Some((2000.0, 4000.0)), 10.0, true);
+        // The target is set at once; what's drawn starts at the old range.
+        assert_eq!(v.range(), (2000.0, 4000.0));
+        assert!(v.step(10.0));
+        assert_eq!(v.shown(), FULL);
+        assert!(v.step(10.0 + ZOOM_TIME / 2.0));
+        let (a, b) = v.shown();
+        assert!(a > 0.0 && a < 2000.0 && b < 10_000.0 && b > 4000.0);
+        assert!(!v.step(10.0 + ZOOM_TIME + 1e-6));
+        assert_eq!(v.shown(), (2000.0, 4000.0));
+        // Fit Demo eases back out; Reduce motion jumps.
+        v.ease_to(None, 20.0, true);
+        assert!(v.step(20.05));
+        v.ease_to(Some((1.0, 2.0)), 30.0, false);
+        assert!(!v.step(30.0));
+        assert_eq!(v.shown(), (1.0, 2.0));
+        // A drag-pan ends any easing.
+        v.ease_to(Some((5000.0, 6000.0)), 40.0, true);
+        v.jump((100.0, 200.0));
+        assert!(!v.step(40.01));
+        assert_eq!(v.shown(), (100.0, 200.0));
+    }
+
+    #[test]
+    fn new_key_pops() {
+        let mut v = TimelineView::default();
+        v.watch_keys(vec![vec![0.0, 64.0]], 0.0, true);
+        assert_eq!(v.key_scale(0, 32.0, 1.0), 1.0);
+        v.watch_keys(vec![vec![0.0, 32.0, 64.0]], 1.0, true);
+        assert_eq!(v.key_scale(0, 32.0, 1.0), 0.0);
+        assert!(
+            v.key_scale(0, 32.0, 1.0 + POP_TIME * 0.6) > 1.0,
+            "overshoots"
+        );
+        assert_eq!(v.key_scale(0, 32.0, 1.0 + POP_TIME + 1e-6), 1.0);
+        assert_eq!(v.key_scale(0, 0.0, 1.1), 1.0, "other keys stay put");
+        // Reduce motion: no pop.
+        v.watch_keys(vec![vec![0.0, 16.0, 32.0, 64.0]], 2.0, false);
+        assert_eq!(v.key_scale(0, 16.0, 2.0), 1.0);
+    }
+}
