@@ -23,6 +23,7 @@ mod editor;
 mod files;
 mod hlae_setup;
 mod key_gizmo;
+mod key_preview;
 mod locomotion;
 mod map_import;
 mod map_mesh;
@@ -170,6 +171,7 @@ fn main() -> ExitCode {
                 check_now: hlae_check,
             },
             window_icon::WindowIconPlugin,
+            key_preview::KeyPreviewPlugin,
         ));
     if let Some(path) = screenshot {
         app.add_plugins(capture::CapturePlugin(path));

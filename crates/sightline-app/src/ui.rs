@@ -68,6 +68,8 @@ pub struct Editor<'w> {
     pub project: ResMut<'w, ProjectState>,
     pub view: ResMut<'w, PathView>,
     pub preview: Res<'w, PathPreview>,
+    pub hover: Res<'w, crate::editor::CurveHover>,
+    pub key_preview: ResMut<'w, crate::key_preview::KeyPreview>,
 }
 
 /// The Render tab's resources.
@@ -353,6 +355,16 @@ fn ui(
             &mut shell.windows,
             &mut shell.invoke,
             ed,
+        );
+        crate::key_preview::panel(
+            &ctx,
+            rest,
+            tl.tick_rate(),
+            &mut playback,
+            &ed.doc,
+            &ed.sel,
+            &ed.view,
+            &mut ed.key_preview,
         );
     }
     if tl.is_none() && !status.is_loading() && shell.hover.0.is_none() {
@@ -729,23 +741,33 @@ fn viewport_toolbar(
                     });
                 });
             let (text, colour) = match preview_text(&ed.preview, &add_key) {
+                _ if let Some(h) = ed.hover.0 => (
+                    format!(
+                        "Click to add a key at tick {} on this curve; drag to move it.",
+                        h.key.tick.0
+                    ),
+                    theme::egui_rgb(theme::ACCENT),
+                ),
                 Some((t, true)) => (t, theme::egui_rgb(theme::ACCENT)),
                 Some((t, false)) if matches!(*ed.preview, PathPreview::NeedsKeys { .. }) => {
                     (t, WARN.gamma_multiply(theme::breathe(ui)))
                 }
                 Some((t, false)) => (t, WARN),
                 None if ed.sel.key.is_some() => (
-                    "Drag an arrow to move the key, a ring to turn it. Ctrl snaps turns to 5°."
+                    "Drag an arrow to move the key, a ring to turn it. Ctrl snaps turns to 5°.                      Ctrl+click a curve to add a key."
                         .to_owned(),
                     theme::egui_rgb(theme::MUTED),
                 ),
-                None => (
-                    with_chord(
+                None => {
+                    let mut t = with_chord(
                         "Right-drag to look, WASD QE to fly, Shift for speed. Add a key",
                         &add_key,
-                    ),
-                    theme::egui_rgb(theme::MUTED),
-                ),
+                    );
+                    if ed.doc.paths.iter().any(CameraPath::can_eval) {
+                        t.push_str("; Ctrl+click a curve to add one on it.");
+                    }
+                    (t, theme::egui_rgb(theme::MUTED))
+                }
             };
             ui.add_space(4.0);
             egui::Frame::new()

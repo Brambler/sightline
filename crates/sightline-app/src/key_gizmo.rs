@@ -29,6 +29,7 @@ pub struct KeyGizmos;
 pub fn key_gizmo_config() -> GizmoConfig {
     let mut c = GizmoConfig {
         depth_bias: -1.0,
+        render_layers: bevy::camera::visibility::RenderLayers::layer(crate::camera::EDIT_LAYER),
         ..default()
     };
     c.line.width = 3.0;

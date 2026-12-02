@@ -36,6 +36,8 @@ impl Plugin for EditorPlugin {
             .init_resource::<ProjectState>()
             .init_resource::<PathPreview>()
             .init_resource::<KeyDrag>()
+            .init_resource::<CurveHover>()
+            .init_resource::<crate::path_view::PathSamples>()
             .init_resource::<crate::key_gizmo::KeyGizmo>()
             .add_message::<OpenProject>()
             .add_message::<SaveProject>()
@@ -60,6 +62,8 @@ impl Plugin for EditorPlugin {
                         .after(playback::reset_on_new_demo)
                         .after(crate::camera::frame_new_demo),
                     hotkeys,
+                    crate::path_view::update_samples,
+                    curve_hover,
                     crate::key_gizmo::key_gizmo,
                     pick_and_drag,
                     settle_history,
@@ -205,6 +209,18 @@ struct Drag {
     offset: Vec3,
 }
 
+/// With Ctrl held over a path's curve: the key a click there would add.
+/// Set by [`curve_hover`], drawn by `path_view::draw_paths`, named in the
+/// viewport's hint and used by [`pick_and_drag`].
+#[derive(Resource, Default, Debug, Clone, Copy)]
+pub struct CurveHover(pub Option<CurveHit>);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CurveHit {
+    pub path: usize,
+    pub key: CameraKey,
+}
+
 // ---------------------------------------------------------------------------
 // Pure edits (unit tested).
 
@@ -236,6 +252,27 @@ pub fn add_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool 
     let replaced = path.keys().iter().any(|k| k.tick == key.tick);
     sel.key = Some(path.insert(key));
     replaced
+}
+
+/// The key to add on a path's curve at `tick`: rounded to a whole tick, with
+/// the curve's own position, rotation and FOV there, so the curve doesn't
+/// move (exactly for linear and cubic position and FOV, where the curve
+/// through the new key is the same curve; sCubic rotation shifts a little,
+/// see the tests). `None` if the path can't be evaluated, or the rounded
+/// tick is on or outside the path's ends or on an existing key.
+pub fn insert_on_curve(path: &CameraPath, tick: f64, rate: TickRate) -> Option<CameraKey> {
+    let (lo, hi) = path.tick_range()?;
+    let t = tick.round();
+    if t <= lo.0 || t >= hi.0 || path.keys().iter().any(|k| k.tick.0 == t) {
+        return None;
+    }
+    let pose = path.evaluator(rate)?.eval_tick(Tick::new(t))?;
+    Some(CameraKey {
+        tick: Tick::new(t),
+        pos: pose.pos,
+        rot: pose.rot,
+        fov: pose.fov,
+    })
 }
 
 /// Remove the selected key. Returns false if nothing was selected.
@@ -741,9 +778,156 @@ fn hotkeys(
 
 /// Pixels within which a click picks a key.
 const PICK_RADIUS: f32 = 14.0;
+/// Pixels within which Ctrl+click picks a path's curve.
+const CURVE_RADIUS: f32 = 10.0;
+/// Pixels within which a click picks a key's frustum lines.
+const FRUSTUM_RADIUS: f32 = 8.0;
 
-/// Left-click a keyframe gizmo to select it; drag to move it on the plane
-/// facing the camera (hold Alt to move it horizontally instead).
+fn ctrl_held(keys: &ButtonInput<KeyCode>) -> bool {
+    keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+}
+
+/// The key whose eye is nearest the cursor, within [`PICK_RADIUS`]:
+/// (distance, path, key, world position).
+fn pick_key(
+    camera: &Camera,
+    gt: &GlobalTransform,
+    doc: &Document,
+    c: Vec2,
+) -> Option<(f32, usize, usize, Vec3)> {
+    let mut best: Option<(f32, usize, usize, Vec3)> = None;
+    for (pi, path) in doc.paths.iter().enumerate() {
+        for (ki, key) in path.keys().iter().enumerate() {
+            let w = world_pos(key.pos);
+            let Ok(p) = camera.world_to_viewport(gt, w) else {
+                continue;
+            };
+            let d = p.distance(c);
+            if d <= PICK_RADIUS && best.is_none_or(|b| d < b.0) {
+                best = Some((d, pi, ki, w));
+            }
+        }
+    }
+    best
+}
+
+/// The key whose frustum lines pass nearest the cursor, within
+/// [`FRUSTUM_RADIUS`]: (distance, path, key).
+fn pick_frustum(
+    camera: &Camera,
+    gt: &GlobalTransform,
+    doc: &Document,
+    aspect: f64,
+    c: Vec2,
+) -> Option<(f32, usize, usize)> {
+    let mut best: Option<(f32, usize, usize)> = None;
+    for (pi, path) in doc.paths.iter().enumerate() {
+        for (ki, key) in path.keys().iter().enumerate() {
+            let pts = crate::path_view::frustum(key, aspect)
+                .map(|p| camera.world_to_viewport(gt, world_pos(p)).ok());
+            for (a, b) in crate::path_view::FRUSTUM_EDGES {
+                let (Some(a), Some(b)) = (pts[a], pts[b]) else {
+                    continue;
+                };
+                let (d, _) = crate::path_view::closest_on_segment(c, a, b);
+                if d <= FRUSTUM_RADIUS && best.is_none_or(|x| d < x.0) {
+                    best = Some((d, pi, ki));
+                }
+            }
+        }
+    }
+    best
+}
+
+/// The key a Ctrl+click at `c` would add on an evaluated path's curve.
+fn pick_curve(
+    camera: &Camera,
+    gt: &GlobalTransform,
+    doc: &Document,
+    samples: &crate::path_view::PathSamples,
+    rate: TickRate,
+    c: Vec2,
+) -> Option<CurveHit> {
+    let mut best: Option<(f32, usize, f64)> = None;
+    for (pi, s) in samples.samples.iter().enumerate() {
+        if !s.evaluated {
+            continue;
+        }
+        let pts: Vec<Option<Vec2>> = s
+            .line
+            .iter()
+            .map(|&p| camera.world_to_viewport(gt, world_pos(p)).ok())
+            .collect();
+        if let Some((d, t)) = crate::path_view::curve_hit(&pts, &s.ticks, c, CURVE_RADIUS)
+            && best.is_none_or(|b| d < b.0)
+        {
+            best = Some((d, pi, t));
+        }
+    }
+    let (_, path, tick) = best?;
+    let key = insert_on_curve(doc.paths.get(path)?, tick, rate)?;
+    Some(CurveHit { path, key })
+}
+
+/// Is the cursor free to pick in the viewport: inside it, not over egui,
+/// and the free camera is showing?
+fn viewport_cursor(
+    window: &Window,
+    rect: &ViewportRect,
+    egui: &EguiWantsInput,
+    view: &PathView,
+) -> Option<Vec2> {
+    let c = window.cursor_position()?;
+    let free = rect.contains(c)
+        && !egui.is_pointer_over_area()
+        && !egui.is_using_pointer()
+        && !egui.is_popup_open()
+        && view.pose.is_none();
+    free.then_some(c)
+}
+
+/// With Ctrl held and the mouse free, find the key a click on the curve
+/// would add ([`CurveHover`]). A key's eye under the cursor wins: a click
+/// there picks the key.
+#[allow(clippy::too_many_arguments)]
+fn curve_hover(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    egui: Res<EguiWantsInput>,
+    rect: Res<ViewportRect>,
+    view: Res<PathView>,
+    window: Single<&Window, With<PrimaryWindow>>,
+    camera: Single<(&Camera, &GlobalTransform), With<ViewportCamera>>,
+    demo: Option<Res<DemoTimeline>>,
+    doc: Res<Document>,
+    samples: Res<crate::path_view::PathSamples>,
+    drag: Res<KeyDrag>,
+    gizmo: Res<KeyGizmo>,
+    mut hover: ResMut<CurveHover>,
+) {
+    let (camera, gt) = *camera;
+    let hit = if ctrl_held(&keys)
+        && drag.0.is_none()
+        && !gizmo.grabbing()
+        && !buttons.pressed(MouseButton::Right)
+        && let Some(c) = viewport_cursor(&window, &rect, &egui, &view)
+        && pick_key(camera, gt, &doc, c).is_none()
+    {
+        let rate = demo.map_or_else(TickRate::default, |d| d.0.tick_rate());
+        pick_curve(camera, gt, &doc, &samples, rate, c)
+    } else {
+        None
+    };
+    if hover.0 != hit {
+        hover.0 = hit;
+    }
+}
+
+/// Left-click a keyframe to select it; drag to move it on the plane facing
+/// the camera (hold Alt to move it horizontally instead). A click picks, in
+/// order: a key's eye; with Ctrl, a point on a path's curve, which adds a
+/// key there (on the curve's own pose, so the path keeps its shape) and
+/// drags it; a key's frustum lines. A click on nothing deselects.
 #[allow(clippy::too_many_arguments)]
 fn pick_and_drag(
     buttons: Res<ButtonInput<MouseButton>>,
@@ -754,6 +938,7 @@ fn pick_and_drag(
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform), With<ViewportCamera>>,
     gizmo: Res<KeyGizmo>,
+    hover: Res<CurveHover>,
     mut drag: ResMut<KeyDrag>,
     mut doc: ResMut<Document>,
     mut sel: ResMut<Selection>,
@@ -790,34 +975,27 @@ fn pick_and_drag(
         return;
     }
 
-    if !buttons.just_pressed(MouseButton::Left) || view.pose.is_some() {
+    if !buttons.just_pressed(MouseButton::Left) {
         return;
     }
-    let Some(c) = cursor else {
+    let Some(c) = viewport_cursor(&window, &rect, &egui, &view) else {
         return;
     };
-    if !rect.contains(c)
-        || egui.is_pointer_over_area()
-        || egui.is_using_pointer()
-        || egui.is_popup_open()
-    {
-        return;
-    }
 
-    let mut best: Option<(f32, usize, usize, Vec3)> = None;
-    for (pi, path) in doc.paths.iter().enumerate() {
-        for (ki, key) in path.keys().iter().enumerate() {
-            let w = world_pos(key.pos);
-            let Ok(p) = camera.world_to_viewport(gt, w) else {
-                continue;
-            };
-            let d = p.distance(c);
-            if d <= PICK_RADIUS && best.is_none_or(|b| d < b.0) {
-                best = Some((d, pi, ki, w));
-            }
-        }
-    }
-    let Some((_, path, key, w)) = best else {
+    let picked = if let Some((_, path, key, w)) = pick_key(camera, gt, &doc, c) {
+        Some((path, key, w))
+    } else if let Some(h) = hover.0.filter(|_| ctrl_held(&keys))
+        && h.path < doc.paths.len()
+    {
+        let key = doc.paths[h.path].insert(h.key);
+        Some((h.path, key, world_pos(h.key.pos)))
+    } else {
+        pick_frustum(camera, gt, &doc, f64::from(view.frame_aspect()), c).map(|(_, path, key)| {
+            let w = world_pos(doc.paths[path].keys()[key].pos);
+            (path, key, w)
+        })
+    };
+    let Some((path, key, w)) = picked else {
         sel.key = None;
         return;
     };
@@ -928,6 +1106,115 @@ mod tests {
             QEulerAngles::default(),
             90.0,
         )
+    }
+
+    /// A curving path: five keys turning, climbing and zooming.
+    fn curvy(smoothing: Smoothing) -> CameraPath {
+        let mut p = CameraPath::new("p");
+        set_smoothing(&mut p, smoothing);
+        let keys = [
+            (0, [0.0, 0.0, 64.0], (0.0, 0.0, 0.0), 90.0),
+            (64, [200.0, 80.0, 96.0], (10.0, 40.0, 0.0), 80.0),
+            (160, [260.0, 320.0, 64.0], (-5.0, 120.0, 10.0), 70.0),
+            (200, [100.0, 400.0, 128.0], (20.0, 170.0, -5.0), 95.0),
+            (320, [-150.0, 250.0, 80.0], (0.0, 250.0, 0.0), 60.0),
+        ];
+        for (t, pos, (pitch, yaw, roll), fov) in keys {
+            p.insert(CameraKey::from_euler(
+                Tick::from_int(t),
+                pos,
+                QEulerAngles { pitch, yaw, roll },
+                fov,
+            ));
+        }
+        p
+    }
+
+    /// The largest differences in position (units), rotation (degrees) and
+    /// FOV (degrees) between two paths, over 200 points of their range.
+    fn largest_change(a: &CameraPath, b: &CameraPath) -> (f64, f64, f64) {
+        let rate = TickRate::CS2_DEMO;
+        let (ea, eb) = (a.evaluator(rate).unwrap(), b.evaluator(rate).unwrap());
+        let (lo, hi) = a.tick_range().unwrap();
+        let mut worst = (0.0_f64, 0.0_f64, 0.0_f64);
+        for i in 0..=200 {
+            let t = Tick::new(lo.0 + (hi.0 - lo.0) * f64::from(i) / 200.0);
+            let (pa, pb) = (ea.eval_tick(t).unwrap(), eb.eval_tick(t).unwrap());
+            let dp = (0..3)
+                .map(|k| (pa.pos[k] - pb.pos[k]).abs())
+                .fold(0.0, f64::max);
+            let dot = pa.rot.dot(pb.rot).abs().min(1.0);
+            let dr = 2.0 * dot.acos().to_degrees();
+            worst = (
+                worst.0.max(dp),
+                worst.1.max(dr),
+                worst.2.max((pa.fov - pb.fov).abs()),
+            );
+        }
+        worst
+    }
+
+    #[test]
+    fn insert_on_curve_takes_the_curves_pose() {
+        let p = curvy(Smoothing::Cubic);
+        let rate = TickRate::CS2_DEMO;
+        let k = insert_on_curve(&p, 100.4, rate).unwrap();
+        assert_eq!(k.tick, Tick::from_int(100), "rounded to a whole tick");
+        let pose = p.evaluator(rate).unwrap().eval_tick(k.tick).unwrap();
+        assert_eq!((k.pos, k.rot, k.fov), (pose.pos, pose.rot, pose.fov));
+    }
+
+    #[test]
+    fn insert_on_curve_refuses_ends_keys_and_short_paths() {
+        let p = curvy(Smoothing::Cubic);
+        let rate = TickRate::CS2_DEMO;
+        // On or past an end, or rounding onto one.
+        for t in [-5.0, 0.0, 0.4, 319.6, 320.0, 400.0] {
+            assert!(insert_on_curve(&p, t, rate).is_none(), "{t}");
+        }
+        // On an existing key's tick.
+        assert!(insert_on_curve(&p, 64.3, rate).is_none());
+        assert!(insert_on_curve(&p, 1.0, rate).is_some());
+        // A cubic path with three keys can't be evaluated.
+        let mut short = CameraPath::new("s");
+        for t in [0, 64, 128] {
+            short.insert(key(t, f64::from(t)));
+        }
+        assert!(insert_on_curve(&short, 32.0, rate).is_none());
+    }
+
+    #[test]
+    fn inserting_on_a_cubic_curve_keeps_its_shape() {
+        let p = curvy(Smoothing::Cubic);
+        let mut q = p.clone();
+        for t in [17.0, 100.0, 181.0, 290.0] {
+            q.insert(insert_on_curve(&p, t, TickRate::CS2_DEMO).unwrap());
+        }
+        let (pos, rot, fov) = largest_change(&p, &q);
+        // Position and FOV are HLAE's clamped spline: the spline through
+        // the added points is the same spline.
+        assert!(pos < 1e-6, "position moved {pos}");
+        assert!(fov < 1e-6, "FOV moved {fov}");
+        // sCubic rotation is solved iteratively per key, so it shifts a
+        // little: 0.18° on this path, well under a degree.
+        assert!(rot < ROTATION_SHIFT, "rotation moved {rot} degrees");
+    }
+
+    /// How far (degrees) sCubic rotation may move when keys are added on
+    /// the curve, in `inserting_on_a_cubic_curve_keeps_its_shape`.
+    const ROTATION_SHIFT: f64 = 0.5;
+
+    #[test]
+    fn inserting_on_a_linear_curve_is_exact() {
+        let p = curvy(Smoothing::Linear);
+        let mut q = p.clone();
+        for t in [17.0, 100.0, 181.0, 290.0] {
+            q.insert(insert_on_curve(&p, t, TickRate::CS2_DEMO).unwrap());
+        }
+        let (pos, rot, fov) = largest_change(&p, &q);
+        assert!(pos < 1e-9 && fov < 1e-9, "{pos} {fov}");
+        // Only rounding: acos near 1 is coarse.
+        assert!(rot < 1e-4, "{rot}");
     }
 
     #[test]

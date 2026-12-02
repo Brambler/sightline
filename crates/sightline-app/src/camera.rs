@@ -225,6 +225,8 @@ fn spawn_cameras(mut commands: Commands, mut egui_settings: ResMut<EguiGlobalSet
         }),
         cam,
         ViewportCamera,
+        // The scene (layer 0) and the editing gizmos.
+        RenderLayers::from_layers(&[0, EDIT_LAYER]),
     ));
     commands.spawn((
         PrimaryEguiContext,
@@ -403,6 +405,24 @@ pub struct Shown {
     pub fov: f32,
 }
 
+/// A Source camera (position, rotation, horizontal FOV in degrees) as the
+/// renderer shows it, through `coords` only. The viewport camera and the key
+/// preview (`key_preview`) both use this, so the preview frames exactly what
+/// the path camera shows at the key.
+pub fn shown_from_source(pos: [f64; 3], rot: Quaternion, fov: f64) -> Shown {
+    let [x, y, z] = coords::source_to_world(pos);
+    let r = coords::source_camera_to_world(rot);
+    Shown {
+        pos: Vec3::new(x as f32, y as f32, z as f32),
+        rot: Quat::from_xyzw(r.x as f32, r.y as f32, r.z as f32, r.w as f32).normalize(),
+        fov: coords::source_fov_to_vertical(fov) as f32,
+    }
+}
+
+/// Render layer of the editing gizmos (camera paths, the key gizmo): the
+/// viewport camera draws it, the key preview doesn't.
+pub const EDIT_LAYER: usize = 1;
+
 /// A glide in progress (on-screen only; see the module docs).
 #[derive(Resource, Default, Debug)]
 pub struct Glide {
@@ -458,13 +478,7 @@ pub fn apply_transform(
         Some(p) => (p.pos, p.rot, p.fov),
         None => (cam.pos, Quaternion::from_euler(cam.angles()), cam.fov),
     };
-    let [x, y, z] = coords::source_to_world(pos);
-    let r = coords::source_camera_to_world(rot);
-    let target = Shown {
-        pos: Vec3::new(x as f32, y as f32, z as f32),
-        rot: Quat::from_xyzw(r.x as f32, r.y as f32, r.z as f32, r.w as f32).normalize(),
-        fov: coords::source_fov_to_vertical(fov) as f32,
-    };
+    let target = shown_from_source(pos, rot, fov);
 
     let next = match view.next {
         CameraMove::Auto if view.wanted != glide.wanted => CameraMove::Glide,

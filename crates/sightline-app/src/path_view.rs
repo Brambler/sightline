@@ -22,7 +22,7 @@ use sightline_core::{CameraKey, CameraPath, Tick, TickRate};
 
 use crate::camera::{PathView, ViewportCamera};
 use crate::demo::DemoTimeline;
-use crate::editor::Selection;
+use crate::editor::{CurveHover, Selection};
 use crate::project::Document;
 use crate::scene::world_pos;
 use crate::theme;
@@ -58,6 +58,8 @@ pub struct Samples {
     /// The evaluated curve, or straight lines between keys when the path
     /// can't be evaluated yet.
     pub line: Vec<[f64; 3]>,
+    /// The tick of each point of `line` (the key ticks when not evaluated).
+    pub ticks: Vec<f64>,
     pub marks: Vec<Mark>,
     pub evaluated: bool,
 }
@@ -92,6 +94,7 @@ pub fn sample_path(path: &CameraPath, rate: TickRate) -> Samples {
     let Some(eval) = path.evaluator(rate) else {
         return Samples {
             line: path.keys().iter().map(|k| k.pos).collect(),
+            ticks: path.keys().iter().map(|k| k.tick.0).collect(),
             marks: Vec::new(),
             evaluated: false,
         };
@@ -106,12 +109,19 @@ pub fn sample_path(path: &CameraPath, rate: TickRate) -> Samples {
     let span = hi.0 - lo.0;
     let step = (span / MAX_SAMPLES).max(1.0);
     let mut line = Vec::new();
+    let mut ticks = Vec::new();
+    let mut push = |t: f64| {
+        if let Some(p) = at(t) {
+            line.push(p);
+            ticks.push(t);
+        }
+    };
     let mut t = lo.0;
     while t < hi.0 {
-        line.extend(at(t));
+        push(t);
         t += step;
     }
-    line.extend(at(hi.0));
+    push(hi.0);
 
     let spacing = rate.ticks_in(1.0 / f64::from(MARKS_PER_SECOND));
     let mut marks = Vec::new();
@@ -133,9 +143,48 @@ pub fn sample_path(path: &CameraPath, rate: TickRate) -> Samples {
     }
     Samples {
         line,
+        ticks,
         marks,
         evaluated: true,
     }
+}
+
+/// The closest point of segment `a`-`b` to `p`: its distance, and how far
+/// along the segment it is (0 at `a`, 1 at `b`).
+pub fn closest_on_segment(p: Vec2, a: Vec2, b: Vec2) -> (f32, f32) {
+    let ab = b - a;
+    let len2 = ab.length_squared();
+    let s = if len2 > 1e-12 {
+        ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (p.distance(a + ab * s), s)
+}
+
+/// The point of a drawn curve nearest the cursor, within `radius` pixels:
+/// its distance and its tick, interpolated between the two samples either
+/// side. `points` are the curve's samples on screen (`None` where a sample
+/// is off screen or behind the camera, which breaks the line there) and
+/// `ticks` their ticks.
+pub fn curve_hit(
+    points: &[Option<Vec2>],
+    ticks: &[f64],
+    cursor: Vec2,
+    radius: f32,
+) -> Option<(f32, f64)> {
+    let mut best: Option<(f32, f64)> = None;
+    for (i, pair) in points.windows(2).enumerate() {
+        let (Some(a), Some(b)) = (pair[0], pair[1]) else {
+            continue;
+        };
+        let (d, s) = closest_on_segment(cursor, a, b);
+        if d <= radius && best.is_none_or(|(bd, _)| d < bd) {
+            let (t0, t1) = (ticks[i], ticks[i + 1]);
+            best = Some((d, t0 + (t1 - t0) * f64::from(s)));
+        }
+    }
+    best
 }
 
 /// The two short lines of a speed tick: one across the curve horizontally,
@@ -148,17 +197,19 @@ pub fn mark_lines(m: &Mark) -> [([f64; 3], [f64; 3]); 2] {
     [across(side), across(up)]
 }
 
-/// Camera frustum for a key: the eye, then the four far corners (top-left,
-/// top-right, bottom-right, bottom-left), then the tip of the "up" marker
-/// above the top edge, which shows roll.
-pub fn frustum(key: &CameraKey) -> [[f64; 3]; 6] {
+/// Camera frustum for a key, `aspect` (width / height) wide: the eye, then
+/// the four far corners (top-left, top-right, bottom-right, bottom-left),
+/// then the tip of the "up" marker above the top edge, which shows roll.
+/// The aspect is the render's (`PathView::frame_aspect`), so the frustum
+/// shows what the shot frames.
+pub fn frustum(key: &CameraKey, aspect: f64) -> [[f64; 3]; 6] {
     // Source camera axes: x forward, y left, z up.
     let fwd = key.rot.rotate([1.0, 0.0, 0.0]);
     let left = key.rot.rotate([0.0, 1.0, 0.0]);
     let up = key.rot.rotate([0.0, 0.0, 1.0]);
     let d = FRUSTUM_DEPTH;
     let h = d * (coords::source_fov_to_vertical(key.fov) / 2.0).tan();
-    let w = h * 16.0 / 9.0;
+    let w = h * aspect;
     let c = add(key.pos, scale(fwd, d));
     let corner = |sx: f64, sy: f64| add(add(c, scale(left, sx * w)), scale(up, sy * h));
     [
@@ -180,6 +231,7 @@ pub struct PathGizmos;
 pub fn path_gizmo_config() -> GizmoConfig {
     GizmoConfig {
         depth_bias: -1.0,
+        render_layers: bevy::camera::visibility::RenderLayers::layer(crate::camera::EDIT_LAYER),
         ..default()
     }
 }
@@ -209,13 +261,45 @@ pub fn added_key(old: &[Vec<f64>], new: &[Vec<f64>]) -> Option<(usize, f64)> {
     found
 }
 
-/// Samples per path, rebuilt when the paths or the tick rate change.
-#[derive(Default)]
-pub struct SampleCache {
+/// Every path's samples, rebuilt when the paths or the tick rate change.
+/// Shared by drawing and by picking the curve (`editor::curve_hover`), so
+/// what you click is what's drawn.
+#[derive(Resource, Default)]
+pub struct PathSamples {
     paths: Vec<CameraPath>,
     rate: Option<TickRate>,
-    samples: Vec<Samples>,
-    /// The ring around a just-added key: its position and when it started.
+    pub samples: Vec<Samples>,
+}
+
+impl PathSamples {
+    /// Resample if the paths or the rate changed since the last call.
+    pub fn refresh(&mut self, paths: &[CameraPath], rate: TickRate) {
+        if self.paths != paths || self.rate != Some(rate) {
+            self.samples = paths.iter().map(|p| sample_path(p, rate)).collect();
+            self.paths = paths.to_vec();
+            self.rate = Some(rate);
+        }
+    }
+}
+
+/// Keep [`PathSamples`] in step with the document. Runs before picking.
+pub fn update_samples(
+    doc: Res<Document>,
+    demo: Option<Res<DemoTimeline>>,
+    mut samples: ResMut<PathSamples>,
+) {
+    let rate = demo.map_or_else(TickRate::default, |d| d.0.tick_rate());
+    if samples.paths != doc.paths || samples.rate != Some(rate) {
+        samples.refresh(&doc.paths, rate);
+    }
+}
+
+/// What `draw_paths` remembers between frames: the paths last seen (to spot
+/// an added key) and the ring around a just-added key, its position and when
+/// it started.
+#[derive(Default)]
+pub struct RingState {
+    paths: Vec<CameraPath>,
     ring: Option<([f64; 3], f64)>,
 }
 
@@ -231,42 +315,37 @@ pub fn draw_paths(
     doc: Res<Document>,
     sel: Res<Selection>,
     view: Res<PathView>,
-    demo: Option<Res<DemoTimeline>>,
+    samples: Res<PathSamples>,
+    hover: Res<CurveHover>,
     time: Res<Time<Real>>,
     user: Option<Res<crate::settings::UserSettingsFile>>,
     camera: Query<&GlobalTransform, With<ViewportCamera>>,
-    mut cache: Local<SampleCache>,
+    mut state: Local<RingState>,
     mut gizmos: Gizmos<PathGizmos>,
 ) {
     let now = time.elapsed_secs_f64();
-    if cache.paths != doc.paths {
+    let aspect = f64::from(view.frame_aspect());
+    if state.paths != doc.paths {
         let motion = user.is_none_or(|u| !u.settings.reduce_motion);
-        if let Some((pi, tick)) = added_key(&key_ticks(&cache.paths), &key_ticks(&doc.paths))
+        if let Some((pi, tick)) = added_key(&key_ticks(&state.paths), &key_ticks(&doc.paths))
             && motion
         {
             let key = doc.paths[pi].keys().iter().find(|k| k.tick.0 == tick);
-            cache.ring = key.map(|k| (ring_centre(k), now));
+            state.ring = key.map(|k| (ring_centre(k, aspect), now));
         }
+        state.paths.clone_from(&doc.paths);
     }
     let cam = camera.single().ok();
     // Looking through the path camera: the gizmos would sit in the lens.
     if view.pose.is_some() {
-        cache.paths.clone_from(&doc.paths);
-        cache.rate = None;
-        draw_ring(&mut cache.ring, now, cam, &mut gizmos);
+        draw_ring(&mut state.ring, now, cam, &mut gizmos);
         return;
-    }
-    let rate = demo.map_or_else(TickRate::default, |d| d.0.tick_rate());
-    if cache.paths != doc.paths || cache.rate != Some(rate) {
-        cache.samples = doc.paths.iter().map(|p| sample_path(p, rate)).collect();
-        cache.paths = doc.paths.clone();
-        cache.rate = Some(rate);
     }
 
     let accent = theme::bevy_rgb(theme::ACCENT);
     let start = theme::bevy_rgb(theme::ACCENT_START);
     let dim = theme::bevy_rgb(theme::TEXT).with_alpha(0.35);
-    for (pi, (path, s)) in doc.paths.iter().zip(&cache.samples).enumerate() {
+    for (pi, (path, s)) in doc.paths.iter().zip(&samples.samples).enumerate() {
         let active = pi == sel.path;
         let color = if active { accent } else { dim };
         let line = if s.evaluated {
@@ -283,22 +362,55 @@ pub fn draw_paths(
         for (ki, key) in path.keys().iter().enumerate() {
             let selected = active && sel.key == Some(ki);
             let c = if selected { start } else { color };
-            let [eye, tl, tr, br, bl, tip] = frustum(key).map(world_pos);
-            for corner in [tl, tr, br, bl] {
-                gizmos.line(eye, corner, c);
-            }
-            gizmos.linestrip([tl, tr, br, bl, tl], c);
-            gizmos.linestrip([tl, tip, tr], c);
+            draw_frustum(&mut gizmos, key, aspect, c);
         }
     }
 
-    draw_ring(&mut cache.ring, now, cam, &mut gizmos);
+    // Ctrl over a curve: the key a click would add, as a dot and a faint
+    // frustum.
+    if let (Some(h), Some(cam)) = (hover.0, cam) {
+        let at = world_pos(h.key.pos);
+        let iso = Isometry3d::new(at, cam.rotation());
+        let radius = HOVER_DOT * cam.translation().distance(at);
+        gizmos.circle(iso, radius, start);
+        draw_frustum(&mut gizmos, &h.key, aspect, start.with_alpha(0.5));
+    }
+
+    draw_ring(&mut state.ring, now, cam, &mut gizmos);
 }
+
+/// The hover dot's radius as a share of its distance from the camera.
+pub const HOVER_DOT: f32 = 0.008;
+
+fn draw_frustum(gizmos: &mut Gizmos<PathGizmos>, key: &CameraKey, aspect: f64, c: Color) {
+    let [eye, tl, tr, br, bl, tip] = frustum(key, aspect).map(world_pos);
+    for corner in [tl, tr, br, bl] {
+        gizmos.line(eye, corner, c);
+    }
+    gizmos.linestrip([tl, tr, br, bl, tl], c);
+    gizmos.linestrip([tl, tip, tr], c);
+}
+
+/// The frustum's lines as pairs of corner indices into [`frustum`]'s array,
+/// as drawn: the four edges from the eye, the far rectangle and the up
+/// marker. Picking a frustum tests these.
+pub const FRUSTUM_EDGES: [(usize, usize); 10] = [
+    (0, 1),
+    (0, 2),
+    (0, 3),
+    (0, 4),
+    (1, 2),
+    (2, 3),
+    (3, 4),
+    (4, 1),
+    (1, 5),
+    (5, 2),
+];
 
 /// Where a new key's ring spreads from: the middle of its frustum, straight
 /// ahead of the key (Source units).
-pub fn ring_centre(key: &CameraKey) -> [f64; 3] {
-    let f = frustum(key);
+pub fn ring_centre(key: &CameraKey, aspect: f64) -> [f64; 3] {
+    let f = frustum(key, aspect);
     let mid = |i: usize| (f[1][i] + f[3][i]) / 2.0;
     [mid(0), mid(1), mid(2)]
 }
@@ -386,6 +498,7 @@ mod tests {
         let s = sample_path(&p, TickRate::CS2_DEMO);
         assert!(!s.evaluated);
         assert_eq!(s.line, vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]);
+        assert_eq!(s.ticks, vec![0.0, 64.0]);
         assert!(s.marks.is_empty());
     }
 
@@ -402,6 +515,8 @@ mod tests {
         let s = sample_path(&p, TickRate::CS2_DEMO);
         assert!(s.evaluated);
         assert_eq!(s.line.len(), 129);
+        assert_eq!(s.ticks.len(), s.line.len());
+        assert_eq!((s.ticks[0], s.ticks[64], s.ticks[128]), (0.0, 64.0, 128.0));
         assert_eq!(s.marks.len(), 17);
         assert!(s.marks[0].second && s.marks[8].second && !s.marks[1].second);
         // 8 ticks apart at 1 unit per tick.
@@ -425,14 +540,50 @@ mod tests {
             },
             90.0,
         );
-        let f = frustum(&k);
+        // A 2:1 render: the frustum is twice as wide as it is tall.
+        let f = frustum(&k, 2.0);
         let h = FRUSTUM_DEPTH * (coords::source_fov_to_vertical(90.0) / 2.0).tan();
-        let w = h * 16.0 / 9.0;
+        let w = h * 2.0;
         // Top-left corner: forward, then left (-x), then up.
         assert!(close(f[1], [-w, FRUSTUM_DEPTH, h]));
         assert!(close(f[3], [w, FRUSTUM_DEPTH, -h]));
         assert!(f[5][2] > f[1][2]);
         // The new-key ring spreads from straight ahead of the key.
-        assert!(close(ring_centre(&k), [0.0, FRUSTUM_DEPTH, 0.0]));
+        assert!(close(ring_centre(&k, 2.0), [0.0, FRUSTUM_DEPTH, 0.0]));
+    }
+
+    #[test]
+    fn curve_hit_finds_the_nearest_point_and_its_tick() {
+        let pts = [
+            Some(Vec2::new(0.0, 0.0)),
+            Some(Vec2::new(100.0, 0.0)),
+            None,
+            Some(Vec2::new(300.0, 0.0)),
+            Some(Vec2::new(300.0, 100.0)),
+        ];
+        let ticks = [0.0, 10.0, 20.0, 30.0, 40.0];
+        // A quarter of the way along the first segment, 5 px off it.
+        let (d, t) = curve_hit(&pts, &ticks, Vec2::new(25.0, 5.0), 10.0).unwrap();
+        assert!((d - 5.0).abs() < 1e-5 && (t - 2.5).abs() < 1e-6);
+        // Too far.
+        assert!(curve_hit(&pts, &ticks, Vec2::new(25.0, 20.0), 10.0).is_none());
+        // The gap where a sample is off screen isn't a line.
+        assert!(curve_hit(&pts, &ticks, Vec2::new(200.0, 0.0), 10.0).is_none());
+        // The nearer of two segments wins.
+        let (_, t) = curve_hit(&pts, &ticks, Vec2::new(303.0, 50.0), 10.0).unwrap();
+        assert!((t - 35.0).abs() < 1e-6);
+        // Past an end it clamps to the end sample.
+        let (d, t) = curve_hit(&pts, &ticks, Vec2::new(-4.0, 0.0), 10.0).unwrap();
+        assert!((d - 4.0).abs() < 1e-5 && t == 0.0);
+    }
+
+    #[test]
+    fn frustum_edges_are_the_drawn_lines() {
+        // Ten distinct lines between the six points.
+        let mut seen = std::collections::HashSet::new();
+        for (a, b) in FRUSTUM_EDGES {
+            assert!(a < 6 && b < 6 && a != b);
+            assert!(seen.insert((a.min(b), a.max(b))));
+        }
     }
 }

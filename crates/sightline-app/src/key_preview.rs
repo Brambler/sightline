@@ -1,0 +1,406 @@
+//! The key preview: with a key selected and the free camera showing, a
+//! small picture-in-picture in the viewport's bottom-left corner shows what
+//! the camera sees from that key, framed to the render's aspect
+//! (`PathView::frame_aspect`). It follows the key live while it is dragged
+//! or turned, so a key can be aimed without switching to the path camera.
+//!
+//! A second 3D camera ([`KeyPreviewCamera`], order -1) renders into an image
+//! that egui shows as a texture (bevy_egui's `EguiUserTextures`). It draws
+//! render layer 0 only, so the editing gizmos (paths, the key gizmo, on
+//! `camera::EDIT_LAYER`) stay out of the shot; the scene's own markers
+//! (grenade trails, player arrows) show in both. Its pose comes from
+//! `camera::shown_from_source`, the same conversion the path camera uses.
+//! The scene is the playhead's: if the playhead isn't on the key's tick the
+//! players are where they are at the playhead, and the panel says so.
+//!
+//! The camera is off (`is_active = false`) whenever the preview isn't
+//! showing, so it costs nothing then. Hide tucks it into a small button.
+
+use bevy::camera::RenderTarget;
+use bevy::camera::visibility::RenderLayers;
+use bevy::prelude::*;
+use bevy::render::render_resource::{
+    Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
+};
+use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
+use sightline_core::{CameraKey, Tick, TickRate};
+
+use crate::camera::{PathView, shown_from_source};
+use crate::demo::DemoTimeline;
+use crate::editor::Selection;
+use crate::playback::Playback;
+use crate::project::Document;
+use crate::theme;
+
+/// The preview's width on screen, egui points.
+pub const PREVIEW_WIDTH: f32 = 320.0;
+
+pub struct KeyPreviewPlugin;
+
+impl Plugin for KeyPreviewPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, spawn_preview)
+            .add_systems(Update, update_preview.after(crate::camera::apply_transform));
+    }
+}
+
+/// Marks the preview's camera.
+#[derive(Component)]
+pub struct KeyPreviewCamera;
+
+/// The preview's image and its state.
+#[derive(Resource)]
+pub struct KeyPreview {
+    pub image: Handle<Image>,
+    pub texture: egui::TextureId,
+    /// The image's size now, pixels.
+    pub size: UVec2,
+    /// The size the panel asked for last frame, pixels (0 until it's drawn).
+    pub want: UVec2,
+    /// Tucked away with Hide.
+    pub hidden: bool,
+}
+
+/// The image size for a preview `width` points wide at `aspect` (width /
+/// height) on a screen with `ppp` pixels per point. At least 16x16.
+pub fn image_size(width: f32, aspect: f32, ppp: f32) -> UVec2 {
+    let aspect = if aspect.is_finite() && aspect > 0.0 {
+        aspect
+    } else {
+        crate::camera::RENDER_ASPECT
+    };
+    let w = (width * ppp).round().max(16.0);
+    let h = (w / aspect).round().max(16.0);
+    UVec2::new(w as u32, h as u32)
+}
+
+/// The selected key on the active path, if any.
+pub fn selected_key(doc: &Document, sel: &Selection) -> Option<(usize, CameraKey)> {
+    let k = sel.key?;
+    let key = *doc.paths.get(sel.path)?.keys().get(k)?;
+    Some((k, key))
+}
+
+fn blank_image(size: UVec2) -> Image {
+    let extent = Extent3d {
+        width: size.x,
+        height: size.y,
+        ..default()
+    };
+    let mut image = Image {
+        texture_descriptor: TextureDescriptor {
+            label: Some("key preview"),
+            size: extent,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Bgra8UnormSrgb,
+            mip_level_count: 1,
+            sample_count: 1,
+            usage: TextureUsages::TEXTURE_BINDING
+                | TextureUsages::COPY_DST
+                | TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        },
+        ..default()
+    };
+    image.resize(extent);
+    image
+}
+
+fn spawn_preview(
+    mut commands: Commands,
+    mut images: ResMut<Assets<Image>>,
+    mut textures: ResMut<EguiUserTextures>,
+) {
+    let size = UVec2::new(16, 16);
+    let image = images.add(blank_image(size));
+    let texture = textures.add_image(EguiTextureHandle::Strong(image.clone()));
+    commands.spawn((
+        Camera3d::default(),
+        Camera {
+            // Before the viewport camera, which draws over the window.
+            order: -1,
+            is_active: false,
+            ..default()
+        },
+        RenderTarget::Image(image.clone().into()),
+        Projection::Perspective(PerspectiveProjection {
+            near: 0.02,
+            far: 2_000.0,
+            ..default()
+        }),
+        // The scene only: no editing gizmos.
+        RenderLayers::layer(0),
+        KeyPreviewCamera,
+    ));
+    commands.insert_resource(KeyPreview {
+        image,
+        texture,
+        size,
+        want: UVec2::ZERO,
+        hidden: false,
+    });
+}
+
+/// Is the preview on screen: a demo, a selected key, the free camera
+/// showing, and not hidden.
+fn showing(demo: bool, key: bool, view: &PathView, hidden: bool) -> bool {
+    demo && key && view.pose.is_none() && !hidden
+}
+
+#[allow(clippy::type_complexity)]
+fn update_preview(
+    doc: Res<Document>,
+    sel: Res<Selection>,
+    view: Res<PathView>,
+    demo: Option<Res<DemoTimeline>>,
+    mut preview: ResMut<KeyPreview>,
+    mut images: ResMut<Assets<Image>>,
+    mut cam: Single<(&mut Camera, &mut Transform, &mut Projection), With<KeyPreviewCamera>>,
+) {
+    let (camera, transform, projection) = &mut *cam;
+    let key = selected_key(&doc, &sel);
+    let on = showing(demo.is_some(), key.is_some(), &view, preview.hidden)
+        && preview.want.min_element() > 0;
+    if camera.is_active != on {
+        camera.is_active = on;
+    }
+    let Some((_, key)) = key.filter(|_| on) else {
+        return;
+    };
+    if preview.want != preview.size {
+        let want = preview.want;
+        if let Some(mut image) = images.get_mut(&preview.image) {
+            image.resize(Extent3d {
+                width: want.x,
+                height: want.y,
+                ..default()
+            });
+        }
+        preview.size = want;
+    }
+    let shown = shown_from_source(key.pos, key.rot, key.fov);
+    let target = Transform::from_translation(shown.pos).with_rotation(shown.rot);
+    if **transform != target {
+        **transform = target;
+    }
+    if let Projection::Perspective(p) = &mut **projection
+        && p.fov != shown.fov
+    {
+        p.fov = shown.fov;
+    }
+}
+
+/// "Key 3 · tick 12 480 · +2.50 s": the key's number, tick and time from the
+/// path's first key.
+pub fn header(index: usize, key: &CameraKey, first: Tick, rate: TickRate) -> String {
+    let secs = rate.seconds(Tick::new(key.tick.0 - first.0));
+    format!(
+        "Key {} · tick {} · +{secs:.2} s",
+        index + 1,
+        key.tick.0.round()
+    )
+}
+
+/// Draw the preview panel (or, when hidden, the button that brings it back)
+/// at the bottom-left of the viewport `rest`.
+#[allow(clippy::too_many_arguments)]
+pub fn panel(
+    ctx: &egui::Context,
+    rest: egui::Rect,
+    rate: TickRate,
+    playback: &mut Playback,
+    doc: &Document,
+    sel: &Selection,
+    view: &PathView,
+    preview: &mut KeyPreview,
+) {
+    let Some((index, key)) = selected_key(doc, sel) else {
+        return;
+    };
+    if view.pose.is_some() {
+        return;
+    }
+    let corner = egui::pos2(rest.min.x + 10.0, rest.max.y - 10.0);
+    let area = egui::Area::new(egui::Id::new("key-preview"))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(corner)
+        .order(egui::Order::Middle);
+    if preview.hidden {
+        preview.want = UVec2::ZERO;
+        area.show(ctx, |ui| {
+            if theme::big_button(ui, "Key preview")
+                .on_hover_text("Show what the selected key sees")
+                .clicked()
+            {
+                preview.hidden = false;
+            }
+        });
+        return;
+    }
+    let aspect = view.frame_aspect();
+    let width = PREVIEW_WIDTH.min((rest.width() - 20.0).max(80.0));
+    preview.want = image_size(width, aspect, ctx.pixels_per_point());
+    let first = doc.paths[sel.path].keys()[0].tick;
+    area.show(ctx, |ui| {
+        egui::Frame::new()
+            .fill(theme::tint(theme::S1, 235))
+            .stroke(egui::Stroke::new(1.0, theme::egui_rgb(theme::LINE)))
+            .corner_radius(6)
+            .inner_margin(egui::Margin::same(6))
+            .show(ui, |ui| {
+                ui.set_width(width);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(header(index, &key, first, rate))
+                            .color(theme::egui_rgb(theme::TEXT)),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .small_button("Hide")
+                            .on_hover_text("Tuck the key preview away")
+                            .clicked()
+                        {
+                            preview.hidden = true;
+                        }
+                    });
+                });
+                let size = egui::vec2(width, width / aspect);
+                ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    preview.texture,
+                    size,
+                )));
+                if playback.tick != key.tick {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Players shown at the playhead (tick {})",
+                                playback.tick.0.round()
+                            ))
+                            .small()
+                            .color(theme::egui_rgb(theme::MUTED)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("Go to key")
+                                .on_hover_text("Move the playhead to this key's tick")
+                                .clicked()
+                            {
+                                playback.tick = key.tick;
+                                playback.playing = false;
+                            }
+                        });
+                    });
+                }
+            });
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sightline_core::coords;
+    use sightline_core::{CameraPath, QEulerAngles};
+
+    fn key(tick: i32, x: f64, yaw: f64, fov: f64) -> CameraKey {
+        CameraKey::from_euler(
+            Tick::from_int(tick),
+            [x, 20.0, 64.0],
+            QEulerAngles {
+                pitch: 10.0,
+                yaw,
+                roll: 5.0,
+            },
+            fov,
+        )
+    }
+
+    #[test]
+    fn image_follows_the_render_aspect() {
+        assert_eq!(image_size(320.0, 16.0 / 9.0, 1.0), UVec2::new(320, 180));
+        assert_eq!(image_size(320.0, 4.0 / 3.0, 1.5), UVec2::new(480, 360));
+        assert_eq!(image_size(320.0, 21.0 / 9.0, 2.0), UVec2::new(640, 274));
+        // A bad aspect falls back to the render default; never 0 pixels.
+        assert_eq!(
+            image_size(320.0, 0.0, 1.0),
+            image_size(320.0, 16.0 / 9.0, 1.0)
+        );
+        assert_eq!(image_size(0.0, 100.0, 1.0), UVec2::new(16, 16));
+    }
+
+    #[test]
+    fn preview_pose_is_the_path_cameras_at_the_key() {
+        let mut path = CameraPath::new("p");
+        for (t, x, yaw, fov) in [(0, 0.0, 0.0, 90.0), (64, 100.0, 45.0, 70.0)] {
+            path.insert(key(t, x, yaw, fov));
+        }
+        path.position_interp = sightline_core::interp::DoubleInterp::Linear;
+        path.rotation_interp = sightline_core::interp::QuatInterp::SLinear;
+        path.fov_interp = sightline_core::interp::DoubleInterp::Linear;
+        let k = path.keys()[1];
+        let pose = path
+            .evaluator(TickRate::CS2_DEMO)
+            .unwrap()
+            .eval_tick(k.tick)
+            .unwrap();
+        let a = shown_from_source(k.pos, k.rot, k.fov);
+        let b = shown_from_source(pose.pos, pose.rot, pose.fov);
+        assert!(a.pos.distance(b.pos) < 1e-4);
+        assert!(a.rot.angle_between(b.rot) < 1e-5);
+        assert!((a.fov - b.fov).abs() < 1e-6);
+        // And it is the coords conversion, nothing else.
+        let [x, y, z] = coords::source_to_world(k.pos);
+        assert!(a.pos.distance(Vec3::new(x as f32, y as f32, z as f32)) < 1e-4);
+        assert!((f64::from(a.fov) - coords::source_fov_to_vertical(70.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn shows_only_for_a_selected_key_in_the_free_view() {
+        let free = PathView::default();
+        assert!(showing(true, true, &free, false));
+        assert!(!showing(false, true, &free, false), "no demo");
+        assert!(!showing(true, false, &free, false), "no key");
+        assert!(!showing(true, true, &free, true), "hidden");
+        let path = PathView {
+            pose: Some(sightline_core::CamPose {
+                pos: [0.0; 3],
+                rot: sightline_core::Quaternion::from_euler(QEulerAngles::default()),
+                fov: 90.0,
+            }),
+            ..default()
+        };
+        assert!(
+            !showing(true, true, &path, false),
+            "looking through the path"
+        );
+    }
+
+    #[test]
+    fn selected_key_and_header() {
+        let mut doc = Document::default();
+        let mut p = CameraPath::new("p");
+        p.insert(key(100, 0.0, 0.0, 90.0));
+        p.insert(key(260, 0.0, 0.0, 90.0));
+        doc.paths.push(p);
+        let sel = Selection {
+            path: 0,
+            key: Some(1),
+        };
+        let (i, k) = selected_key(&doc, &sel).unwrap();
+        assert_eq!((i, k.tick), (1, Tick::from_int(260)));
+        assert!(selected_key(&doc, &Selection { path: 0, key: None }).is_none());
+        assert!(
+            selected_key(
+                &doc,
+                &Selection {
+                    path: 3,
+                    key: Some(0)
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(
+            header(i, &k, Tick::from_int(100), TickRate::CS2_DEMO),
+            "Key 2 · tick 260 · +2.50 s"
+        );
+    }
+}
