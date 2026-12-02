@@ -77,7 +77,8 @@ $msi = Join-Path $out "Sightline-$version-x64.msi"
     -out $obj $wxs
 if ($LASTEXITCODE -ne 0) { throw "candle failed ($LASTEXITCODE)" }
 
-& $light -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us `
+# ICE61 warns about AllowSameVersionUpgrades, which is deliberate (research 20.5).
+& $light -nologo -ext WixUIExtension -ext WixUtilExtension -cultures:en-us -sice:ICE61 `
     -out $msi $obj
 if ($LASTEXITCODE -ne 0) { throw "light failed ($LASTEXITCODE)" }
 

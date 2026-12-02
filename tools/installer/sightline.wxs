@@ -26,7 +26,8 @@
              Description="Sightline $(var.Version) installer"
              Comments="Plans and renders camera paths for CS2 demos through HLAE." />
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Sightline is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of Sightline is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <Icon Id="SightlineIcon.exe" SourceFile="$(var.Icon)" />
