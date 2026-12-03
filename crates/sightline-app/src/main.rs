@@ -38,6 +38,7 @@ mod record;
 mod scene;
 mod settings;
 mod settings_window;
+mod skies;
 mod start_screen;
 mod theme;
 mod timeline;
@@ -145,7 +146,11 @@ fn main() -> ExitCode {
         .insert_resource(files::StartArgs(start_args))
         .insert_resource(menu::Windows {
             start_screen,
-            render_drawer: args.render_drawer,
+            workspace: if args.render_workspace {
+                menu::Workspace::Render
+            } else {
+                menu::Workspace::Edit
+            },
             ..default()
         })
         .insert_resource(editor::StartupProject(project))
@@ -171,6 +176,7 @@ fn main() -> ExitCode {
                 check_now: hlae_check,
             },
             window_icon::WindowIconPlugin,
+            skies::SkiesPlugin,
             key_preview::KeyPreviewPlugin,
         ));
     if let Some(path) = screenshot {

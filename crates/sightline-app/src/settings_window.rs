@@ -5,7 +5,8 @@
 //! - Paths: HLAE, Steam, cs2.exe, Source2Viewer-CLI, map folder and render
 //!   folder, each with Browse and Clear. The command line and
 //!   `sightline.local.ron` win over them (`Config::load`).
-//! - Render presets: rename and delete (they are saved from the Render tab).
+//! - Render presets: rename, delete and drag to reorder (they are saved
+//!   from the Render workspace).
 //! - Keys: rebind any action by pressing the new chord; unbind; reset all.
 //!   Movement keys are listed but not rebindable yet.
 //! - Interface: show the start screen at launch, the recording options
@@ -103,12 +104,19 @@ fn settings_window(
 
     let mut open = true;
     let mut open_hlae = false;
+    // Opens centred in the app window, at a size that fits it.
+    let screen = ctx.content_rect();
+    let size = settings_size(screen.size());
     egui::Window::new("Settings")
         .id(Id::new("settings_window"))
         .open(&mut open)
         .collapsible(false)
         .resizable(true)
-        .default_size([680.0, 460.0])
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(screen.center())
+        .default_size(size)
+        .min_size(MIN_SIZE.min(size))
+        .constrain(true)
         .show(&ctx, |ui| {
             if let Some(e) = &user.error {
                 ui.colored_label(WARN, format!("The settings file can't be saved: {e}"));
@@ -129,7 +137,7 @@ fn settings_window(
                 ui.separator();
                 ui.vertical(|ui| {
                     egui::ScrollArea::vertical()
-                        .auto_shrink([false, true])
+                        .auto_shrink([false, false])
                         .show(ui, |ui| match windows.settings_page {
                             SettingsPage::Paths => {
                                 paths_page(ui, &user, &cfg, &mut commands);
@@ -255,61 +263,149 @@ fn cli_in_use(set: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
 }
 
 /// Returns whether to save.
+/// The Settings window's opening size: [`BEST_SIZE`], shrunk to 85% of the
+/// app window when that is smaller.
+const BEST_SIZE: egui::Vec2 = egui::vec2(820.0, 580.0);
+/// The smallest the window can be resized to.
+const MIN_SIZE: egui::Vec2 = egui::vec2(560.0, 360.0);
+
+fn settings_size(screen: egui::Vec2) -> egui::Vec2 {
+    BEST_SIZE.min(screen * 0.85)
+}
+
+/// The drag-and-drop payload while a render preset is dragged: its index.
+struct PresetDrag(usize);
+
+const GRIP_WIDTH: f32 = 14.0;
+const NAME_WIDTH: f32 = 220.0;
+
+/// The handle a preset row is dragged by: two columns of three dots
+/// (painted; egui's fonts lack a grip glyph).
+fn grip(ui: &mut egui::Ui, index: usize, dragged: bool) {
+    let (rect, r) = ui.allocate_exact_size(egui::vec2(GRIP_WIDTH, 20.0), egui::Sense::drag());
+    let r = r.on_hover_text("Drag to reorder");
+    r.dnd_set_drag_payload(PresetDrag(index));
+    let colour = if dragged || r.hovered() {
+        crate::theme::egui_rgb(crate::theme::TEXT)
+    } else {
+        crate::theme::egui_rgb(crate::theme::MUTED)
+    };
+    if dragged {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    } else if r.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    let c = rect.center();
+    for dx in [-2.5, 2.5] {
+        for dy in [-5.0, 0.0, 5.0] {
+            ui.painter()
+                .circle_filled(c + egui::vec2(dx, dy), 1.5, colour);
+        }
+    }
+}
+
+/// A fixed-width column in a row, so the rows line up.
+fn column(ui: &mut egui::Ui, width: f32, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(width, 20.0),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_width(width);
+            add(ui);
+        },
+    );
+}
+
+/// The gap a dragged row drops into at pointer height `y`: 0 above the
+/// first row, `rows.len()` below the last.
+fn drop_gap(rows: &[egui::Rect], y: f32) -> usize {
+    rows.iter().filter(|r| r.center().y < y).count()
+}
+
 fn presets_page(ui: &mut egui::Ui, user: &mut UserSettingsFile, state: &mut SettingsUi) -> bool {
     let presets = &mut user.settings.presets;
     if presets.is_empty() {
         ui.weak("No presets yet. Save one from the Render tab of the properties panel.");
         return false;
     }
+    ui.weak("Drag a preset by its handle to change the order the preset lists show.");
+    ui.add_space(6.0);
     let names: Vec<String> = presets.iter().map(|p| p.name.clone()).collect();
     let mut delete = None;
     let mut rename = None;
-    egui::Grid::new("presets")
-        .num_columns(3)
-        .spacing(egui::vec2(10.0, 6.0))
-        .show(ui, |ui| {
-            for p in presets.iter() {
-                match &mut state.renaming {
-                    Some((old, new)) if *old == p.name => {
-                        let r = ui.text_edit_singleline(new);
-                        let taken = names.iter().any(|n| n == new.trim() && *n != *old);
-                        let valid = !new.trim().is_empty() && !taken;
-                        ui.horizontal(|ui| {
-                            if ui.add_enabled(valid, egui::Button::new("Rename")).clicked()
-                                || (valid
-                                    && r.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            {
-                                rename = Some((old.clone(), new.trim().to_owned()));
-                            }
-                            if ui.button("Cancel").clicked() {
-                                rename = Some((old.clone(), old.clone()));
-                            }
-                        });
-                        if taken {
-                            ui.colored_label(WARN, "name in use");
-                        } else {
-                            ui.label("");
-                        }
+    let dragging = egui::DragAndDrop::payload::<PresetDrag>(ui.ctx()).map(|p| p.0);
+    let mut rows = Vec::with_capacity(presets.len());
+    for (i, p) in presets.iter().enumerate() {
+        let row = ui.horizontal(|ui| {
+            ui.set_min_height(24.0);
+            let renaming = matches!(&state.renaming, Some((old, _)) if *old == p.name);
+            if renaming {
+                ui.add_space(GRIP_WIDTH + ui.spacing().item_spacing.x);
+            } else {
+                grip(ui, i, dragging == Some(i));
+            }
+            match &mut state.renaming {
+                Some((old, new)) if *old == p.name => {
+                    let r = ui.add(egui::TextEdit::singleline(new).desired_width(NAME_WIDTH));
+                    let taken = names.iter().any(|n| n == new.trim() && *n != *old);
+                    let valid = !new.trim().is_empty() && !taken;
+                    if ui.add_enabled(valid, egui::Button::new("Rename")).clicked()
+                        || (valid
+                            && r.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    {
+                        rename = Some((old.clone(), new.trim().to_owned()));
                     }
-                    _ => {
-                        ui.label(&p.name);
-                        let s = &p.settings;
-                        ui.weak(format!("{}x{} at {} fps", s.width, s.height, s.fps));
-                        ui.horizontal(|ui| {
-                            if ui.small_button("Rename").clicked() {
-                                state.renaming = Some((p.name.clone(), p.name.clone()));
-                            }
-                            if ui.small_button("Delete").clicked() {
-                                delete = Some(p.name.clone());
-                            }
-                        });
+                    if ui.button("Cancel").clicked() {
+                        rename = Some((old.clone(), old.clone()));
+                    }
+                    if taken {
+                        ui.colored_label(WARN, "name in use");
                     }
                 }
-                ui.end_row();
+                _ => {
+                    column(ui, NAME_WIDTH, |ui| {
+                        ui.add(egui::Label::new(&p.name).truncate());
+                    });
+                    let s = &p.settings;
+                    column(ui, 150.0, |ui| {
+                        ui.weak(format!("{}x{} at {} fps", s.width, s.height, s.fps));
+                    });
+                    if ui.small_button("Rename").clicked() {
+                        state.renaming = Some((p.name.clone(), p.name.clone()));
+                    }
+                    if ui.small_button("Delete").clicked() {
+                        delete = Some(p.name.clone());
+                    }
+                }
             }
         });
+        rows.push(row.response.rect);
+    }
     let mut save = false;
+    // While a preset is dragged: a line where it will land; on release, move it.
+    if let Some(from) = dragging
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+    {
+        let gap = drop_gap(&rows, pos.y);
+        let y = match gap {
+            0 => rows[0].top() - 1.0,
+            g => rows[g - 1].bottom() + ui.spacing().item_spacing.y / 2.0,
+        };
+        let x = rows[0].x_range();
+        if gap != from && gap != from + 1 {
+            ui.painter().hline(
+                x,
+                y,
+                egui::Stroke::new(2.0, crate::theme::egui_rgb(crate::theme::ACCENT)),
+            );
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            save |= user.settings.move_preset(from, gap);
+        }
+    }
+    let presets = &mut user.settings.presets;
     if let Some((old, new)) = rename {
         state.renaming = None;
         if old != new
@@ -437,4 +533,28 @@ fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
         }
     });
     save
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_gap_follows_row_middles() {
+        let row =
+            |top: f32| egui::Rect::from_min_size(egui::pos2(0.0, top), egui::vec2(100.0, 20.0));
+        let rows = [row(0.0), row(24.0), row(48.0)];
+        assert_eq!(drop_gap(&rows, -5.0), 0);
+        assert_eq!(drop_gap(&rows, 9.0), 0, "top half of the first row");
+        assert_eq!(drop_gap(&rows, 11.0), 1, "bottom half of the first row");
+        assert_eq!(drop_gap(&rows, 40.0), 2);
+        assert_eq!(drop_gap(&rows, 500.0), 3);
+    }
+
+    #[test]
+    fn settings_open_at_a_size_that_fits() {
+        assert_eq!(settings_size(egui::vec2(1920.0, 1080.0)), BEST_SIZE);
+        let small = settings_size(egui::vec2(800.0, 500.0));
+        assert!(small.x <= 680.0 && small.y <= 425.0);
+    }
 }

@@ -4,12 +4,14 @@
 //!
 //! - `cs2_video.txt` keeps the render window's size and windowed mode
 //!   (observed after the Phase 3 renders).
-//! - `cs2_machine_convars.vcfg` keeps cvars such as `spec_show_xray`. The
-//!   render script puts back every cvar it changed before CS2 quits, and
-//!   says so with a `restored` marker. If CS2 closed before that (a crash,
-//!   or the user closed it), this file is put back instead.
+//! - `cs2_machine_convars.vcfg` keeps cvars such as `spec_show_xray`, and
+//!   `cs2_user_convars_0_slot0.vcfg` the user's own, such as the crosshair
+//!   (research §23.1). The render script puts back every cvar it changed
+//!   before CS2 quits, and says so with a `restored` marker. If CS2 closed
+//!   before that (a crash, or the user closed it), these files are put back
+//!   instead.
 //!
-//! Both live in every Steam account's `userdata\<account>\730\local\cfg\`.
+//! All three live in every Steam account's `userdata\<account>\730\local\cfg\`.
 //! [`SettingsGuard::snapshot`] copies them before the launch;
 //! [`SettingsGuard::restore`] writes back the ones that changed, through a
 //! temporary file and a rename, only after CS2 has exited.
@@ -21,6 +23,7 @@ use anyhow::{Context as _, Result};
 
 pub const VIDEO: &str = "cs2_video.txt";
 pub const MACHINE_CONVARS: &str = "cs2_machine_convars.vcfg";
+pub const USER_CONVARS: &str = "cs2_user_convars_0_slot0.vcfg";
 
 /// Copies of the files above, as they were before a render.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -42,7 +45,7 @@ impl SettingsGuard {
             .collect();
         dirs.sort();
         for d in dirs {
-            for name in [VIDEO, MACHINE_CONVARS] {
+            for name in [VIDEO, MACHINE_CONVARS, USER_CONVARS] {
                 let p = d.join(name);
                 if let Ok(bytes) = fs::read(&p) {
                     files.push((p, bytes));
@@ -61,13 +64,15 @@ impl SettingsGuard {
         self.files.is_empty()
     }
 
-    /// Write back the files that changed. The machine convars only when
-    /// `convars` is true (the script didn't put its cvars back itself).
+    /// Write back the files that changed. The machine and user convars only
+    /// when `convars` is true (the script didn't put its cvars back itself).
     /// Returns the files written. Call only once CS2 has exited.
     pub fn restore(&self, convars: bool) -> Result<Vec<PathBuf>> {
         let mut written = Vec::new();
         for (path, before) in &self.files {
-            let is_convars = path.file_name().is_some_and(|n| n == MACHINE_CONVARS);
+            let is_convars = path
+                .file_name()
+                .is_some_and(|n| n == MACHINE_CONVARS || n == USER_CONVARS);
             if is_convars && !convars {
                 continue;
             }
@@ -103,14 +108,16 @@ mod tests {
         fs::create_dir_all(steam.join("userdata").join("456")).unwrap();
         fs::write(cfg.join(VIDEO), "setting.defaultres \"2560\"").unwrap();
         fs::write(cfg.join(MACHINE_CONVARS), "\"spec_show_xray\" \"1\"").unwrap();
+        fs::write(cfg.join(USER_CONVARS), "\"cl_crosshairstyle\" \"4\"").unwrap();
         fs::write(cfg.join("cs2_user_keys_0_slot0.vcfg"), "keys").unwrap();
 
         let guard = SettingsGuard::snapshot(&steam);
-        assert_eq!(guard.len(), 2);
+        assert_eq!(guard.len(), 3);
         assert!(guard.restore(true).unwrap().is_empty(), "nothing changed");
 
         fs::write(cfg.join(VIDEO), "setting.defaultres \"1920\"").unwrap();
         fs::write(cfg.join(MACHINE_CONVARS), "\"spec_show_xray\" \"0\"").unwrap();
+        fs::write(cfg.join(USER_CONVARS), "\"cl_crosshairstyle\" \"2\"").unwrap();
         assert_eq!(guard.restore(false).unwrap(), vec![cfg.join(VIDEO)]);
         assert_eq!(
             fs::read_to_string(cfg.join(VIDEO)).unwrap(),
@@ -122,8 +129,18 @@ mod tests {
             "left alone: the script restored its cvars"
         );
         assert_eq!(
+            fs::read_to_string(cfg.join(USER_CONVARS)).unwrap(),
+            "\"cl_crosshairstyle\" \"2\"",
+            "left alone too"
+        );
+        assert_eq!(
             guard.restore(true).unwrap(),
-            vec![cfg.join(MACHINE_CONVARS)]
+            vec![cfg.join(MACHINE_CONVARS), cfg.join(USER_CONVARS)]
+        );
+        assert_eq!(
+            fs::read_to_string(cfg.join(USER_CONVARS)).unwrap(),
+            "\"cl_crosshairstyle\" \"4\"",
+            "the user's crosshair is back"
         );
         assert!(!cfg.join("cs2_video.sightline-tmp").exists());
 

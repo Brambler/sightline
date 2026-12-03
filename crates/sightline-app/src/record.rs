@@ -29,9 +29,9 @@ use bevy::prelude::{
     App, AppExit, IntoScheduleConfigs, Message, MessageReader, MessageWriter, Plugin, Res, ResMut,
     Resource, Update, info,
 };
-use sightline_core::{CameraPath, TickRate};
+use sightline_core::{CameraPath, PovShot, TickRate};
 use sightline_hlae::campath::write_campath;
-use sightline_hlae::ffmpeg::{convert_to_png, find_ffmpeg, make_video};
+use sightline_hlae::ffmpeg::{add_audio, convert_to_png, find_ffmpeg, make_video, retouch};
 use sightline_hlae::guard::SettingsGuard;
 use sightline_hlae::launch::{DEFAULT_HLAE_DIR, InstallPaths, Installs, cs2_running, launch};
 use sightline_hlae::output::{
@@ -64,7 +64,10 @@ impl Plugin for RecordPlugin {
             .init_resource::<RenderAsk>()
             .add_message::<ExportCampath>()
             .add_message::<StartRender>()
-            .add_systems(Update, (export_campath, start_render).chain());
+            .add_systems(
+                Update,
+                (export_campath, start_render, remember_past).chain(),
+            );
     }
 }
 
@@ -83,15 +86,40 @@ impl Plugin for HeadlessRenderPlugin {
 #[derive(Message, Clone, Debug, Default)]
 pub struct ExportCampath;
 
-/// Record through HLAE: the active path, or every path when `all`.
-#[derive(Message, Clone, Debug, Default)]
-pub struct StartRender {
-    pub all: bool,
+/// What a render records.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RenderScope {
+    /// The selected POV shot, else the active path (`--render`).
+    #[default]
+    Selected,
+    /// Every path and POV shot (`--render-all`).
+    All,
+    /// The paths and shots ticked in the Render queue (not `left_out`).
+    Queued,
 }
 
-/// A render waiting on the recording options prompt: `Some(all)`.
+/// Record through HLAE.
+#[derive(Message, Clone, Debug, Default)]
+pub struct StartRender {
+    pub scope: RenderScope,
+}
+
+/// A render waiting on the recording options prompt.
 #[derive(Resource, Debug, Default)]
-pub struct RenderAsk(pub Option<bool>);
+pub struct RenderAsk(pub Option<RenderScope>);
+
+/// A render that ended this session (newest first in
+/// [`Recorder::past`]). Kept in memory only: the folders hold the rest.
+#[derive(Clone, Debug)]
+pub struct PastRender {
+    pub label: String,
+    pub ended: Instant,
+    /// `Finished` or `Failed` (with a folder).
+    pub stage: RenderStage,
+}
+
+/// How many past renders the Render workspace lists.
+pub const PAST_RENDERS: usize = 20;
 
 /// Where the current render stands.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -167,6 +195,10 @@ pub struct Recorder {
     pub label: String,
     /// Result of the last campath export.
     pub export: Option<Notice>,
+    /// Renders that ended this session, newest first.
+    pub past: Vec<PastRender>,
+    /// The current stage has been added to `past`.
+    remembered: bool,
 }
 
 impl Recorder {
@@ -316,6 +348,7 @@ fn set<T>(shared: &Mutex<T>, value: T) {
 /// Everything the render thread needs, copied out of the ECS.
 struct Request {
     paths: Vec<CameraPath>,
+    shots: Vec<PovShot>,
     rate: TickRate,
     demo: PathBuf,
     settings: RenderSettings,
@@ -347,11 +380,17 @@ fn run_render(req: Request, shared: &Shared) {
             ),
         );
     }
-    let batch =
-        match RenderBatch::prepare(&req.paths, req.rate, &req.demo, &req.settings, &req.root) {
-            Ok(b) => b,
-            Err(e) => return fail(None, e),
-        };
+    let batch = match RenderBatch::prepare(
+        &req.paths,
+        &req.shots,
+        req.rate,
+        &req.demo,
+        &req.settings,
+        &req.root,
+    ) {
+        Ok(b) => b,
+        Err(e) => return fail(None, e),
+    };
     let dir = batch.dir.clone();
     let cmd = match batch.command_line() {
         Ok(c) => c,
@@ -412,7 +451,9 @@ fn run_render(req: Request, shared: &Shared) {
     let png = req.settings.image_type == ImageType::Png
         && RenderFormat::of(&req.settings) == RenderFormat::Png;
     let video = req.settings.frames_video;
-    let after = (png || video.is_some()) && needs_video(&outcome);
+    let after = ((png || video.is_some()) && needs_video(&outcome))
+        || needs_audio(&outcome)
+        || needs_retouch(&outcome);
     if after {
         set(
             &shared.stage,
@@ -464,19 +505,30 @@ fn run_render(req: Request, shared: &Shared) {
             done: i,
             pngs,
         };
+        // The grade and the crosshair go on first, in one FFmpeg pass: on
+        // HLAE's own frames (before PNGs or a video are made from them) or
+        // on its video (before the sound). Research §23.12-§23.13.
+        if r.crosshair.is_some() || r.grade.is_some() {
+            set(&shared.stage, stage(false));
+            retouch(
+                r,
+                ffmpeg.as_deref(),
+                RenderFormat::of(&req.settings),
+                req.settings.height,
+            );
+        }
         if png {
             set(&shared.stage, stage(true));
             convert_to_png(r, ffmpeg.as_deref(), req.settings.keep_tga);
         }
         if let Some(kind) = video {
             set(&shared.stage, stage(false));
-            make_video(
-                r,
-                ffmpeg.as_deref(),
-                req.settings.fps,
-                kind,
-                req.settings.delete_frames,
-            );
+            let fps = if r.fps > 0.0 { r.fps } else { req.settings.fps };
+            make_video(r, ffmpeg.as_deref(), fps, kind, req.settings.delete_frames);
+        }
+        if r.audio_wanted && r.audio.is_some() {
+            set(&shared.stage, stage(false));
+            add_audio(r, ffmpeg.as_deref());
         }
     }
     set(&shared.stage, RenderStage::Finished { dir, report });
@@ -489,6 +541,29 @@ fn needs_video(stage: &RenderStage) -> bool {
     };
     report.shots.iter().any(|s| {
         matches!(&s.state, RenderState::Finished(r) if r.sequence.is_some() && r.video.is_none())
+    })
+}
+
+/// A finished render with a shot that asked for sound and got an
+/// `audio.wav` (it goes into the video once there is one, research §22.6).
+fn needs_audio(stage: &RenderStage) -> bool {
+    let RenderStage::Finished { report, .. } = stage else {
+        return false;
+    };
+    report.shots.iter().any(
+        |s| matches!(&s.state, RenderState::Finished(r) if r.audio_wanted && r.audio.is_some()),
+    )
+}
+
+/// A finished render with a shot whose chosen crosshair isn't drawn or
+/// whose colour grade isn't applied yet (research §23.12-§23.13).
+fn needs_retouch(stage: &RenderStage) -> bool {
+    let RenderStage::Finished { report, .. } = stage else {
+        return false;
+    };
+    report.shots.iter().any(|s| {
+        matches!(&s.state, RenderState::Finished(r)
+            if (r.crosshair.is_some() && !r.crosshair_drawn) || (r.grade.is_some() && !r.graded))
     })
 }
 
@@ -557,13 +632,14 @@ fn start_render(
     else {
         return refuse(&rec, "Open a demo first.".into());
     };
-    let paths: Vec<CameraPath> = if req.all {
-        doc.paths.clone()
-    } else {
-        sel.active(&doc).cloned().into_iter().collect()
-    };
-    if paths.is_empty() {
-        return refuse(&rec, "Add a camera path first.".into());
+    let (paths, shots) = render_scope(req.scope, &doc, &sel);
+    if paths.is_empty() && shots.is_empty() {
+        let error = if req.scope == RenderScope::Queued {
+            "Tick a path or a POV shot in the queue first."
+        } else {
+            "Add a camera path or a POV shot first."
+        };
+        return refuse(&rec, error.into());
     }
     let rate = demo.0.tick_rate();
     if let Some(p) = paths.iter().find(|p| p.evaluator(rate).is_none()) {
@@ -575,12 +651,10 @@ fn start_render(
             ),
         );
     }
-    rec.label = match paths.as_slice() {
-        [one] => one.name.clone(),
-        many => format!("{} paths", many.len()),
-    };
+    rec.label = render_label(&paths, &shots);
     let req = Request {
         paths,
+        shots,
         rate,
         demo: demo_file.clone(),
         settings: doc.render.clone(),
@@ -634,6 +708,64 @@ fn export_campath(
     });
 }
 
+/// What a render is called while it runs: the one shot's name, or how many
+/// of each.
+/// The paths and POV shots a render of `scope` records.
+pub fn render_scope(
+    scope: RenderScope,
+    doc: &Document,
+    sel: &Selection,
+) -> (Vec<CameraPath>, Vec<PovShot>) {
+    match scope {
+        RenderScope::All => (doc.paths.clone(), doc.shots.clone()),
+        RenderScope::Queued => (
+            doc.paths.iter().filter(|p| !p.left_out).cloned().collect(),
+            doc.shots.iter().filter(|s| !s.left_out).cloned().collect(),
+        ),
+        // A selected POV shot is "this shot"; otherwise the active path.
+        RenderScope::Selected => match sel.active_shot(doc) {
+            Some(shot) => (vec![], vec![shot.clone()]),
+            None => (sel.active(doc).cloned().into_iter().collect(), vec![]),
+        },
+    }
+}
+
+/// Add a render that just ended to [`Recorder::past`]. Refusals before
+/// anything started (no folder) aren't renders and aren't kept.
+fn remember_past(mut rec: ResMut<Recorder>) {
+    let stage = rec.stage();
+    let ended = match &stage {
+        RenderStage::Finished { .. } | RenderStage::Failed { dir: Some(_), .. } => true,
+        RenderStage::Failed { dir: None, .. } | RenderStage::Idle => false,
+        _ => {
+            rec.remembered = false;
+            return;
+        }
+    };
+    if !ended || rec.remembered {
+        return;
+    }
+    rec.remembered = true;
+    let label = rec.label.clone();
+    rec.past.insert(
+        0,
+        PastRender {
+            label,
+            ended: Instant::now(),
+            stage,
+        },
+    );
+    rec.past.truncate(PAST_RENDERS);
+}
+
+pub fn render_label(paths: &[CameraPath], shots: &[PovShot]) -> String {
+    match (paths, shots) {
+        ([one], []) => one.name.clone(),
+        ([], [one]) => one.name.clone(),
+        _ => crate::ui::scope_words(paths.len(), shots.len()),
+    }
+}
+
 /// A file-name-safe version of a path name.
 pub fn slug(name: &str) -> String {
     let s: String = name
@@ -670,11 +802,24 @@ pub fn shot_verdict(s: &ShotResult) -> (bool, String, Vec<String>) {
 
 /// The report as lines of text, for the UI and `--render`.
 pub fn report_lines(r: &RenderReport) -> Vec<String> {
-    let mut l = vec![
-        format!(
-            "Frames: {} recorded, {} expected ({} clock receipts)",
-            r.frames, r.expected_frames, r.clock_frames
-        ),
+    let frames = format!(
+        "Frames: {} recorded, {} expected ({} clock receipts)",
+        r.frames, r.expected_frames, r.clock_frames
+    );
+    let mut l = if r.pov {
+        vec![
+            frames,
+            format!(
+                "Recorded t {:.4} to {:.4} s (shot {:.4} to {:.4} s)",
+                r.first_frame, r.last_frame, r.start_time, r.end_time
+            ),
+            "View: on the player's eyes every frame".into(),
+        ]
+    } else {
+        vec![frames]
+    };
+    if !r.pov {
+        l.extend([
         format!(
             "Recorded t {:.4} to {:.4} s (keys {:.4} to {:.4} s)",
             r.first_frame, r.last_frame, r.start_time, r.end_time
@@ -687,9 +832,10 @@ pub fn report_lines(r: &RenderReport) -> Vec<String> {
             "Pose vs preview: position {:.4} u (limit {MAX_POS_ERROR}), angle {:.4}° (limit {MAX_ANGLE_ERROR_DEG}), FOV {:.4}° (limit {MAX_FOV_ERROR})",
             r.max_pos_error, r.max_angle_error, r.max_fov_error
         ),
-    ];
-    if let Some(t) = r.worst_frame {
-        l.push(format!("Worst frame at t {t:.4} s"));
+        ]);
+        if let Some(t) = r.worst_frame {
+            l.push(format!("Worst frame at t {t:.4} s"));
+        }
     }
     l.push(format!(
         "Clock drift: {:.3} ticks (limit {MAX_CLOCK_DRIFT_TICKS})",
@@ -699,11 +845,13 @@ pub fn report_lines(r: &RenderReport) -> Vec<String> {
         "Frame step error: {:.3} frames (limit {MAX_STEP_ERROR_FRAMES})",
         r.max_step_error
     ));
-    l.push(if r.roundtrip.is_empty() {
-        "HLAE round trip: identical".into()
-    } else {
-        format!("HLAE round trip: {} differences", r.roundtrip.len())
-    });
+    if !r.pov {
+        l.push(if r.roundtrip.is_empty() {
+            "HLAE round trip: identical".into()
+        } else {
+            format!("HLAE round trip: {} differences", r.roundtrip.len())
+        });
+    }
     if let Some(seq) = &r.sequence {
         l.push(format!(
             "Frames: {} {} files in {}",
@@ -729,6 +877,23 @@ pub fn report_lines(r: &RenderReport) -> Vec<String> {
         l.push(format!("Video not made: {e}"));
     } else if let (Some(t), None) = (&r.take, &r.sequence) {
         l.push(format!("Take: {} (no video file found)", t.display()));
+    }
+    if r.graded {
+        l.push("Colour grade: applied to every frame".into());
+    } else if let Some(e) = &r.grade_error {
+        l.push(format!("Colour grade not applied: {e}"));
+    }
+    if r.crosshair_drawn {
+        l.push("Crosshair: drawn on every frame".into());
+    } else if let Some(e) = &r.crosshair_error {
+        l.push(format!("Crosshair not drawn: {e}"));
+    }
+    if r.audio_muxed {
+        l.push("Sound: added to the video".into());
+    } else if let Some(e) = &r.audio_error {
+        l.push(format!("Sound not added: {e}"));
+    } else if let Some(a) = &r.audio {
+        l.push(format!("Sound: {}", a.display()));
     }
     l
 }
@@ -785,7 +950,11 @@ fn headless_render(
                     println!("  warning: {w}");
                 }
                 start.write(StartRender {
-                    all: cfg.0.render_all,
+                    scope: if cfg.0.render_all {
+                        RenderScope::All
+                    } else {
+                        RenderScope::Selected
+                    },
                 });
             }
             DemoStatus::Failed { error, .. } => {

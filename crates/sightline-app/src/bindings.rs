@@ -28,6 +28,8 @@ pub enum Action {
     AddKeyframe,
     DeleteKeyframe,
     ToggleCamera,
+    PrevPlayer,
+    NextPlayer,
     Undo,
     Redo,
     Save,
@@ -41,7 +43,7 @@ pub enum Action {
 
 impl Action {
     /// Every action, in the order the Keys page lists them.
-    pub const ALL: [Action; 19] = [
+    pub const ALL: [Action; 21] = [
         Self::PlayPause,
         Self::TickBack,
         Self::TickForward,
@@ -52,6 +54,8 @@ impl Action {
         Self::AddKeyframe,
         Self::DeleteKeyframe,
         Self::ToggleCamera,
+        Self::PrevPlayer,
+        Self::NextPlayer,
         Self::Undo,
         Self::Redo,
         Self::NewProject,
@@ -75,6 +79,8 @@ impl Action {
             Self::AddKeyframe => "Add keyframe",
             Self::DeleteKeyframe => "Delete keyframe",
             Self::ToggleCamera => "Free / path camera",
+            Self::PrevPlayer => "Previous player's eyes",
+            Self::NextPlayer => "Next player's eyes",
             Self::Undo => "Undo",
             Self::Redo => "Redo",
             Self::Save => "Save project",
@@ -209,6 +215,8 @@ impl Default for Bindings {
                 (Action::AddKeyframe, Chord::key(KeyCode::KeyK)),
                 (Action::DeleteKeyframe, Chord::key(KeyCode::Delete)),
                 (Action::ToggleCamera, Chord::key(KeyCode::Tab)),
+                (Action::PrevPlayer, Chord::key(KeyCode::BracketLeft)),
+                (Action::NextPlayer, Chord::key(KeyCode::BracketRight)),
                 (Action::Undo, Chord::ctrl(KeyCode::KeyZ)),
                 (Action::Redo, Chord::ctrl(KeyCode::KeyY)),
                 (Action::Redo, Chord::ctrl_shift(KeyCode::KeyZ)),
@@ -332,16 +340,35 @@ impl Bindings {
     }
 }
 
-/// Short display name for a chord.
-pub fn chord_label(c: Chord) -> String {
-    let key = match c.key {
+/// Short display name for a key ("W", "Shift", "Left", "[").
+pub fn key_label(key: KeyCode) -> String {
+    match key {
         KeyCode::ArrowLeft => "Left".to_owned(),
         KeyCode::ArrowRight => "Right".to_owned(),
-        KeyCode::Space => "Space".to_owned(),
-        KeyCode::Tab => "Tab".to_owned(),
-        KeyCode::Delete => "Delete".to_owned(),
-        k => format!("{k:?}").trim_start_matches("Key").to_owned(),
-    };
+        KeyCode::ArrowUp => "Up".to_owned(),
+        KeyCode::ArrowDown => "Down".to_owned(),
+        KeyCode::BracketLeft => "[".to_owned(),
+        KeyCode::BracketRight => "]".to_owned(),
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => "Shift".to_owned(),
+        KeyCode::ControlLeft | KeyCode::ControlRight => "Ctrl".to_owned(),
+        KeyCode::AltLeft | KeyCode::AltRight => "Alt".to_owned(),
+        KeyCode::Escape => "Esc".to_owned(),
+        KeyCode::PageUp => "Page Up".to_owned(),
+        KeyCode::PageDown => "Page Down".to_owned(),
+        k => {
+            let name = format!("{k:?}");
+            ["Key", "Digit"]
+                .iter()
+                .find_map(|p| name.strip_prefix(p))
+                .unwrap_or(&name)
+                .to_owned()
+        }
+    }
+}
+
+/// Short display name for a chord.
+pub fn chord_label(c: Chord) -> String {
+    let key = key_label(c.key);
     let mut s = String::new();
     if c.ctrl {
         s.push_str("Ctrl+");
@@ -532,6 +559,12 @@ mod tests {
             "Shift+Right"
         );
         assert_eq!(chord_label(Chord::key(KeyCode::KeyK)), "K");
+        assert_eq!(chord_label(Chord::key(KeyCode::BracketLeft)), "[");
+        assert_eq!(chord_label(Chord::key(KeyCode::BracketRight)), "]");
+        assert_eq!(key_label(KeyCode::ShiftLeft), "Shift");
+        assert_eq!(key_label(KeyCode::KeyW), "W");
+        assert_eq!(key_label(KeyCode::Digit3), "3");
+        assert_eq!(key_label(KeyCode::F3), "F3");
         let b = Bindings::default();
         assert_eq!(b.chords_label(Action::Redo), "Ctrl+Y / Ctrl+Shift+Z");
     }

@@ -22,6 +22,13 @@
 //!   shows its value at the playhead and has a key navigator; Rotation
 //!   draws its pitch and yaw curves and FOV its curve, with the same
 //!   `PathEvaluator` the path camera uses.
+//! - Each POV shot has a track below the paths: a bar in the player's team
+//!   colour and a red tick where they die. Click the bar to select the shot
+//!   and go to its start; drag an end to trim it, the middle to move it
+//!   (whole ticks, never past the death or before the spawn, through
+//!   `editor::edit_shot`). Right-click it for Go to start/end and Delete.
+//! - Right-click empty track space for Add POV shot (players alive at the
+//!   playhead), and a kill marker for POV of this kill.
 
 use bevy::prelude::MessageWriter;
 use bevy_egui::egui;
@@ -29,7 +36,7 @@ use egui::{
     Align2, Color32, CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke,
     UiBuilder, vec2,
 };
-use sightline_core::{CamPose, CameraKey, PathEvaluator, Tick, TickRate};
+use sightline_core::{CamPose, CameraKey, PathEvaluator, PovShot, Tick, TickRate};
 use sightline_demo::{KillEvent, Player, RoundSpan, Timeline};
 
 use crate::bindings::{Action, Bindings};
@@ -37,7 +44,7 @@ use crate::camera::FlyCam;
 use crate::editor::{self, Invoke};
 use crate::playback::Playback;
 use crate::theme;
-use crate::ui::{Editor, round_at, transport, with_chord};
+use crate::ui::{Editor, round_at, shot_player_name, transport, with_chord};
 
 /// Width of the name column left of the tracks.
 const NAME_W: f32 = 220.0;
@@ -282,6 +289,12 @@ pub struct TimelineView {
     drag: Option<KeyDrag>,
     /// The target of the open right-click menu.
     menu: Option<MenuTarget>,
+    /// A POV shot being dragged.
+    shot_drag: Option<ShotGrab>,
+    /// The shot whose bar was right-clicked (`None`: empty space).
+    shot_menu: Option<usize>,
+    /// The kill marker that was right-clicked (`None`: elsewhere).
+    kill_menu: Option<usize>,
     /// The playhead last frame, to page the view only when it moves.
     last_tick: Option<f64>,
     /// Last frame's timeline area and axis, for the wheel.
@@ -313,6 +326,83 @@ struct KeyDrag {
 struct MenuTarget {
     path: usize,
     key: Option<usize>,
+}
+
+/// Which part of a shot's bar was grabbed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShotPart {
+    Start,
+    End,
+    Body,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ShotGrab {
+    shot: usize,
+    part: ShotPart,
+    /// Pointer tick less the grabbed tick (the end for `End`, else the
+    /// start).
+    offset: f64,
+}
+
+/// Bar height of a POV shot's track.
+const SHOT_BAR_H: f32 = 12.0;
+/// How close to a bar's end (in points) a press trims instead of moving.
+const SHOT_EDGE: f32 = 5.0;
+
+/// The "Add POV shot" menu's choices this frame (players with a SteamID
+/// alive at the playhead) and what the menus picked.
+#[derive(Default)]
+struct PovMenu {
+    players: Vec<(String, u64)>,
+    /// A player picked for a shot from the playhead.
+    picked: Option<u64>,
+    /// A kill picked for a shot through the killer's eyes.
+    kill: Option<usize>,
+}
+
+impl PovMenu {
+    fn new(tl: &Timeline, tick: Tick) -> Self {
+        let mut poses = Vec::new();
+        tl.players_at(tick, &mut poses);
+        let players = poses
+            .iter()
+            .filter(|p| p.alive)
+            .filter_map(|p| {
+                let pl = tl.players.get(usize::from(p.player))?;
+                Some((pl.name.clone(), pl.steamid?))
+            })
+            .collect();
+        Self {
+            players,
+            ..Self::default()
+        }
+    }
+
+    /// The "Add POV shot" submenu.
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let Self {
+            players, picked, ..
+        } = self;
+        ui.menu_button("Add POV shot", |ui| {
+            if players.is_empty() {
+                ui.weak("No player with a SteamID is alive at the playhead.");
+            }
+            for (name, id) in players.iter() {
+                if ui
+                    .button(name)
+                    .on_hover_text(format!(
+                        "A shot through this player's eyes from the playhead, {} s or until they die.",
+                        editor::SHOT_SECONDS
+                    ))
+                    .clicked()
+                {
+                    *picked = Some(*id);
+                    ui.close();
+                }
+            }
+        });
+    }
 }
 
 impl TimelineView {
@@ -439,9 +529,13 @@ pub fn timeline_panel(
     if view.drag.is_some_and(|d| d.path >= ed.doc.paths.len()) {
         view.drag = None;
     }
+    if view.shot_drag.is_some_and(|d| d.shot >= ed.doc.shots.len()) {
+        view.shot_drag = None;
+    }
     wheel(ui, view, full, min_span);
     let tick = playback.tick.0;
-    if view.last_tick != Some(tick) && view.drag.is_none() {
+    let mut pov = PovMenu::new(tl, playback.tick);
+    if view.last_tick != Some(tick) && view.drag.is_none() && view.shot_drag.is_none() {
         if let Some(r) = view.range {
             view.set(follow(r, tick, full));
         }
@@ -452,7 +546,7 @@ pub fn timeline_panel(
     }
 
     let top = ui.cursor().min.y;
-    let axis = ruler(ui, tl, rate, full, min_span, playback, ed, view);
+    let axis = ruler(ui, tl, rate, full, min_span, playback, ed, view, &mut pov);
     let grid = grid_lines(&axis, rate, lo.0);
 
     ui.spacing_mut().item_spacing.y = 1.0;
@@ -464,14 +558,38 @@ pub fn timeline_panel(
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
             if ed.doc.paths.is_empty() {
-                empty_track(ui, &axis, &grid, full, bindings, playback, view);
+                empty_track(ui, &axis, &grid, full, bindings, playback, view, &mut pov);
             }
             for i in 0..ed.doc.paths.len() {
                 path_track(
                     ui, &axis, &grid, rate, full, i, bindings, playback, invoke, ed, cam, view,
+                    &mut pov,
                 );
             }
+            // A shot's menu can delete it: recheck the length each time.
+            let mut i = 0;
+            while i < ed.doc.shots.len() {
+                shot_track(
+                    ui, &axis, &grid, tl, full, i, bindings, playback, ed, view, &mut pov,
+                );
+                i += 1;
+            }
         });
+    if let Some(id) = pov.picked {
+        match editor::shot_from_here(&mut ed.doc, &mut ed.sel, tl, id, playback.tick) {
+            Ok(_) => playback.playing = false,
+            Err(e) => ed.project.error(e),
+        }
+    }
+    if let Some(k) = pov.kill {
+        match editor::shot_of_kill(&mut ed.doc, &mut ed.sel, tl, k) {
+            Ok(i) => {
+                playback.playing = false;
+                playback.tick = ed.doc.shots[i].start;
+            }
+            Err(e) => ed.project.error(e),
+        }
+    }
     let area = Rect::from_min_max(
         Pos2::new(axis.x0 - AXIS_PAD_LEFT, top),
         Pos2::new(axis.x1 + AXIS_PAD_RIGHT, ui.cursor().min.y),
@@ -588,6 +706,7 @@ fn ruler(
     playback: &mut Playback,
     ed: &Editor,
     view: &mut TimelineView,
+    pov: &mut PovMenu,
 ) -> Axis {
     let tick = playback.tick.0;
     let round = round_at(&tl.rounds, tick).map(round_span);
@@ -635,7 +754,7 @@ fn ruler(
         rate,
         lo: full.0,
     }
-    .show(ui, rect, resp, full, playback, view);
+    .show(ui, rect, resp, full, playback, view, pov);
     axis
 }
 
@@ -649,7 +768,7 @@ fn round_span(r: &RoundSpan) -> (f64, f64) {
 
 /// One kill-feed line, e.g. `A killed B (ak47, headshot)`. Names come from
 /// the demo, so this is for the UI only.
-fn kill_line(k: &KillEvent, players: &[Player]) -> String {
+pub(crate) fn kill_line(k: &KillEvent, players: &[Player]) -> String {
     let name = |i: Option<u16>, none: &'static str| {
         i.and_then(|i| players.get(usize::from(i)))
             .map_or(none, |p| p.name.as_str())
@@ -675,6 +794,7 @@ struct RulerBar<'a> {
 }
 
 impl RulerBar<'_> {
+    #[allow(clippy::too_many_arguments)]
     fn show(
         &self,
         ui: &egui::Ui,
@@ -683,6 +803,7 @@ impl RulerBar<'_> {
         full: (f64, f64),
         playback: &mut Playback,
         view: &mut TimelineView,
+        pov: &mut PovMenu,
     ) {
         let axis = self.axis;
         let painter = ui.painter_at(rect);
@@ -775,10 +896,45 @@ impl RulerBar<'_> {
                     if hits.len() > KILL_TIPS {
                         ui.weak(format!("and {} more", hits.len() - KILL_TIPS));
                     }
-                    ui.weak("Click to jump to the kill");
+                    ui.weak("Click to jump to the kill, right-click for a POV shot");
                 });
             }
         }
+        if resp.secondary_clicked() {
+            view.kill_menu = resp
+                .interact_pointer_pos()
+                .filter(|p| on_kill_row(p.y))
+                .and_then(|p| axis.hit(p.x, &kill_ticks, KILL_SIZE + 2.0));
+        }
+        resp.context_menu(|ui| {
+            match view.kill_menu.and_then(|k| Some((k, self.kills.get(k)?))) {
+                Some((k, kill)) => {
+                    ui.weak(kill_line(kill, self.players));
+                    let human = kill
+                        .attacker
+                        .and_then(|a| self.players.get(usize::from(a)))
+                        .map(|p| p.steamid.is_some());
+                    let why_not = match human {
+                        None => Some("No player made this kill."),
+                        Some(false) => Some("Bots can't be a POV shot: CS2 locks the view by SteamID."),
+                        Some(true) => None,
+                    };
+                    let r = ui.add_enabled(why_not.is_none(), egui::Button::new("POV of this kill"));
+                    let r = match why_not {
+                        Some(w) => r.on_disabled_hover_text(w),
+                        None => r.on_hover_text(format!(
+                            "A shot through the killer's eyes, from {} s before the kill to the kill.",
+                            editor::SHOT_SECONDS
+                        )),
+                    };
+                    if r.clicked() {
+                        pov.kill = Some(k);
+                        ui.close();
+                    }
+                }
+                None => pov.show(ui),
+            }
+        });
 
         let x = axis.x(self.tick);
         painter.line_segment(
@@ -863,6 +1019,7 @@ fn diamond(painter: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
 }
 
 /// The row shown when there are no paths: scrub and pan still work.
+#[allow(clippy::too_many_arguments)]
 fn empty_track(
     ui: &mut egui::Ui,
     axis: &Axis,
@@ -871,6 +1028,7 @@ fn empty_track(
     bindings: &Bindings,
     playback: &mut Playback,
     view: &mut TimelineView,
+    pov: &mut PovMenu,
 ) {
     let (rect, resp) = row(ui, "tl-empty", TRACK_H, |ui, _| {
         ui.weak("No camera paths");
@@ -896,6 +1054,7 @@ fn empty_track(
     {
         scrub(playback, axis, p.x, full);
     }
+    resp.context_menu(|ui| pov.show(ui));
 }
 
 /// What a right-click menu item asks for.
@@ -922,8 +1081,9 @@ fn path_track(
     ed: &mut Editor,
     cam: &FlyCam,
     view: &mut TimelineView,
+    pov: &mut PovMenu,
 ) {
-    let active = ed.sel.path == i;
+    let active = ed.sel.path == i && ed.sel.shot.is_none();
     let expanded = view.expanded(i);
     let path = &ed.doc.paths[i];
     let name = path.name.clone();
@@ -996,6 +1156,7 @@ fn path_track(
     if pick && !active {
         ed.sel.path = i;
         ed.sel.key = None;
+        ed.sel.shot = None;
     }
 
     // Track: span band and keys.
@@ -1037,7 +1198,7 @@ fn path_track(
     path_input(
         ui, &resp, axis, full, i, key_y, KEY_SIZE, &keys, playback, ed, view,
     );
-    context_menu(&resp, i, &keys, bindings, view, &mut act);
+    context_menu(&resp, i, &keys, bindings, view, &mut act, pov);
 
     if expanded {
         let eval = ed.doc.paths[i].evaluator(rate);
@@ -1094,7 +1255,7 @@ fn path_track(
                 ed,
                 view,
             );
-            context_menu(&resp, i, &keys, bindings, view, &mut act);
+            context_menu(&resp, i, &keys, bindings, view, &mut act, pov);
         }
     }
 
@@ -1274,6 +1435,7 @@ fn lane_curve(
 fn select(ed: &mut Editor, path: usize, key: Option<usize>) {
     ed.sel.path = path;
     ed.sel.key = key;
+    ed.sel.shot = None;
 }
 
 fn go_to(
@@ -1393,6 +1555,7 @@ fn context_menu(
     bindings: &Bindings,
     view: &TimelineView,
     act: &mut Option<MenuAct>,
+    pov: &mut PovMenu,
 ) {
     let target = view.menu.filter(|m| m.path == i);
     resp.context_menu(
@@ -1438,9 +1601,305 @@ fn context_menu(
                 {
                     *act = Some(MenuAct::FitPath);
                 }
+                ui.separator();
+                pov.show(ui);
             }
         },
     );
+}
+
+/// What a shot's right-click menu asks for.
+enum ShotAct {
+    GoStart,
+    GoEnd,
+    Delete,
+}
+
+/// Which part of a shot's bar `[a, b]` (in points) is at `x`: an end within
+/// [`SHOT_EDGE`] (the nearer one), else the body, else nothing.
+fn shot_part(a: f32, b: f32, x: f32) -> Option<ShotPart> {
+    let (da, db) = ((x - a).abs(), (x - b).abs());
+    if da.min(db) <= SHOT_EDGE {
+        Some(if da <= db {
+            ShotPart::Start
+        } else {
+            ShotPart::End
+        })
+    } else {
+        (x > a && x < b).then_some(ShotPart::Body)
+    }
+}
+
+/// The shot a drag of `part` to tick `t` (already whole) asks for. An end
+/// never passes the other end.
+fn dragged_shot(shot: &PovShot, part: ShotPart, t: f64) -> PovShot {
+    let mut new = shot.clone();
+    let min = sightline_core::pov::MIN_TICKS;
+    match part {
+        ShotPart::Start => new.start = Tick::new(t.min(shot.end.0 - min)),
+        ShotPart::End => new.end = Tick::new(t.max(shot.start.0 + min)),
+        ShotPart::Body => {
+            new.start = Tick::new(t);
+            new.end = Tick::new(t + shot.ticks());
+        }
+    }
+    new
+}
+
+/// A POV shot's track: its bar in the player's team colour and their death.
+#[allow(clippy::too_many_arguments)]
+fn shot_track(
+    ui: &mut egui::Ui,
+    axis: &Axis,
+    grid: &[(f64, String)],
+    tl: &Timeline,
+    full: (f64, f64),
+    i: usize,
+    bindings: &Bindings,
+    playback: &mut Playback,
+    ed: &mut Editor,
+    view: &mut TimelineView,
+    pov: &mut PovMenu,
+) {
+    let shot = ed.doc.shots[i].clone();
+    let selected = ed.sel.shot == Some(i);
+    let life = editor::shot_life(tl, &shot);
+    let player = shot_player_name(Some(tl), &shot);
+    let accent = theme::egui_rgb(theme::ACCENT);
+
+    let mut pick = false;
+    let (rect, resp) = row(ui, ("tl-shot", i), TRACK_H, |ui, nr| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        if selected {
+            ui.painter()
+                .rect_filled(nr, 2.0, theme::egui_rgb(theme::S2));
+            ui.painter().rect_filled(
+                Rect::from_min_size(nr.min, vec2(3.0, nr.height())),
+                0.0,
+                accent,
+            );
+        }
+        ui.add_space(16.0);
+        let text = if selected {
+            RichText::new(&shot.name)
+                .font(theme::semibold(13.0))
+                .color(theme::egui_rgb(theme::TEXT))
+        } else {
+            RichText::new(&shot.name).color(theme::egui_rgb(theme::MUTED))
+        };
+        ui.scope(|ui| {
+            ui.set_max_width(80.0);
+            if ui
+                .add(egui::Label::new(text).sense(Sense::click()).truncate())
+                .on_hover_text("Select this POV shot")
+                .clicked()
+            {
+                pick = true;
+            }
+        });
+        ui.add(
+            egui::Label::new(RichText::new(&player).size(11.0).weak())
+                .truncate()
+                .selectable(false),
+        );
+    });
+    if pick {
+        ed.sel.select_shot(i);
+    }
+
+    let painter = ui.painter_at(rect);
+    let fill = if selected {
+        theme::egui_rgb(theme::S2)
+    } else {
+        ui.visuals().extreme_bg_color
+    };
+    painter.rect_filled(rect, 2.0, fill);
+    track_back(&painter, rect, axis, grid, playback.tick.0);
+
+    let y = rect.center().y;
+    let (a, b) = (axis.x(shot.start.0), axis.x(shot.end.0));
+    let bar = Rect::from_min_max(
+        Pos2::new(a, y - SHOT_BAR_H / 2.0),
+        Pos2::new(b.max(a + 2.0), y + SHOT_BAR_H / 2.0),
+    );
+    let colour = life.map_or(theme::egui_rgb(theme::MUTED), |l| theme::team_egui(l.team));
+    painter.rect_filled(
+        bar,
+        3.0,
+        colour.gamma_multiply(if selected { 0.9 } else { 0.55 }),
+    );
+    if selected {
+        painter.rect_stroke(
+            bar,
+            3.0,
+            Stroke::new(1.5, accent),
+            egui::StrokeKind::Outside,
+        );
+        let handle = theme::egui_rgb(theme::TEXT);
+        for x in [bar.left() + 2.5, bar.right() - 2.5] {
+            painter.line_segment(
+                [Pos2::new(x, y - 3.5), Pos2::new(x, y + 3.5)],
+                Stroke::new(1.5, handle),
+            );
+        }
+    }
+    let death = life.and_then(|l| l.death);
+    if let Some(d) = death {
+        let x = axis.x(f64::from(d));
+        painter.line_segment(
+            [
+                Pos2::new(x, rect.top() + 2.0),
+                Pos2::new(x, rect.bottom() - 2.0),
+            ],
+            Stroke::new(2.0, theme::ERROR),
+        );
+    }
+
+    // Pointer.
+    let ctx = ui.ctx().clone();
+    let grab_at = |p: Pos2| {
+        ((p.y - y).abs() <= SHOT_BAR_H / 2.0 + 4.0)
+            .then(|| shot_part(a, b, p.x))
+            .flatten()
+    };
+    let mut resp = resp;
+    if let Some(p) = resp.hover_pos() {
+        if view.shot_drag.is_none() {
+            match grab_at(p) {
+                Some(ShotPart::Start | ShotPart::End) => {
+                    ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
+                }
+                Some(ShotPart::Body) => ctx.set_cursor_icon(CursorIcon::Grab),
+                None => {}
+            }
+        }
+        if let Some(d) = death
+            && (p.x - axis.x(f64::from(d))).abs() <= 4.0
+        {
+            resp = resp.on_hover_text(format!(
+                "Dies at tick {d}: the shot can't run past tick {}.",
+                d - 1
+            ));
+        }
+    }
+    if resp.drag_started_by(PointerButton::Primary)
+        && let Some(o) = ctx.input(|inp| inp.pointer.press_origin())
+        && let Some(part) = grab_at(o)
+    {
+        ed.sel.select_shot(i);
+        let from = if part == ShotPart::End {
+            shot.end.0
+        } else {
+            shot.start.0
+        };
+        view.shot_drag = Some(ShotGrab {
+            shot: i,
+            part,
+            offset: axis.tick(o.x) - from,
+        });
+    }
+    let mine = view.shot_drag.filter(|d| d.shot == i);
+    if let Some(d) = mine
+        && resp.dragged_by(PointerButton::Primary)
+    {
+        ctx.set_cursor_icon(match d.part {
+            ShotPart::Body => CursorIcon::Grabbing,
+            _ => CursorIcon::ResizeHorizontal,
+        });
+        if let Some(p) = resp.interact_pointer_pos() {
+            let t = drag_tick(axis.tick(p.x), d.offset, full);
+            let new = dragged_shot(&shot, d.part, t);
+            // Inside the life the shot started in; without the player in
+            // this demo, inside the demo.
+            let bounds = life
+                .map(|l| (l.start, l.end))
+                .unwrap_or((full.0.ceil() as i32, full.1.floor() as i32));
+            let how = if d.part == ShotPart::Body {
+                editor::ShotDrag::Move
+            } else {
+                editor::ShotDrag::Trim
+            };
+            editor::edit_shot(&mut ed.doc, i, new, Some(bounds), how);
+            // The playhead follows the end being dragged, so the view (the
+            // player's eyes once the shot is selected) shows that frame.
+            ed.sel.select_shot(i);
+            let edited = &ed.doc.shots[i];
+            playback.playing = false;
+            playback.tick = match d.part {
+                ShotPart::End => edited.end,
+                _ => edited.start,
+            }
+            .clamp(Tick(full.0), Tick(full.1));
+        }
+    } else if resp.dragged() {
+        pan(view, axis, resp.drag_delta().x, full);
+        ctx.set_cursor_icon(CursorIcon::Grabbing);
+    }
+    if resp.drag_stopped() {
+        view.shot_drag = None;
+    }
+    if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos()
+    {
+        if grab_at(p).is_some() {
+            ed.sel.select_shot(i);
+            playback.playing = false;
+            playback.tick = shot.start.clamp(Tick(full.0), Tick(full.1));
+        } else {
+            scrub(playback, axis, p.x, full);
+        }
+    }
+    if resp.secondary_clicked() {
+        let on_bar = resp.interact_pointer_pos().and_then(grab_at).is_some();
+        if on_bar {
+            ed.sel.select_shot(i);
+        }
+        view.shot_menu = on_bar.then_some(i);
+    }
+
+    let mut act = None;
+    let target = view.shot_menu == Some(i);
+    resp.context_menu(|ui| {
+        if target {
+            ui.weak(format!("{} · {player}", shot.name));
+            if ui.button("Go to start").clicked() {
+                act = Some(ShotAct::GoStart);
+            }
+            if ui.button("Go to end").clicked() {
+                act = Some(ShotAct::GoEnd);
+            }
+            ui.separator();
+            if ui
+                .button(with_chord(
+                    "Delete shot",
+                    &bindings.chords_label(Action::DeleteKeyframe),
+                ))
+                .clicked()
+            {
+                act = Some(ShotAct::Delete);
+            }
+        } else {
+            pov.show(ui);
+        }
+    });
+    match act {
+        Some(ShotAct::GoStart | ShotAct::GoEnd) => {
+            ed.sel.select_shot(i);
+            playback.playing = false;
+            let t = if matches!(act, Some(ShotAct::GoEnd)) {
+                shot.end
+            } else {
+                shot.start
+            };
+            playback.tick = t.clamp(Tick(full.0), Tick(full.1));
+        }
+        Some(ShotAct::Delete) => {
+            ed.sel.select_shot(i);
+            editor::delete_shot(&mut ed.doc, &mut ed.sel);
+            view.shot_menu = None;
+        }
+        None => {}
+    }
 }
 
 #[cfg(test)]
@@ -1618,10 +2077,12 @@ mod tests {
             Player {
                 name: "Alpha".into(),
                 steamid: None,
+                crosshair: None,
             },
             Player {
                 name: "Bravo".into(),
                 steamid: None,
+                crosshair: None,
             },
         ];
         let mut k = KillEvent {
@@ -1703,5 +2164,26 @@ mod tests {
         // Reduce motion: no pop.
         v.watch_keys(vec![vec![0.0, 16.0, 32.0, 64.0]], 2.0, false);
         assert_eq!(v.key_scale(0, 16.0, 2.0), 1.0);
+    }
+
+    #[test]
+    fn shot_bars_grab_the_nearer_end_or_the_middle() {
+        assert_eq!(shot_part(100.0, 200.0, 103.0), Some(ShotPart::Start));
+        assert_eq!(shot_part(100.0, 200.0, 204.0), Some(ShotPart::End));
+        assert_eq!(shot_part(100.0, 200.0, 150.0), Some(ShotPart::Body));
+        assert_eq!(shot_part(100.0, 200.0, 90.0), None);
+        // A bar narrower than both edges: the nearer end.
+        assert_eq!(shot_part(100.0, 104.0, 103.5), Some(ShotPart::End));
+    }
+
+    #[test]
+    fn dragged_ends_never_cross() {
+        let s = PovShot::new("S", 1, Tick::new(100.0), Tick::new(200.0));
+        let d = dragged_shot(&s, ShotPart::Start, 250.0);
+        assert_eq!((d.start.0, d.end.0), (199.0, 200.0));
+        let d = dragged_shot(&s, ShotPart::End, 50.0);
+        assert_eq!((d.start.0, d.end.0), (100.0, 101.0));
+        let d = dragged_shot(&s, ShotPart::Body, 300.0);
+        assert_eq!((d.start.0, d.end.0), (300.0, 400.0));
     }
 }

@@ -108,6 +108,9 @@ pub enum PickFor {
     AddDemoFolder,
     /// The open project's render folder (Render tab, Browse).
     RenderFolder,
+    /// A colour grade's LUT file; the id is the Look card's, so the path
+    /// goes back to the card that asked (`ui::visual_options`).
+    Lut(String),
 }
 
 /// A path set in Settings > Paths.
@@ -190,6 +193,7 @@ impl PickFor {
             Self::Setting(s) => format!("Choose the {}", s.label()),
             Self::AddDemoFolder => "Add a folder to search for demos".into(),
             Self::RenderFolder => "Choose where this project's renders go".into(),
+            Self::Lut(_) => "Choose a LUT".into(),
         }
     }
 
@@ -209,6 +213,7 @@ impl PickFor {
             }
             Self::OpenDemo => vec![("CS2 demo", &["dem"])],
             Self::Setting(s) if s.is_file() => vec![("Program", &["exe"])],
+            Self::Lut(_) => vec![("LUT", &sightline_core::grade::LUT_EXTENSIONS)],
             _ => Vec::new(),
         }
     }
@@ -468,7 +473,7 @@ impl Doers<'_> {
         match then {
             Then::New => {
                 self.new.write(NewProject);
-                self.windows.start_screen = false;
+                self.windows.close_start_screen();
             }
             Then::Open(p) => {
                 if self.demo_status.is_loading() {
@@ -477,7 +482,7 @@ impl Doers<'_> {
                     return;
                 }
                 self.open.write(OpenProject(p));
-                self.windows.start_screen = false;
+                self.windows.close_start_screen();
             }
             Then::OpenDialog => self.pick(PickFor::OpenProject),
             Then::Exit => {
@@ -555,7 +560,7 @@ impl Doers<'_> {
                     .map(Path::to_path_buf),
                 None,
             ),
-            PickFor::AddDemoFolder => (None, None),
+            PickFor::AddDemoFolder | PickFor::Lut(_) => (None, None),
             PickFor::RenderFolder => (
                 existing_ancestor(
                     &self
@@ -597,6 +602,8 @@ impl Doers<'_> {
             }
             // An edit like any other: one undo step, saved with the project.
             PickFor::RenderFolder => self.doc.render.output_dir = Some(p.path),
+            // Handed to the Look card that asked, which makes the edit.
+            PickFor::Lut(id) => self.windows.picked_lut = Some((id, p.path)),
         }
     }
 
@@ -606,7 +613,7 @@ impl Doers<'_> {
             return;
         }
         self.demo.write(OpenDemo(path));
-        self.windows.start_screen = false;
+        self.windows.close_start_screen();
     }
 
     /// Change a Settings > Paths entry, save it, and use it now where the

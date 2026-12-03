@@ -13,6 +13,12 @@
 //! The scene is the playhead's: if the playhead isn't on the key's tick the
 //! players are where they are at the playhead, and the panel says so.
 //!
+//! With a POV shot selected instead (and the free camera showing), it looks
+//! through the shot's player's eyes at the playhead (`editor::eye_pose`,
+//! research §22.10), so a shot can be checked without leaving the free view.
+//! That player's body and view arrow are hidden while it shows
+//! ([`KeyPreview::eyes`]), as in Player view, or their arms fill the frame.
+//!
 //! The camera is off (`is_active = false`) whenever the preview isn't
 //! showing, so it costs nothing then. Hide tucks it into a small button.
 
@@ -23,11 +29,12 @@ use bevy::render::render_resource::{
     Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
-use sightline_core::{CameraKey, Tick, TickRate};
+use sightline_core::{CamPose, CameraKey, Tick, TickRate};
+use sightline_demo::Timeline;
 
 use crate::camera::{PathView, shown_from_source};
 use crate::demo::DemoTimeline;
-use crate::editor::Selection;
+use crate::editor::{self, Selection};
 use crate::playback::Playback;
 use crate::project::Document;
 use crate::theme;
@@ -59,6 +66,9 @@ pub struct KeyPreview {
     pub want: UVec2,
     /// Tucked away with Hide.
     pub hidden: bool,
+    /// The player the preview is looking out of (a POV shot's), whose body
+    /// the scene hides.
+    pub eyes: Option<u16>,
 }
 
 /// The image size for a preview `width` points wide at `aspect` (width /
@@ -79,6 +89,51 @@ pub fn selected_key(doc: &Document, sel: &Selection) -> Option<(usize, CameraKey
     let k = sel.key?;
     let key = *doc.paths.get(sel.path)?.keys().get(k)?;
     Some((k, key))
+}
+
+/// What the preview looks through.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Subject {
+    /// The selected key on the active path.
+    Key { index: usize, key: CameraKey },
+    /// The selected POV shot's player at the playhead; `pose` is `None`
+    /// while they aren't alive (or aren't in this demo).
+    Shot {
+        index: usize,
+        player: Option<u16>,
+        pose: Option<CamPose>,
+    },
+}
+
+impl Subject {
+    /// The camera pose to show, if there is one.
+    pub fn pose(&self) -> Option<CamPose> {
+        match *self {
+            Subject::Key { key, .. } => Some(CamPose {
+                pos: key.pos,
+                rot: key.rot,
+                fov: key.fov,
+            }),
+            Subject::Shot { pose, .. } => pose,
+        }
+    }
+}
+
+/// The selected key, else the selected POV shot's eyes at `tick`.
+pub fn subject(doc: &Document, sel: &Selection, tl: &Timeline, tick: Tick) -> Option<Subject> {
+    if let Some((index, key)) = selected_key(doc, sel) {
+        return Some(Subject::Key { index, key });
+    }
+    let index = sel.shot?;
+    let shot = doc.shots.get(index)?;
+    let fov = shot.fov.unwrap_or(editor::PLAYER_FOV);
+    let player = editor::player_index(tl, shot.player);
+    let pose = player.and_then(|player| editor::eye_pose(tl, player, tick, fov));
+    Some(Subject::Shot {
+        index,
+        player,
+        pose,
+    })
 }
 
 fn blank_image(size: UVec2) -> Image {
@@ -138,33 +193,45 @@ fn spawn_preview(
         size,
         want: UVec2::ZERO,
         hidden: false,
+        eyes: None,
     });
 }
 
-/// Is the preview on screen: a demo, a selected key, the free camera
-/// showing, and not hidden.
-fn showing(demo: bool, key: bool, view: &PathView, hidden: bool) -> bool {
-    demo && key && view.pose.is_none() && !hidden
+/// Is the preview's camera drawing: a demo, something to look through, the
+/// free camera showing, and not hidden.
+fn showing(demo: bool, pose: bool, view: &PathView, hidden: bool) -> bool {
+    demo && pose && view.pose.is_none() && !hidden
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 fn update_preview(
     doc: Res<Document>,
     sel: Res<Selection>,
     view: Res<PathView>,
+    playback: Res<Playback>,
     demo: Option<Res<DemoTimeline>>,
     mut preview: ResMut<KeyPreview>,
     mut images: ResMut<Assets<Image>>,
     mut cam: Single<(&mut Camera, &mut Transform, &mut Projection), With<KeyPreviewCamera>>,
 ) {
     let (camera, transform, projection) = &mut *cam;
-    let key = selected_key(&doc, &sel);
-    let on = showing(demo.is_some(), key.is_some(), &view, preview.hidden)
+    let subject = demo
+        .as_ref()
+        .and_then(|d| subject(&doc, &sel, &d.0, playback.tick));
+    let pose = subject.and_then(|s| s.pose());
+    let on = showing(demo.is_some(), pose.is_some(), &view, preview.hidden)
         && preview.want.min_element() > 0;
     if camera.is_active != on {
         camera.is_active = on;
     }
-    let Some((_, key)) = key.filter(|_| on) else {
+    let eyes = match subject {
+        Some(Subject::Shot { player, .. }) if on => player,
+        _ => None,
+    };
+    if preview.eyes != eyes {
+        preview.eyes = eyes;
+    }
+    let Some(pose) = pose.filter(|_| on) else {
         return;
     };
     if preview.want != preview.size {
@@ -178,7 +245,7 @@ fn update_preview(
         }
         preview.size = want;
     }
-    let shown = shown_from_source(key.pos, key.rot, key.fov);
+    let shown = shown_from_source(pose.pos, pose.rot, pose.fov);
     let target = Transform::from_translation(shown.pos).with_rotation(shown.rot);
     if **transform != target {
         **transform = target;
@@ -207,14 +274,14 @@ pub fn header(index: usize, key: &CameraKey, first: Tick, rate: TickRate) -> Str
 pub fn panel(
     ctx: &egui::Context,
     rest: egui::Rect,
-    rate: TickRate,
+    tl: &Timeline,
     playback: &mut Playback,
     doc: &Document,
     sel: &Selection,
     view: &PathView,
     preview: &mut KeyPreview,
 ) {
-    let Some((index, key)) = selected_key(doc, sel) else {
+    let Some(subject) = subject(doc, sel, tl, playback.tick) else {
         return;
     };
     if view.pose.is_some() {
@@ -228,10 +295,11 @@ pub fn panel(
     if preview.hidden {
         preview.want = UVec2::ZERO;
         area.show(ctx, |ui| {
-            if theme::big_button(ui, "Key preview")
-                .on_hover_text("Show what the selected key sees")
-                .clicked()
-            {
+            let (label, tip) = match subject {
+                Subject::Key { .. } => ("Key preview", "Show what the selected key sees"),
+                Subject::Shot { .. } => ("Eyes preview", "Show what the shot's player sees"),
+            };
+            if theme::big_button(ui, label).on_hover_text(tip).clicked() {
                 preview.hidden = false;
             }
         });
@@ -240,7 +308,22 @@ pub fn panel(
     let aspect = view.frame_aspect();
     let width = PREVIEW_WIDTH.min((rest.width() - 20.0).max(80.0));
     preview.want = image_size(width, aspect, ctx.pixels_per_point());
-    let first = doc.paths[sel.path].keys()[0].tick;
+    let rate = tl.tick_rate();
+    // Header, and the tick the playhead goes back to.
+    let (title, home, home_label) = match subject {
+        Subject::Key { index, key } => {
+            let first = doc.paths[sel.path].keys()[0].tick;
+            (header(index, &key, first, rate), key.tick, "Go to key")
+        }
+        Subject::Shot { index, .. } => {
+            let shot = &doc.shots[index];
+            (
+                format!("{} · eyes · tick {}", shot.name, playback.tick.0.round()),
+                shot.start,
+                "Go to start",
+            )
+        }
+    };
     area.show(ctx, |ui| {
         egui::Frame::new()
             .fill(theme::tint(theme::S1, 235))
@@ -251,8 +334,7 @@ pub fn panel(
                 ui.set_width(width);
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new(header(index, &key, first, rate))
-                            .color(theme::egui_rgb(theme::TEXT)),
+                        egui::RichText::new(title.as_str()).color(theme::egui_rgb(theme::TEXT)),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -265,27 +347,57 @@ pub fn panel(
                     });
                 });
                 let size = egui::vec2(width, width / aspect);
-                ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                    preview.texture,
-                    size,
-                )));
-                if playback.tick != key.tick {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(format!(
+                let note = match subject {
+                    Subject::Shot { pose: None, .. } => {
+                        // Nothing to look through: keep the panel's size.
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, 4, theme::egui_rgb(theme::S0));
+                        ui.painter().text(
+                            rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Not alive at the playhead",
+                            egui::FontId::proportional(13.0),
+                            theme::egui_rgb(theme::MUTED),
+                        );
+                        Some("The shot's player isn't alive here".to_owned())
+                    }
+                    Subject::Shot { .. } => {
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            preview.texture,
+                            size,
+                        )));
+                        let shot = &doc.shots[sel.shot.unwrap_or_default()];
+                        (playback.tick < shot.start || playback.tick > shot.end)
+                            .then(|| "The playhead is outside the shot".to_owned())
+                    }
+                    Subject::Key { key, .. } => {
+                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            preview.texture,
+                            size,
+                        )));
+                        (playback.tick != key.tick).then(|| {
+                            format!(
                                 "Players shown at the playhead (tick {})",
                                 playback.tick.0.round()
-                            ))
-                            .small()
-                            .color(theme::egui_rgb(theme::MUTED)),
+                            )
+                        })
+                    }
+                };
+                if let Some(note) = note {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(note)
+                                .small()
+                                .color(theme::egui_rgb(theme::MUTED)),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .small_button("Go to key")
-                                .on_hover_text("Move the playhead to this key's tick")
+                                .small_button(home_label)
+                                .on_hover_text("Move the playhead there")
                                 .clicked()
                             {
-                                playback.tick = key.tick;
+                                playback.tick = home;
                                 playback.playing = false;
                             }
                         });
@@ -381,23 +493,11 @@ mod tests {
         p.insert(key(100, 0.0, 0.0, 90.0));
         p.insert(key(260, 0.0, 0.0, 90.0));
         doc.paths.push(p);
-        let sel = Selection {
-            path: 0,
-            key: Some(1),
-        };
+        let sel = Selection::path_key(0, Some(1));
         let (i, k) = selected_key(&doc, &sel).unwrap();
         assert_eq!((i, k.tick), (1, Tick::from_int(260)));
-        assert!(selected_key(&doc, &Selection { path: 0, key: None }).is_none());
-        assert!(
-            selected_key(
-                &doc,
-                &Selection {
-                    path: 3,
-                    key: Some(0)
-                }
-            )
-            .is_none()
-        );
+        assert!(selected_key(&doc, &Selection::path_key(0, None)).is_none());
+        assert!(selected_key(&doc, &Selection::path_key(3, Some(0))).is_none());
         assert_eq!(
             header(i, &k, Tick::from_int(100), TickRate::CS2_DEMO),
             "Key 2 · tick 260 · +2.50 s"

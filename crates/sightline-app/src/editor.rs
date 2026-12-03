@@ -15,7 +15,10 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::input::EguiWantsInput;
 use sightline_core::coords;
 use sightline_core::interp::{DoubleInterp, QuatInterp};
-use sightline_core::{CamPose, CameraKey, CameraPath, PathEvaluator, QEulerAngles, Tick, TickRate};
+use sightline_core::{
+    CamPose, CameraKey, CameraPath, PathEvaluator, PovShot, QEulerAngles, Tick, TickRate,
+};
+use sightline_demo::Timeline;
 
 use crate::bindings::{Action, Bindings};
 use crate::camera::{CameraMove, FlyCam, PathView, ViewportCamera, ViewportRect};
@@ -67,6 +70,7 @@ impl Plugin for EditorPlugin {
                     crate::key_gizmo::key_gizmo,
                     pick_and_drag,
                     settle_history,
+                    watch_selected_shot,
                     update_path_view
                         .after(playback::advance_clock)
                         .before(crate::camera::apply_transform),
@@ -116,14 +120,33 @@ pub fn recent_entry(file: &Path, map: Option<&Path>, paths: usize) -> RecentProj
     }
 }
 
-/// The active path, and the selected key on it.
+/// The active path, the selected key on it, and the selected POV shot.
+/// A selected shot replaces the key: selecting one clears the other
+/// ([`Selection::path_key`], [`Selection::shot`]). The active path stays,
+/// so the path camera and Render keep working while a shot is selected.
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
 pub struct Selection {
     pub path: usize,
     pub key: Option<usize>,
+    pub shot: Option<usize>,
 }
 
 impl Selection {
+    /// Path `path`, key `key`, no shot.
+    pub fn path_key(path: usize, key: Option<usize>) -> Self {
+        Self {
+            path,
+            key,
+            shot: None,
+        }
+    }
+
+    /// Select POV shot `i`, keeping the active path.
+    pub fn select_shot(&mut self, i: usize) {
+        self.key = None;
+        self.shot = Some(i);
+    }
+
     /// Keep the indices valid after the document changed under them.
     pub fn clamp(&mut self, doc: &Document) {
         self.path = self.path.min(doc.paths.len().saturating_sub(1));
@@ -131,10 +154,20 @@ impl Selection {
         if self.key.is_some_and(|k| k >= keys) {
             self.key = None;
         }
+        if self.shot.is_some_and(|s| s >= doc.shots.len()) {
+            self.shot = None;
+        }
+        if self.shot.is_some() {
+            self.key = None;
+        }
     }
 
     pub fn active<'a>(&self, doc: &'a Document) -> Option<&'a CameraPath> {
         doc.paths.get(self.path)
+    }
+
+    pub fn active_shot<'a>(&self, doc: &'a Document) -> Option<&'a PovShot> {
+        self.shot.and_then(|s| doc.shots.get(s))
     }
 }
 
@@ -192,6 +225,10 @@ pub enum PathPreview {
     /// The playhead is outside the path and `hold` is off.
     OutsideRange,
     Showing,
+    /// Player view: looking through the watched player's eyes.
+    Watching,
+    /// Player view, but the watched player isn't alive at the playhead.
+    NotAlive,
 }
 
 /// A keyframe being dragged in the viewport.
@@ -235,10 +272,7 @@ pub fn unique_path_name(doc: &Document) -> String {
 /// Add an empty path and make it active.
 pub fn new_path(doc: &mut Document, sel: &mut Selection) {
     doc.paths.push(CameraPath::new(unique_path_name(doc)));
-    *sel = Selection {
-        path: doc.paths.len() - 1,
-        key: None,
-    };
+    *sel = Selection::path_key(doc.paths.len() - 1, None);
 }
 
 /// Add (or replace, on the same tick) a key on the active path, creating
@@ -251,6 +285,7 @@ pub fn add_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool 
     let path = &mut doc.paths[sel.path];
     let replaced = path.keys().iter().any(|k| k.tick == key.tick);
     sel.key = Some(path.insert(key));
+    sel.shot = None;
     replaced
 }
 
@@ -312,6 +347,214 @@ pub fn edit_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool
             true
         }
         None => false,
+    }
+}
+
+/// How long a new POV shot runs, in seconds (plan, Phase B).
+pub const SHOT_SECONDS: f64 = 5.0;
+
+/// A name like "POV 3" not used by any shot yet.
+pub fn unique_shot_name(doc: &Document) -> String {
+    (1..)
+        .map(|n| format!("POV {n}"))
+        .find(|name| doc.shots.iter().all(|s| &s.name != name))
+        .expect("unbounded")
+}
+
+/// The timeline's index of the player with this SteamID64.
+pub fn player_index(tl: &Timeline, steamid: u64) -> Option<u16> {
+    tl.players
+        .iter()
+        .position(|p| p.steamid == Some(steamid))
+        .and_then(|i| u16::try_from(i).ok())
+}
+
+/// The FOV of player view when the shot doesn't set one: CS2's unzoomed
+/// FOV, 90 (HLAE's `mirv_fov handleZoom minUnzoomedFov` default, research
+/// §22.10). A scoped player's zoom isn't in the timeline, so it isn't shown.
+pub const PLAYER_FOV: f64 = 90.0;
+
+/// `player`'s eyes at `tick`: the demo's view angles (no roll) at the
+/// pawn's eye height. `None` unless they are alive then.
+pub fn eye_pose(tl: &Timeline, player: u16, tick: Tick, fov: f64) -> Option<CamPose> {
+    let mut poses = Vec::new();
+    tl.players_at(tick, &mut poses);
+    let p = poses.iter().find(|p| p.player == player && p.alive)?;
+    let angles = QEulerAngles::new(p.angles.pitch, p.angles.yaw, 0.0);
+    Some(CamPose {
+        pos: p.eye(),
+        rot: sightline_core::Quaternion::from_euler(angles),
+        fov,
+    })
+}
+
+/// The player to watch after `from` (`step` +1 next, -1 previous): the
+/// living players at `tick` in timeline order, wrapping around. With no
+/// `from` (or `from` dead), the first (or last) living player after it.
+pub fn cycle_player(tl: &Timeline, tick: Tick, from: Option<u16>, step: i32) -> Option<u16> {
+    let mut poses = Vec::new();
+    tl.players_at(tick, &mut poses);
+    let alive: Vec<u16> = poses.iter().filter(|p| p.alive).map(|p| p.player).collect();
+    if alive.is_empty() {
+        return None;
+    }
+    let n = alive.len();
+    let i = match from {
+        Some(f) => match alive.binary_search(&f) {
+            Ok(i) => (i as i64 + i64::from(step)).rem_euclid(n as i64) as usize,
+            // Between two living players: the one on the `step` side.
+            Err(i) if step > 0 => i % n,
+            Err(i) => (i + n - 1) % n,
+        },
+        None if step > 0 => 0,
+        None => n - 1,
+    };
+    Some(alive[i])
+}
+
+/// Whom player view should start on: the selected shot's player, else
+/// the last one watched, else the first living player.
+pub fn player_to_watch(
+    tl: &Timeline,
+    doc: &Document,
+    sel: &Selection,
+    last: Option<u16>,
+    tick: Tick,
+) -> Option<u16> {
+    sel.shot
+        .and_then(|i| doc.shots.get(i))
+        .and_then(|s| player_index(tl, s.player))
+        .or(last)
+        .or_else(|| cycle_player(tl, tick, None, 1))
+}
+
+/// The ticks a shot of `steamid` around `at` may cover: that player's life
+/// containing `at`, ending 1 tick before the death (owner, 2026-12-02).
+/// `None` if the player isn't in the demo or isn't alive at `at`.
+pub fn life_range(tl: &Timeline, steamid: u64, at: Tick) -> Option<sightline_demo::Life> {
+    tl.life_at(player_index(tl, steamid)?, at)
+}
+
+/// The life a shot sits in (the one containing its first tick).
+pub fn shot_life(tl: &Timeline, shot: &PovShot) -> Option<sightline_demo::Life> {
+    life_range(tl, shot.player, shot.start)
+}
+
+/// `[start, end]` cut to `[lo, hi]` (whole ticks), or `None` if less than a
+/// tick is left.
+fn trim_to(start: Tick, end: Tick, lo: i32, hi: i32) -> Option<(Tick, Tick)> {
+    let a = start.0.round().max(f64::from(lo));
+    let b = end.0.round().min(f64::from(hi));
+    (b - a >= sightline_core::pov::MIN_TICKS).then(|| (Tick::new(a), Tick::new(b)))
+}
+
+/// Add a POV shot of `steamid` over `[start, end]`, cut to the player's
+/// life around `anchor` (so it stops 1 tick before a death), and select
+/// it. Errors are the message to show.
+pub fn new_shot(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    steamid: u64,
+    (start, end): (Tick, Tick),
+    anchor: Tick,
+) -> Result<usize, String> {
+    let Some(life) = life_range(tl, steamid, anchor) else {
+        return Err("That player isn't alive there.".into());
+    };
+    let Some((a, b)) = trim_to(start, end, life.start, life.end) else {
+        return Err("That player dies too soon for a shot there.".into());
+    };
+    doc.shots
+        .push(PovShot::new(unique_shot_name(doc), steamid, a, b));
+    let i = doc.shots.len() - 1;
+    sel.select_shot(i);
+    Ok(i)
+}
+
+/// The shot through `steamid`'s eyes from the playhead: [`SHOT_SECONDS`]
+/// long or until they die.
+pub fn shot_from_here(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    steamid: u64,
+    tick: Tick,
+) -> Result<usize, String> {
+    let start = Tick::new(tick.0.round());
+    let end = Tick::new(start.0 + tl.tick_rate().ticks_in(SHOT_SECONDS));
+    new_shot(doc, sel, tl, steamid, (start, end), start)
+}
+
+/// The shot through the killer's eyes for kill `k`: from [`SHOT_SECONDS`]
+/// before the kill to the kill (cut to the killer's life).
+pub fn shot_of_kill(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    k: usize,
+) -> Result<usize, String> {
+    let kill = tl.kills.get(k).ok_or("No such kill.")?;
+    let steamid = kill
+        .attacker
+        .and_then(|a| tl.players.get(usize::from(a)))
+        .ok_or("That kill has no player as the killer.")?
+        .steamid
+        .ok_or("Bots can't be a POV shot (no SteamID to lock to).")?;
+    let end = Tick::from_int(kill.tick);
+    let start = Tick::new(end.0 - tl.tick_rate().ticks_in(SHOT_SECONDS));
+    new_shot(doc, sel, tl, steamid, (start, end), end)
+}
+
+/// Delete the selected shot. False if none was selected.
+pub fn delete_shot(doc: &mut Document, sel: &mut Selection) -> bool {
+    let Some(i) = sel.shot.filter(|&i| i < doc.shots.len()) else {
+        return false;
+    };
+    doc.shots.remove(i);
+    sel.shot = None;
+    true
+}
+
+/// How a timeline drag changes a shot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShotDrag {
+    /// An end moved: cut at the life's ends.
+    Trim,
+    /// The whole shot moved: stop at the life's ends, keeping its length.
+    Move,
+}
+
+/// Replace shot `i` with `new` (whole ticks), kept inside `life` (the
+/// ticks the player is alive, `None` when there is no demo to check
+/// against). False, and nothing changed, if it doesn't fit or is the same.
+pub fn edit_shot(
+    doc: &mut Document,
+    i: usize,
+    mut new: PovShot,
+    life: Option<(i32, i32)>,
+    how: ShotDrag,
+) -> bool {
+    new.normalize();
+    if let Some((lo, hi)) = life {
+        match how {
+            ShotDrag::Trim => match trim_to(new.start, new.end, lo, hi) {
+                Some((a, b)) => (new.start, new.end) = (a, b),
+                None => return false,
+            },
+            ShotDrag::Move => {
+                if !new.fit(Tick::from_int(lo), Tick::from_int(hi)) {
+                    return false;
+                }
+            }
+        }
+    }
+    match doc.shots.get_mut(i) {
+        Some(s) if *s != new => {
+            *s = new;
+            true
+        }
+        _ => false,
     }
 }
 
@@ -456,6 +699,7 @@ pub fn view_state(tick: Tick, cam: &FlyCam, view: &PathView, sel: &Selection) ->
         path_camera: view.wanted,
         path: sel.path,
         key: sel.key,
+        shot: sel.shot,
     }
 }
 
@@ -474,9 +718,10 @@ pub fn apply_selection(v: &ViewState, doc: &Document, sel: &mut Selection, view:
     *sel = Selection {
         path: v.path,
         key: v.key,
+        shot: v.shot,
     };
     sel.clamp(doc);
-    view.wanted = v.path_camera;
+    view.set_path(v.path_camera);
     view.next = CameraMove::Cut;
 }
 
@@ -520,6 +765,7 @@ fn load_startup_project(
         return;
     };
     doc.paths = project.paths;
+    doc.shots = project.shots;
     doc.render = project.render.clone();
     history.reset(&doc);
     state.opened(cfg.0.project.clone(), &doc);
@@ -577,6 +823,7 @@ fn open_project(
         }
     };
     doc.paths = project.paths;
+    doc.shots = project.shots;
     doc.render = project.render.clone();
     history.reset(&doc);
     let v = view_to_restore(project.view.as_ref(), &doc);
@@ -681,6 +928,7 @@ fn save_project(
     let entry = recent_entry(&file, map_file.as_deref(), doc.paths.len());
     let mut project = ProjectFile::new(demo, map_file, doc.paths.clone());
     project.render = doc.render.clone();
+    project.shots = doc.shots.clone();
     project.view = Some(view_state(playback.tick, &cam, &view, &sel));
     match project.write(&file) {
         Ok(()) => {
@@ -746,9 +994,35 @@ fn hotkeys(
                 state.info(format!("{verb} a keyframe at tick {}.", tick.round()));
             }
             Action::DeleteKeyframe => {
-                delete_selected(&mut doc, &mut sel);
+                if sel.shot.is_some() {
+                    delete_shot(&mut doc, &mut sel);
+                } else {
+                    delete_selected(&mut doc, &mut sel);
+                }
             }
-            Action::ToggleCamera => view.wanted = !view.wanted,
+            Action::ToggleCamera => {
+                let path = view.watch.is_none() && !view.wanted;
+                view.set_path(path);
+            }
+            Action::PrevPlayer | Action::NextPlayer => {
+                let Some(demo) = &demo else {
+                    continue;
+                };
+                let step = if action == Action::NextPlayer { 1 } else { -1 };
+                let from = view
+                    .watch
+                    .or_else(|| player_to_watch(&demo.0, &doc, &sel, None, playback.tick));
+                // Entering player view starts on that player; in it, steps on.
+                let next = if view.watch.is_some() {
+                    cycle_player(&demo.0, playback.tick, from, step)
+                } else {
+                    from.or_else(|| cycle_player(&demo.0, playback.tick, None, step))
+                };
+                match next {
+                    Some(p) => view.watch_player(p),
+                    None => state.info("Nobody is alive at the playhead."),
+                }
+            }
             Action::Undo => {
                 history.undo(&mut doc);
                 sel.clamp(&doc);
@@ -773,6 +1047,31 @@ fn hotkeys(
             | Action::NextRound
             | Action::DebugOverlay => {}
         }
+    }
+}
+
+/// Selecting a POV shot (outliner, timeline, a new shot) looks through that
+/// player's eyes. Not when a project's saved view is being put back (a
+/// cut), which keeps the view it was saved with.
+fn watch_selected_shot(
+    demo: Option<Res<DemoTimeline>>,
+    doc: Res<Document>,
+    sel: Res<Selection>,
+    mut last: Local<Option<(usize, u64)>>,
+    mut view: ResMut<PathView>,
+) {
+    let now = sel.shot.and_then(|i| Some((i, doc.shots.get(i)?.player)));
+    if now == *last {
+        return;
+    }
+    *last = now;
+    if view.next == CameraMove::Cut {
+        return;
+    }
+    if let (Some((_, steamid)), Some(demo)) = (now, &demo)
+        && let Some(p) = player_index(&demo.0, steamid)
+    {
+        view.watch_player(p);
     }
 }
 
@@ -997,12 +1296,10 @@ fn pick_and_drag(
     };
     let Some((path, key, w)) = picked else {
         sel.key = None;
+        sel.shot = None;
         return;
     };
-    *sel = Selection {
-        path,
-        key: Some(key),
-    };
+    *sel = Selection::path_key(path, Some(key));
     let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let normal = if alt {
         let [x, y, z] = coords::source_dir_to_world([0.0, 0.0, 1.0]);
@@ -1060,6 +1357,19 @@ fn update_path_view(
     mut preview: ResMut<PathPreview>,
 ) {
     let (status, pose) = match (&demo, view.wanted) {
+        (Some(demo), _) if let Some(player) = view.watch => {
+            let fov = sel
+                .shot
+                .and_then(|i| doc.shots.get(i))
+                .filter(|s| player_index(&demo.0, s.player) == Some(player))
+                .and_then(|s| s.fov)
+                .unwrap_or(PLAYER_FOV);
+            match eye_pose(&demo.0, player, playback.tick, fov) {
+                Some(pose) => (PathPreview::Watching, Some(pose)),
+                None => (PathPreview::NotAlive, None),
+            }
+        }
+        (None, _) if view.watch.is_some() => (PathPreview::NoDemo, None),
         (_, false) => (PathPreview::Off, None),
         (None, true) => (PathPreview::NoDemo, None),
         (Some(demo), true) => {
@@ -1311,10 +1621,7 @@ mod tests {
     #[test]
     fn selection_clamps() {
         let mut doc = Document::default();
-        let mut sel = Selection {
-            path: 3,
-            key: Some(5),
-        };
+        let mut sel = Selection::path_key(3, Some(5));
         sel.clamp(&doc);
         assert_eq!(sel, Selection::default());
         add_key(&mut doc, &mut sel, key(0, 0.0));
@@ -1422,10 +1729,7 @@ mod tests {
             Tick::new(150.0),
             &cam,
             &view,
-            &Selection {
-                path: 0,
-                key: Some(1),
-            },
+            &Selection::path_key(0, Some(1)),
         );
 
         let mut playback = Playback::default();
@@ -1446,13 +1750,7 @@ mod tests {
             (10.0, -20.0, 70.0, 900.0)
         );
         assert!(view2.wanted);
-        assert_eq!(
-            sel2,
-            Selection {
-                path: 0,
-                key: Some(1)
-            }
-        );
+        assert_eq!(sel2, Selection::path_key(0, Some(1)));
 
         // Clamped to the demo and to the document.
         let far = ViewState {
@@ -1469,6 +1767,239 @@ mod tests {
             &mut cam2,
         );
         assert_eq!(playback.tick, Tick::new(1000.0));
-        assert_eq!(sel2, Selection { path: 0, key: None });
+        assert_eq!(sel2, Selection::path_key(0, None));
+    }
+
+    mod shots {
+        use super::*;
+        use sightline_core::pov::STEAMID64_BASE;
+        use sightline_demo::{DemoInfo, KillEvent, NO_AGENT, Player, PlayerSample, Team};
+
+        const ALICE: u64 = STEAMID64_BASE + 1;
+        const BOB: u64 = STEAMID64_BASE + 2;
+
+        fn sample(player: u16, team: Team, alive: bool) -> PlayerSample {
+            PlayerSample {
+                player,
+                team,
+                alive,
+                pos: [0.0; 3],
+                pitch: 0.0,
+                yaw: 0.0,
+                body_yaw: 0.0,
+                agent: NO_AGENT,
+                crouched: false,
+                airborne: false,
+                eye_height: sightline_demo::STANDING_EYE,
+            }
+        }
+
+        /// 64 ticks/s, ticks 0..=2000. Player 0 (T, human) is always alive.
+        /// Player 1 (CT, human) is killed by player 0 at tick 1000 and back
+        /// from 1200. Player 2 (T) is a bot that kills player 1 at 1900.
+        fn demo() -> Timeline {
+            let players = vec![
+                Player {
+                    name: "a".into(),
+                    steamid: Some(ALICE),
+                    crosshair: None,
+                },
+                Player {
+                    name: "b".into(),
+                    steamid: Some(BOB),
+                    crosshair: None,
+                },
+                Player {
+                    name: "bot".into(),
+                    steamid: None,
+                    crosshair: None,
+                },
+            ];
+            let mut rows = Vec::new();
+            for t in (0..=2000).step_by(10) {
+                rows.push((t, sample(0, Team::T, true)));
+                rows.push((t, sample(1, Team::Ct, !(1010..1200).contains(&t))));
+                rows.push((t, sample(2, Team::T, true)));
+            }
+            let kill = |tick, attacker, victim| KillEvent {
+                tick,
+                attacker: Some(attacker),
+                victim: Some(victim),
+                attacker_team: Team::T,
+                victim_team: Team::Ct,
+                weapon: "ak47".into(),
+                headshot: false,
+            };
+            Timeline::new(DemoInfo::default(), players, rows, vec![], vec![], vec![])
+                .with_kills(vec![kill(1000, 0, 1), kill(1900, 2, 1)])
+        }
+
+        #[test]
+        fn a_shot_from_here_stops_before_the_death() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let i = shot_from_here(&mut doc, &mut sel, &tl, BOB, Tick::new(900.4)).unwrap();
+            let s = &doc.shots[i];
+            assert_eq!((s.start.0, s.end.0), (900.0, 999.0), "cut at death - 1");
+            assert_eq!((s.player, s.name.as_str()), (BOB, "POV 1"));
+            assert_eq!(sel.shot, Some(i));
+            assert_eq!(sel.key, None);
+            // Long life: the full five seconds (320 ticks at 64/s).
+            let j = shot_from_here(&mut doc, &mut sel, &tl, ALICE, Tick::new(100.0)).unwrap();
+            assert_eq!((doc.shots[j].start.0, doc.shots[j].end.0), (100.0, 420.0));
+            assert_eq!(doc.shots[j].name, "POV 2");
+            // Dead, or a bot: no shot.
+            assert!(shot_from_here(&mut doc, &mut sel, &tl, BOB, Tick::new(1100.0)).is_err());
+            assert!(shot_from_here(&mut doc, &mut sel, &tl, 12345, Tick::new(100.0)).is_err());
+            assert_eq!(doc.shots.len(), 2);
+        }
+
+        #[test]
+        fn a_kill_shot_looks_through_the_killer_up_to_the_kill() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let i = shot_of_kill(&mut doc, &mut sel, &tl, 0).unwrap();
+            let s = &doc.shots[i];
+            assert_eq!(s.player, ALICE);
+            assert_eq!((s.start.0, s.end.0), (680.0, 1000.0));
+            let err = shot_of_kill(&mut doc, &mut sel, &tl, 1).unwrap_err();
+            assert!(err.contains("Bots"), "{err}");
+        }
+
+        #[test]
+        fn trims_stop_at_the_life_and_moves_keep_the_length() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let i = shot_from_here(&mut doc, &mut sel, &tl, BOB, Tick::new(500.0)).unwrap();
+            let life = shot_life(&tl, &doc.shots[i]).map(|l| (l.start, l.end));
+            assert_eq!(life, Some((0, 999)));
+            assert_eq!(shot_life(&tl, &doc.shots[i]).unwrap().death, Some(1000));
+
+            // Trim the end past the death: stops at 999.
+            let mut new = doc.shots[i].clone();
+            new.end = Tick::new(1500.0);
+            assert!(edit_shot(&mut doc, i, new, life, ShotDrag::Trim));
+            assert_eq!((doc.shots[i].start.0, doc.shots[i].end.0), (500.0, 999.0));
+            // Again: nothing changes.
+            let mut new = doc.shots[i].clone();
+            new.end = Tick::new(1200.0);
+            assert!(!edit_shot(&mut doc, i, new, life, ShotDrag::Trim));
+
+            // Move it earlier: same length.
+            let mut new = doc.shots[i].clone();
+            new.start = Tick::new(100.0);
+            new.end = Tick::new(599.0);
+            assert!(edit_shot(&mut doc, i, new, life, ShotDrag::Move));
+            assert_eq!((doc.shots[i].start.0, doc.shots[i].end.0), (100.0, 599.0));
+            // Move it past the death: stops against it, same length.
+            let mut new = doc.shots[i].clone();
+            new.start = Tick::new(800.0);
+            new.end = Tick::new(1299.0);
+            assert!(edit_shot(&mut doc, i, new, life, ShotDrag::Move));
+            assert_eq!((doc.shots[i].start.0, doc.shots[i].end.0), (500.0, 999.0));
+            // Moving it later again changes nothing.
+            let mut new = doc.shots[i].clone();
+            new.start = Tick::new(600.0);
+            new.end = Tick::new(1099.0);
+            assert!(!edit_shot(&mut doc, i, new, life, ShotDrag::Move));
+
+            // Trim the start before the spawn: stops at the spawn.
+            let mut new = doc.shots[i].clone();
+            new.start = Tick::new(-50.0);
+            assert!(edit_shot(&mut doc, i, new, life, ShotDrag::Trim));
+            assert_eq!((doc.shots[i].start.0, doc.shots[i].end.0), (0.0, 999.0));
+        }
+
+        #[test]
+        fn deleting_a_shot_clears_the_selection_and_undoes() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let mut history = crate::project::History::default();
+            history.commit(&doc);
+            shot_from_here(&mut doc, &mut sel, &tl, ALICE, Tick::new(0.0)).unwrap();
+            history.commit(&doc);
+            assert!(delete_shot(&mut doc, &mut sel));
+            assert!(doc.shots.is_empty());
+            assert_eq!(sel.shot, None);
+            assert!(!delete_shot(&mut doc, &mut sel), "nothing selected");
+            history.commit(&doc);
+            assert!(history.undo(&mut doc));
+            assert_eq!(doc.shots.len(), 1);
+        }
+
+        #[test]
+        fn selection_drops_a_shot_that_is_gone() {
+            let mut doc = Document::default();
+            doc.shots
+                .push(PovShot::new("S", ALICE, Tick::new(0.0), Tick::new(10.0)));
+            let mut sel = Selection::path_key(0, Some(3));
+            sel.select_shot(0);
+            assert_eq!((sel.key, sel.shot), (None, Some(0)));
+            sel.clamp(&doc);
+            assert_eq!(sel.active_shot(&doc).map(|s| s.name.as_str()), Some("S"));
+            doc.shots.clear();
+            sel.clamp(&doc);
+            assert_eq!(sel.shot, None);
+        }
+
+        #[test]
+        fn cycling_players_skips_the_dead_and_wraps() {
+            let tl = demo();
+            let at = Tick::new(500.0);
+            assert_eq!(cycle_player(&tl, at, None, 1), Some(0));
+            assert_eq!(cycle_player(&tl, at, None, -1), Some(2));
+            assert_eq!(cycle_player(&tl, at, Some(0), 1), Some(1));
+            assert_eq!(cycle_player(&tl, at, Some(2), 1), Some(0), "wraps");
+            assert_eq!(cycle_player(&tl, at, Some(0), -1), Some(2), "wraps back");
+            // Player 1 is dead at 1100: skipped either way, and a dead
+            // `from` moves on to the next living player.
+            let dead = Tick::new(1100.0);
+            assert_eq!(cycle_player(&tl, dead, Some(0), 1), Some(2));
+            assert_eq!(cycle_player(&tl, dead, Some(2), -1), Some(0));
+            assert_eq!(cycle_player(&tl, dead, Some(1), 1), Some(2));
+            assert_eq!(cycle_player(&tl, dead, Some(1), -1), Some(0));
+        }
+
+        #[test]
+        fn eyes_are_the_living_players_at_eye_height() {
+            let tl = demo();
+            let pose = eye_pose(&tl, 1, Tick::new(500.0), PLAYER_FOV).unwrap();
+            assert_eq!(
+                pose.pos,
+                [0.0, 0.0, f64::from(sightline_demo::STANDING_EYE)]
+            );
+            assert_eq!(pose.fov, PLAYER_FOV);
+            assert!(
+                eye_pose(&tl, 1, Tick::new(1100.0), PLAYER_FOV).is_none(),
+                "dead"
+            );
+            assert!(
+                eye_pose(&tl, 9, Tick::new(500.0), PLAYER_FOV).is_none(),
+                "no such player"
+            );
+        }
+
+        #[test]
+        fn the_player_to_watch_is_the_selected_shots_first() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let at = Tick::new(500.0);
+            assert_eq!(
+                player_to_watch(&tl, &doc, &sel, None, at),
+                Some(0),
+                "first alive"
+            );
+            assert_eq!(
+                player_to_watch(&tl, &doc, &sel, Some(2), at),
+                Some(2),
+                "last watched"
+            );
+            shot_from_here(&mut doc, &mut sel, &tl, BOB, at).unwrap();
+            assert_eq!(
+                player_to_watch(&tl, &doc, &sel, Some(2), at),
+                Some(1),
+                "the shot's"
+            );
+        }
     }
 }

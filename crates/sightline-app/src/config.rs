@@ -58,12 +58,15 @@ Options:
   --path-camera      Start looking through the active camera path
   --debug-overlay    Start with the debug overlay (tick, time, pose) shown
   --start-screen     Show the start screen even with --screenshot
-  --render-drawer    Start with the Render drawer open (for --screenshot)
-  --render           Record the active camera path through HLAE once the demo
-                     is loaded, print the check report, then quit (exit code 1
-                     if the recording does not match the preview)
-  --render-all       Like --render, but record every camera path in the
-                     project, in one CS2 launch
+  --workspace <w>    Start in the edit or render workspace (for --screenshot)
+  --render-tab <t>   Start in the Render workspace on its output, look or
+                     advanced tab (for --screenshot)
+  --render           Record the project's selected POV shot, else its active
+                     camera path, through HLAE once the demo is loaded, print
+                     the check report, then quit (exit code 1 if the recording
+                     fails its checks)
+  --render-all       Like --render, but record every camera path and POV shot
+                     in the project, in one CS2 launch
   --render-dir <DIR> Where render folders go (default: the project's output
                      folder, else %TEMP%\\Sightline\\renders)
   --import-map       If the map folder has no glTF for the demo's map, export
@@ -87,8 +90,11 @@ pub struct Args {
     pub debug_overlay: bool,
     /// Show the start screen even when it would be skipped.
     pub start_screen: bool,
-    /// Start with the Render drawer open.
-    pub render_drawer: bool,
+    /// Start in the Render workspace (`--workspace render`).
+    pub render_workspace: bool,
+    /// The Render workspace's tab at startup (`--render-tab`): "output",
+    /// "look" or "advanced".
+    pub render_tab: Option<String>,
     pub render: bool,
     pub render_all: bool,
     pub render_dir: Option<PathBuf>,
@@ -117,8 +123,32 @@ impl Args {
                     out.start_screen = true;
                     continue;
                 }
-                "--render-drawer" => {
-                    out.render_drawer = true;
+                "--workspace" => {
+                    let w = it.next().map(|v| v.to_string_lossy().to_lowercase());
+                    out.render_workspace = match w.as_deref() {
+                        Some("render") => true,
+                        Some("edit") => false,
+                        _ => bail!(
+                            "--workspace needs edit or render
+
+{USAGE}"
+                        ),
+                    };
+                    continue;
+                }
+                "--render-tab" => {
+                    let t = it.next().map(|v| v.to_string_lossy().to_lowercase());
+                    match t.as_deref() {
+                        Some(t @ ("output" | "look" | "advanced")) => {
+                            out.render_tab = Some(t.to_owned());
+                            out.render_workspace = true;
+                        }
+                        _ => bail!(
+                            "--render-tab needs output, look or advanced
+
+{USAGE}"
+                        ),
+                    }
                     continue;
                 }
                 "--debug-overlay" => {
@@ -245,6 +275,8 @@ pub struct Config {
     pub path_camera: bool,
     /// Start with the debug overlay shown (command line only).
     pub debug_overlay: bool,
+    /// The Render workspace's tab at startup (`--render-tab`).
+    pub render_tab: Option<String>,
     /// Render the active path headless, then quit (command line only).
     pub render: bool,
     /// With `render`: every path, not just the active one.
@@ -333,6 +365,7 @@ impl Config {
             project: args.project.clone(),
             path_camera: args.path_camera,
             debug_overlay: args.debug_overlay,
+            render_tab: args.render_tab.clone(),
             render: args.render,
             render_all: args.render_all,
             installs: InstallPaths {
@@ -426,6 +459,14 @@ mod tests {
         assert!(a.render && a.render_all);
         assert!(args(&["--render", "--screenshot", "x.png"]).is_err());
         assert!(args(&["--render-all", "--screenshot", "x.png"]).is_err());
+        assert!(args(&["--workspace", "Render"]).unwrap().render_workspace);
+        assert!(!args(&["--workspace", "edit"]).unwrap().render_workspace);
+        assert!(args(&["--workspace", "queue"]).is_err());
+        assert!(args(&["--workspace"]).is_err());
+        let a = args(&["--render-tab", "Look"]).unwrap();
+        assert!(a.render_workspace);
+        assert_eq!(a.render_tab.as_deref(), Some("look"));
+        assert!(args(&["--render-tab", "video"]).is_err());
     }
 
     #[test]

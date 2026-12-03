@@ -19,7 +19,7 @@ use egui::{Align2, Color32, Id};
 use sightline_demo::Timeline;
 
 use crate::bindings::{Action, Bindings};
-use crate::camera::FlyCam;
+use crate::camera::{FlyCam, ViewMode};
 use crate::demo::AppConfig;
 use crate::editor::{self, Invoke, Notice, ProjectState};
 use crate::files::{Answer, AppCommand, DropHover, FileDialogs, FileKind, UnsavedGuard, file_kind};
@@ -40,6 +40,15 @@ impl Plugin for MenuPlugin {
     }
 }
 
+/// The two workspaces (UI-5): Edit places keys and shots; Render holds
+/// the queue, the render settings and the checklist.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Workspace {
+    #[default]
+    Edit,
+    Render,
+}
+
 /// Which windows and panels are showing.
 #[derive(Resource, Debug)]
 pub struct Windows {
@@ -55,10 +64,12 @@ pub struct Windows {
     pub outliner: bool,
     pub properties: bool,
     pub timeline: bool,
-    /// The Render drawer is showing in place of the inspector cards.
-    pub render_drawer: bool,
+    /// Edit (outliner and inspector) or Render (queue and settings).
+    pub workspace: Workspace,
     /// A status chip whose popover should open on the next frame.
     pub open_chip: Option<Chip>,
+    /// A LUT picked in a dialog, for the Look card with this id.
+    pub picked_lut: Option<(String, std::path::PathBuf)>,
 }
 
 impl Default for Windows {
@@ -74,8 +85,9 @@ impl Default for Windows {
             outliner: true,
             properties: true,
             timeline: true,
-            render_drawer: false,
+            workspace: Workspace::Edit,
             open_chip: None,
+            picked_lut: None,
         }
     }
 }
@@ -87,16 +99,20 @@ impl Windows {
         self.start_screen = false;
     }
 
-    /// Show the Render drawer in the right column.
+    /// Switch to the Render workspace.
     pub fn open_render(&mut self) {
         self.properties = true;
-        self.render_drawer = true;
+        self.workspace = Workspace::Render;
     }
 
-    /// Show the inspector cards in the right column.
+    /// Switch to the Edit workspace.
     pub fn open_inspector(&mut self) {
         self.properties = true;
-        self.render_drawer = false;
+        self.workspace = Workspace::Edit;
+    }
+
+    pub fn rendering(&self) -> bool {
+        self.workspace == Workspace::Render
     }
 
     /// Open the HLAE window, coming back to the start screen afterwards if
@@ -105,6 +121,14 @@ impl Windows {
         self.hlae = true;
         self.hlae_back_to_start = self.start_screen;
         self.start_screen = false;
+    }
+
+    /// Close the start screen for good, because something was opened: a
+    /// demo, a project or a new project. It doesn't come back when the HLAE
+    /// window closes either.
+    pub fn close_start_screen(&mut self) {
+        self.start_screen = false;
+        self.hlae_back_to_start = false;
     }
 }
 
@@ -385,26 +409,46 @@ fn edit_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
 
 fn view_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
     let toggle = m.bindings.chords_label(Action::ToggleCamera);
-    let view = &mut m.ed.view;
+    let players = format!(
+        "{} / {}",
+        m.bindings.chords_label(Action::PrevPlayer),
+        m.bindings.chords_label(Action::NextPlayer)
+    );
+    let mode = m.ed.view.mode();
     if ui
         .add(
             egui::Button::new("Free camera")
-                .selected(!view.wanted)
+                .selected(mode == ViewMode::Free)
                 .shortcut_text(&toggle),
         )
         .clicked()
     {
-        view.wanted = false;
+        m.ed.view.set_path(false);
     }
     if ui
         .add(
             egui::Button::new("Path camera")
-                .selected(view.wanted)
+                .selected(mode == ViewMode::Path)
                 .shortcut_text(&toggle),
         )
         .clicked()
     {
-        view.wanted = true;
+        m.ed.view.set_path(true);
+    }
+    if ui
+        .add_enabled(
+            m.tl.is_some(),
+            egui::Button::new("Player's eyes")
+                .selected(mode == ViewMode::Player)
+                .shortcut_text(&players),
+        )
+        .on_hover_text("Look through a player's eyes, as a POV shot records them")
+        .clicked()
+        && let Some(tl) = m.tl
+        && let Some(p) =
+            editor::player_to_watch(tl, &m.ed.doc, &m.ed.sel, m.ed.view.watch, m.playback.tick)
+    {
+        m.ed.view.watch_player(p);
     }
     ui.separator();
     ui.checkbox(&mut m.scene_view.round_grenades, "Round grenades");
@@ -431,7 +475,7 @@ fn view_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
         .clicked()
         && let Some(tl) = m.tl
     {
-        m.ed.view.wanted = false;
+        m.ed.view.set_path(false);
         m.ed.view.next = crate::camera::CameraMove::Glide;
         crate::camera::frame_players(tl, m.playback.tick, m.cam);
     }
@@ -441,22 +485,28 @@ fn render_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
     let rate = m.tl.map_or_else(Default::default, Timeline::tick_rate);
     let g = render_gates(rate, m.tl.is_some(), m.ed, m.rec);
     if ui
-        .add_enabled(g.one, egui::Button::new("Render active path"))
-        .on_disabled_hover_text(g.why.clone().unwrap_or_default())
-        .clicked()
-    {
-        m.rec.request(false);
-        m.shell.windows.open_render();
-    }
-    if ui
         .add_enabled(
-            g.all,
-            egui::Button::new(format!("Render all paths ({})", m.ed.doc.paths.len())),
+            g.one,
+            egui::Button::new(if g.shot {
+                "Render this POV shot"
+            } else {
+                "Render active path"
+            }),
         )
         .on_disabled_hover_text(g.why.clone().unwrap_or_default())
         .clicked()
     {
-        m.rec.request(true);
+        m.rec.request(crate::record::RenderScope::Selected);
+    }
+    if ui
+        .add_enabled(
+            g.queue,
+            egui::Button::new(format!("Render queue ({})", g.queued)),
+        )
+        .on_disabled_hover_text(g.queue_why.clone().unwrap_or_default())
+        .clicked()
+    {
+        m.rec.request(crate::record::RenderScope::Queued);
         m.shell.windows.open_render();
     }
     if ui
@@ -738,7 +788,7 @@ pub fn empty_state(
         .constrain_to(area)
         .show(ctx, |ui| {
             egui::Frame::new()
-                .fill(theme::tint(theme::S1, 240))
+                .fill(theme::egui_rgb(theme::S1))
                 .stroke(egui::Stroke::new(1.0, theme::egui_rgb(theme::LINE)))
                 .corner_radius(12)
                 .inner_margin(egui::Margin::same(20))
@@ -845,11 +895,27 @@ fn empty_body(
 
 /// Help ▸ Controls and Help ▸ About.
 pub fn help_windows(ctx: &egui::Context, windows: &mut Windows, bindings: &Bindings) {
-    egui::Window::new("Controls")
-        .open(&mut windows.controls)
-        .resizable(false)
-        .collapsible(false)
-        .show(ctx, |ui| crate::ui::controls(ui, bindings));
+    // Controls: a modal in the middle of the app, over a dimmed backdrop,
+    // so it reads clearly over the viewport. Esc or a click outside closes it.
+    if windows.controls {
+        let mut close = false;
+        let modal = egui::Modal::new(Id::new("controls")).show(ctx, |ui| {
+            ui.set_width(640.0_f32.min(ctx.content_rect().width() * 0.9));
+            ui.horizontal(|ui| {
+                ui.heading("Controls");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close |= ui.button("Close").clicked();
+                });
+            });
+            ui.separator();
+            egui::ScrollArea::vertical()
+                .max_height(ctx.content_rect().height() * 0.75)
+                .show(ui, |ui| crate::ui::controls(ui, bindings));
+        });
+        if close || modal.should_close() {
+            windows.controls = false;
+        }
+    }
     egui::Window::new("About Sightline")
         .open(&mut windows.about)
         .resizable(false)
@@ -876,6 +942,19 @@ pub fn help_windows(ctx: &egui::Context, windows: &mut Windows, bindings: &Bindi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opening_something_keeps_the_start_screen_closed_after_hlae() {
+        let mut w = Windows {
+            start_screen: true,
+            ..Windows::default()
+        };
+        w.open_hlae();
+        assert!(w.hlae && w.hlae_back_to_start && !w.start_screen);
+        // A demo opened while the HLAE window is up.
+        w.close_start_screen();
+        assert!(!w.hlae_back_to_start && !w.start_screen);
+    }
 
     #[test]
     fn toasts_rise_in_and_fade_out() {

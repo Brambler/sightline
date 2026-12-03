@@ -14,6 +14,10 @@
 //! width and height; [`RENDER_ASPECT`], 16:9, by default), so the preview
 //! frames exactly what the recording will.
 //!
+//! Player view ([`PathView::watch`]) does the same with a player's eyes: the
+//! demo's view angles at the pawn's eye height (research §22.10), letterboxed
+//! like path view, so a POV shot can be checked before it is recorded.
+//!
 //! Glides (UI Phase 4): when the shown view changes because the user asked
 //! for it (Free/Path, Frame players, a player in the outliner, Fly camera
 //! here, Show me), the viewport camera eases from what it showed to the new
@@ -129,15 +133,18 @@ impl ViewportRect {
 #[derive(Resource, Default)]
 struct Looking(bool);
 
-/// Free or path view. Written by the editor each frame before
+/// Free, path or player view. Written by the editor each frame before
 /// [`apply_transform`].
 #[derive(Resource, Default, Clone, Debug, PartialEq)]
 pub struct PathView {
     /// The user asked for the path camera.
     pub wanted: bool,
-    /// The active path's pose at the playback tick. `Some` only while path
-    /// view is wanted and the path has a pose there; the viewport then shows
-    /// it.
+    /// Player view: the timeline index of the player whose eyes the
+    /// viewport looks through. Takes precedence over `wanted`.
+    pub watch: Option<u16>,
+    /// The pose the viewport shows instead of the free camera: the active
+    /// path's at the playback tick in path view, the watched player's eyes
+    /// in player view. `None` when that has no pose there (or in free view).
     pub pose: Option<CamPose>,
     /// Width / height of the CS2 window the project renders in; 0 means
     /// [`RENDER_ASPECT`].
@@ -150,7 +157,8 @@ pub struct PathView {
 /// How the viewport camera moves to a changed view.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CameraMove {
-    /// Glide if `wanted` changed (Free/Path), else follow at once.
+    /// Glide if `wanted` or `watch` changed (Free/Path/Player, another
+    /// player), else follow at once.
     #[default]
     Auto,
     /// Glide: the free camera was moved for the user (Frame players, a
@@ -160,7 +168,50 @@ pub enum CameraMove {
     Cut,
 }
 
+/// What the viewport looks through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Free,
+    Path,
+    Player,
+}
+
 impl PathView {
+    pub fn mode(&self) -> ViewMode {
+        match (self.watch, self.wanted) {
+            (Some(_), _) => ViewMode::Player,
+            (None, true) => ViewMode::Path,
+            (None, false) => ViewMode::Free,
+        }
+    }
+
+    /// Switch to free or path view (player view needs a player:
+    /// [`Self::watch_player`]).
+    pub fn set_path(&mut self, path: bool) {
+        self.watch = None;
+        self.wanted = path;
+    }
+
+    /// Look through `player`'s eyes.
+    pub fn watch_player(&mut self, player: u16) {
+        self.watch = Some(player);
+        self.wanted = false;
+    }
+
+    /// The player the viewport is looking out of, whose own body and view
+    /// arrow are hidden so they don't block the view.
+    pub fn inside_player(&self) -> Option<u16> {
+        self.watch.filter(|_| self.pose.is_some())
+    }
+
+    /// The player whose body the scene hides: the one the viewport looks
+    /// out of, else the one the eyes preview does (`eyes`, a
+    /// `KeyPreview::eyes`).
+    pub fn hidden_player(&self, eyes: Option<u16>) -> Option<u16> {
+        self.inside_player().or(eyes)
+    }
+
     /// The shape the path camera is framed to.
     pub fn frame_aspect(&self) -> f32 {
         if self.aspect > 0.0 {
@@ -436,8 +487,9 @@ pub struct Glide {
     shown: Option<Shown>,
     /// The letterbox amount shown last frame: 0 full viewport, 1 framed.
     letterbox: f32,
-    /// `PathView::wanted` last frame.
+    /// `PathView::wanted` and `watch` last frame.
     wanted: bool,
+    watch: Option<u16>,
 }
 
 /// Cubic ease in and out, `t` in 0..=1.
@@ -481,13 +533,16 @@ pub fn apply_transform(
     let target = shown_from_source(pos, rot, fov);
 
     let next = match view.next {
-        CameraMove::Auto if view.wanted != glide.wanted => CameraMove::Glide,
+        CameraMove::Auto if view.wanted != glide.wanted || view.watch != glide.watch => {
+            CameraMove::Glide
+        }
         next => next,
     };
     if view.next != CameraMove::Auto {
         view.bypass_change_detection().next = CameraMove::Auto;
     }
     glide.wanted = view.wanted;
+    glide.watch = view.watch;
     let now = time.elapsed_secs_f64();
     let motion = user.is_none_or(|u| !u.settings.reduce_motion);
     match next {
@@ -670,5 +725,25 @@ mod tests {
         let down = QEulerAngles::new(90.0, 0.0, 0.0);
         assert!(close(fly_dir(down, 1.0, 0.0, 0.0), [0.0, 0.0, -1.0]));
         assert_eq!(fly_dir(level, 0.0, 0.0, 0.0), [0.0; 3]);
+    }
+
+    #[test]
+    fn view_modes() {
+        let mut view = PathView::default();
+        assert_eq!(view.mode(), ViewMode::Free);
+        view.set_path(true);
+        assert_eq!(view.mode(), ViewMode::Path);
+        view.watch_player(3);
+        assert_eq!((view.mode(), view.wanted), (ViewMode::Player, false));
+        // Not inside the player until their pose is showing.
+        assert_eq!(view.inside_player(), None);
+        view.pose = Some(sightline_core::CamPose {
+            pos: [0.0; 3],
+            rot: sightline_core::Quaternion::from_euler(Default::default()),
+            fov: 90.0,
+        });
+        assert_eq!(view.inside_player(), Some(3));
+        view.set_path(false);
+        assert_eq!((view.mode(), view.watch), (ViewMode::Free, None));
     }
 }

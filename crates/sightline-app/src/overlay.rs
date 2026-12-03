@@ -85,6 +85,11 @@ pub fn overlay_lines(
     ]
 }
 
+/// The grenade counts at the playhead (moved here from the old scene card).
+pub fn grenade_line(flying: usize, effects: usize) -> String {
+    format!("grenades in flight {flying}  smokes/fires {effects}")
+}
+
 fn draw(
     mut contexts: EguiContexts,
     overlay: Res<DebugOverlay>,
@@ -98,8 +103,10 @@ fn draw(
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?.clone();
-    let rate = demo.map_or(TickRate::CS2_DEMO, |d| d.0.tick_rate());
-    let lines = match &view.pose {
+    let rate = demo
+        .as_ref()
+        .map_or(TickRate::CS2_DEMO, |d| d.0.tick_rate());
+    let mut lines = match &view.pose {
         Some(p) => overlay_lines(playback.tick, rate, true, p.pos, p.game_angles(), p.fov),
         None => {
             let ang = QEulerAngles {
@@ -110,6 +117,12 @@ fn draw(
             overlay_lines(playback.tick, rate, false, cam.pos, ang, cam.fov)
         }
     };
+    if let Some(d) = &demo {
+        lines.push(grenade_line(
+            d.0.grenades_at(playback.tick).count(),
+            d.0.effects_at(playback.tick).count(),
+        ));
+    }
     // Top left of the frame the viewport shows.
     let size = rect.max - rect.min;
     let (min, _) = if view.pose.is_some() {

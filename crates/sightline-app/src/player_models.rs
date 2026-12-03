@@ -715,6 +715,7 @@ fn rig_model(
 
 /// Place, turn and pose each ready model at the playhead, and hide the
 /// capsule of every player it stands in for.
+#[allow(clippy::too_many_arguments)]
 fn pose_models(
     demo: Res<DemoTimeline>,
     playback: Res<Playback>,
@@ -723,8 +724,11 @@ fn pose_models(
     mut animation: Query<&mut AnimationPlayer>,
     anim_clips: Res<Assets<AnimationClip>>,
     mut bodies: Query<(&PlayerBody, &mut Visibility), Without<PlayerModel>>,
+    view: Res<crate::camera::PathView>,
+    preview: Option<Res<crate::key_preview::KeyPreview>>,
 ) {
     demo.0.players_at(playback.tick, &mut poses);
+    let hidden = view.hidden_player(preview.map(|p| p.eyes).unwrap_or_default());
     let seconds = demo.0.tick_rate().seconds(playback.tick);
     for (mut model, mut transform, mut vis) in &mut models {
         let PlayerModel {
@@ -733,7 +737,9 @@ fn pose_models(
             playing,
             ..
         } = &mut *model;
-        let pose = poses.iter().find(|p| p.player == *who && p.alive);
+        let pose = poses
+            .iter()
+            .find(|p| p.player == *who && p.alive && Some(p.player) != hidden);
         let (Some(pose), Rig::Ready { clips, players }) = (pose, &*rig) else {
             *vis = Visibility::Hidden;
             continue;

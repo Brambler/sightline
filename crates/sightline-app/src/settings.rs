@@ -50,6 +50,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
+use sightline_core::visuals::{VisualPreset, VisualSettings, built_in_presets};
 use sightline_hlae::render::RenderSettings;
 
 use crate::editor::Notice;
@@ -70,6 +71,9 @@ pub const MAX_RECENT: usize = 10;
 pub struct UserSettings {
     pub version: u32,
     pub presets: Vec<RenderPreset>,
+    /// The user's own visual presets (Phase D); the built-in ones are not
+    /// stored.
+    pub visual_presets: Vec<VisualPreset>,
     pub recent: Vec<RecentProject>,
     pub demo_folders: Vec<PathBuf>,
     pub show_start_screen: bool,
@@ -89,6 +93,7 @@ impl Default for UserSettings {
         Self {
             version: FORMAT_VERSION,
             presets: Vec::new(),
+            visual_presets: Vec::new(),
             recent: Vec::new(),
             demo_folders: Vec::new(),
             show_start_screen: true,
@@ -200,6 +205,36 @@ impl UserSettings {
         Ok(text)
     }
 
+    /// The built-in visual presets, then the user's.
+    pub fn all_visual_presets(&self) -> Vec<VisualPreset> {
+        let mut all = built_in_presets();
+        all.extend(self.visual_presets.iter().cloned());
+        all
+    }
+
+    /// Add a visual preset, or replace the user's one with the same name.
+    /// Built-in names are refused. Returns the trimmed name.
+    pub fn upsert_visual(&mut self, name: &str, settings: VisualSettings) -> Result<String> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("give the preset a name");
+        }
+        if built_in_presets()
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(name))
+        {
+            bail!("\"{name}\" is a built-in preset; pick another name");
+        }
+        match self.visual_presets.iter_mut().find(|p| p.name == name) {
+            Some(p) => p.settings = settings,
+            None => self.visual_presets.push(VisualPreset {
+                name: name.to_string(),
+                settings,
+            }),
+        }
+        Ok(name.to_string())
+    }
+
     pub fn find(&self, name: &str) -> Option<&RenderPreset> {
         let name = name.trim();
         self.presets.iter().find(|p| p.name == name)
@@ -232,6 +267,23 @@ impl UserSettings {
         let before = self.presets.len();
         self.presets.retain(|p| p.name != name);
         self.presets.len() != before
+    }
+
+    /// Move preset `from` into gap `gap` of the list (0 is before the first
+    /// preset, `len` after the last), the order the preset dropdowns show.
+    /// Returns whether the order changed.
+    pub fn move_preset(&mut self, from: usize, gap: usize) -> bool {
+        let n = self.presets.len();
+        if from >= n || gap > n {
+            return false;
+        }
+        let to = if gap > from { gap - 1 } else { gap };
+        if to == from {
+            return false;
+        }
+        let p = self.presets.remove(from);
+        self.presets.insert(to, p);
+        true
     }
 
     /// Put a project at the top of the recent list (replacing its old
@@ -331,6 +383,54 @@ mod tests {
     }
 
     #[test]
+    fn visual_presets_are_kept_beside_the_built_in_ones() {
+        let mut s = UserSettings::default();
+        let mut v = VisualSettings {
+            sky: sightline_core::visuals::Sky::Off,
+            ..VisualSettings::default()
+        };
+        assert!(s.upsert_visual(" clean ", v.clone()).is_err());
+        assert!(s.upsert_visual("  ", v.clone()).is_err());
+        assert_eq!(s.upsert_visual(" Night ", v.clone()).unwrap(), "Night");
+        v.no_fog = true;
+        s.upsert_visual("Night", v.clone()).unwrap();
+        assert_eq!(s.visual_presets.len(), 1);
+        let all = s.all_visual_presets();
+        assert_eq!(all.len(), built_in_presets().len() + 1);
+        assert_eq!(all.last().unwrap().settings, v);
+        let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn presets_move_into_a_gap() {
+        let mut s = UserSettings::default();
+        for n in ["a", "b", "c", "d"] {
+            s.upsert(n, RenderSettings::default()).unwrap();
+        }
+        let order = |s: &UserSettings| {
+            s.presets
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<String>()
+        };
+        assert!(s.move_preset(0, 2), "a into the gap between b and c");
+        assert_eq!(order(&s), "bacd");
+        assert!(s.move_preset(3, 0), "d to the top");
+        assert_eq!(order(&s), "dbac");
+        assert!(s.move_preset(0, 4), "d to the bottom");
+        assert_eq!(order(&s), "bacd");
+        // Dropping next to itself, or out of range, changes nothing.
+        assert!(!s.move_preset(1, 1));
+        assert!(!s.move_preset(1, 2));
+        assert!(!s.move_preset(4, 0));
+        assert!(!s.move_preset(0, 5));
+        assert_eq!(order(&s), "bacd");
+        let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
+        assert_eq!(order(&back), "bacd", "the order is saved");
+    }
+
+    #[test]
     fn short_files_fill_in_defaults() {
         let s = UserSettings::from_ron(
             r#"(presets: [(name: "1440p 120", settings: (fps: 120.0, width: 2560, height: 1440))])"#,
@@ -340,7 +440,11 @@ mod tests {
         let p = s.find(" 1440p 120 ").unwrap();
         assert_eq!((p.settings.width, p.settings.height), (2560, 1440));
         assert_eq!(p.settings.fps, 120.0);
-        assert!(p.settings.hide_xray, "unset fields take their defaults");
+        assert!(
+            p.settings.visuals.settings.hide_xray,
+            "unset fields take their defaults"
+        );
+        assert!(s.visual_presets.is_empty());
         let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
         assert_eq!(back, s);
         assert!(UserSettings::from_ron("(version: 2)").is_err());

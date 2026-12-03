@@ -111,6 +111,26 @@ impl RenderFormat {
     pub fn is_sequence(self) -> bool {
         matches!(self, Self::Tga | Self::Bmp | Self::Png)
     }
+
+    /// FFmpeg's encoder arguments of a video preset, copied from HLAE's
+    /// (research §15), for re-encoding its video with the crosshair drawn
+    /// on (research §23.12). `None` for image sequences and `Custom`.
+    pub fn encoder_args(self) -> Option<&'static [&'static str]> {
+        Some(match self {
+            Self::Mp4 => FramesVideo::Mp4.encoder_args(),
+            Self::Mp4Lossless => &["-c:v", "libx264rgb", "-preset", "ultrafast", "-crf", "0"],
+            Self::AviLossless => FramesVideo::Avi.encoder_args(),
+            Self::ProRes422Hq => &[
+                "-c:v",
+                "prores_ks",
+                "-profile:v",
+                "3",
+                "-pix_fmt",
+                "yuv422p10le",
+            ],
+            _ => return None,
+        })
+    }
 }
 
 /// The image type of an image sequence.

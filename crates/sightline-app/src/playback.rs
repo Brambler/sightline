@@ -167,6 +167,8 @@ fn hotkeys(
             Action::AddKeyframe
             | Action::DeleteKeyframe
             | Action::ToggleCamera
+            | Action::PrevPlayer
+            | Action::NextPlayer
             | Action::Undo
             | Action::Redo
             | Action::Save

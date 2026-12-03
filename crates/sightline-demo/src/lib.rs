@@ -12,6 +12,7 @@ pub mod timeline;
 pub use cache::{LoadSource, Loaded, default_cache_dir, load_or_parse};
 pub use parse::{DemoHeader, parse_demo, read_header};
 pub use timeline::{
-    AreaEffect, DemoInfo, EffectKind, GrenadeKind, GrenadeTrack, KillEvent, NO_AGENT, Player,
-    PlayerPose, PlayerSample, RoundSpan, Team, Timeline, TrackPoint,
+    AreaEffect, CROUCHED_EYE, DemoInfo, EffectKind, GrenadeKind, GrenadeTrack, KillEvent, Life,
+    NO_AGENT, Player, PlayerPose, PlayerSample, RoundSpan, STANDING_EYE, Team, Timeline,
+    TrackPoint, eye_height_guess,
 };

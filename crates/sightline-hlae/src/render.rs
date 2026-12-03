@@ -1,7 +1,7 @@
 //! Render settings, render folders and the receipt check (research §12).
 //!
-//! A render is a batch of one or more shots (camera paths), recorded in
-//! one CS2 launch. It is one folder under Sightline's render root (never the
+//! A render is a batch of one or more shots, recorded in one CS2 launch.
+//! A shot is a camera path or a POV shot (a player's eyes, research §22). It is one folder under Sightline's render root (never the
 //! game folder):
 //!
 //! ```text
@@ -24,7 +24,9 @@
 //!       audio.wav                HLAE's sound, beside either
 //!       video.mp4 | video.avi    made from the sequence after CS2 closes
 //!       ffmpeg.log               FFmpeg's output for that
-//!   02-<path name>\ ...
+//!   02-<shot name>\ ...        a POV shot's folder has no shot or
+//!                               roundtrip campath; audio.wav is muxed
+//!                               into the video when there is one
 //! ```
 
 use std::fs;
@@ -34,15 +36,24 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use sightline_core::path::{CamPose, CameraPath};
+use sightline_core::pov::PovShot;
 use sightline_core::quat::Quaternion;
 use sightline_core::time::TickRate;
+pub use sightline_core::visuals::HudMode;
+use sightline_core::visuals::{
+    DEFAULT_FIXED_EXPOSURE, EXPOSURE_RANGE, Exposure, Hand, Radar, Sky, VisualSettings, Visuals,
+    sky_material_ok,
+};
 
 use crate::Cs2CommandLine;
 use crate::campath::{self, CampathFile};
 use crate::cfg::{self, Verdict};
 use crate::cmdline::{WINDOW_HEIGHT, WINDOW_WIDTH, window_size_problem};
 use crate::output::{FramesVideo, ImageType, RenderFormat, Sequence};
-use crate::script::{self, CvarSet, LEAD_IN_FRAMES, ScriptConfig, ShotConfig, XRAY_CVAR};
+use crate::script::{
+    self, CvarSet, LEAD_IN_FRAMES, POV_CVARS, PovConfig, ScriptConfig, ShotConfig, ShotLook,
+    XRAY_CVAR,
+};
 
 pub const BATCH: &str = "batch.json";
 pub const JOB: &str = "job.json";
@@ -54,6 +65,8 @@ pub const RECEIPT_CLOCK: &str = "receipt_clock.campath.xml";
 pub const DONE: &str = "done.campath.xml";
 pub const RESTORED: &str = "restored.campath.xml";
 pub const TAKE: &str = "take";
+/// HLAE's sound file in a take folder (`startMovieWav 1`, research §22.6).
+pub const AUDIO: &str = "audio.wav";
 
 /// HLAE's default `mirv_streams record screen settings` choice
 /// (`RecordingSettings.cpp` L29): FFmpeg, yuv420p, `video.mp4` in the take.
@@ -73,9 +86,11 @@ pub const MAX_LATE_START_FRAMES: f64 = 0.01;
 const XML_EPS: f64 = 1.5e-6;
 
 /// How to record, saved in the project file. Every field has a default, so
-/// older project files still load.
+/// older project files still load; files from before [`Visuals`] had the
+/// HUD and hide options here, and they are read into
+/// [`visuals`](Self::visuals) ([`RenderSettingsRaw`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(from = "RenderSettingsRaw")]
 pub struct RenderSettings {
     /// Recorded frames per second of demo time (`mirv_streams record fps`,
     /// which fixes `host_framerate` while recording).
@@ -92,9 +107,6 @@ pub struct RenderSettings {
     /// CS2's window size. The game is always windowed (`-sw`).
     pub width: u32,
     pub height: u32,
-    /// Turn off player outlines through walls (`spec_show_xray 0`) and put
-    /// the old value back afterwards.
-    pub hide_xray: bool,
     /// The user's own `.cfg` files, run in order before the commands
     /// (`crate::cfg`).
     pub configs: Vec<PathBuf>,
@@ -110,45 +122,13 @@ pub struct RenderSettings {
     pub delete_frames: bool,
     /// For PNG: keep the TGA frames HLAE recorded once they are converted.
     pub keep_tga: bool,
-    /// What of CS2's HUD is recorded (research §17).
-    pub hud: HudMode,
-    /// Hide the names and team markers over players
-    /// (`cl_drawhud_force_teamid_overhead -1`).
-    pub hide_overhead: bool,
-    /// Hide CS2's build number and date (`r_show_build_info 0`, research
-    /// §16).
-    pub hide_build_info: bool,
-    /// Hide the FPS and ping readouts (`cl_hud_telemetry_*_show 0`).
-    pub hide_telemetry: bool,
-    /// Hide the demo playback bar and the TrueView row
-    /// ([`script::HIDDEN_PANELS`]).
-    pub hide_demo_panels: bool,
-}
-
-/// What of CS2's HUD is recorded. The options are set after the configs
-/// and commands, so they win (research §17).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum HudMode {
-    /// `cl_drawhud 0`, `cl_drawhud_force_deathnotices -1`.
-    #[default]
-    Hidden,
-    /// `cl_drawhud 0`, `cl_drawhud_force_deathnotices 1`: only the kill
-    /// feed.
-    KillFeed,
-    /// Leave the HUD as CS2, the configs and the commands have it.
-    Game,
-}
-
-impl HudMode {
-    pub const ALL: [Self; 3] = [Self::Hidden, Self::KillFeed, Self::Game];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hidden => "Hidden",
-            Self::KillFeed => "Kill feed only",
-            Self::Game => "As CS2 has it",
-        }
-    }
+    /// What the shots show besides the scene (HUD, kill feed, ...), unless
+    /// a camera path or POV shot has its own (research §17, §22.13).
+    pub visuals: Visuals,
+    /// Record the game's sound for camera paths too (POV shots have their
+    /// own toggle, on by default): `mirv_streams record startMovieWav 1`,
+    /// muxed into the video (research §22.6).
+    pub path_audio: bool,
 }
 
 /// The cvars behind the recording options (research §17).
@@ -158,6 +138,316 @@ pub const OVERHEAD_CVAR: &str = "cl_drawhud_force_teamid_overhead";
 pub const BUILD_INFO_CVAR: &str = "r_show_build_info";
 pub const FRAMETIME_CVAR: &str = "cl_hud_telemetry_frametime_show";
 pub const PING_CVAR: &str = "cl_hud_telemetry_ping_show";
+/// `cl_drawhud 1` with this draws only the crosshair and the kill feed
+/// (research §22.11).
+pub const ONLY_DEATH_NOTICES_CVAR: &str = "cl_draw_only_deathnotices";
+pub const RADAR_CVAR: &str = "cl_drawhud_force_radar";
+/// CS2's crosshair on/off (research §23.1); set to 0 with the game's HUD
+/// when Sightline draws the crosshair or there is none.
+pub const CROSSHAIR_CVAR: &str = "crosshair";
+pub const TARGET_ID_CVAR: &str = "hud_showtargetid";
+pub const VIEWMODEL_CVAR: &str = "r_drawviewmodel";
+pub const FOG_OVERRIDE_CVAR: &str = "fog_override";
+pub const FOG_ENABLE_CVAR: &str = "fog_enable";
+pub const POST_PROCESSING_CVAR: &str = "cl_disable_postprocessing";
+/// Fixed exposure pins both (research §23.6, §23.8).
+pub const EXPOSURE_MIN_CVAR: &str = "mat_tonemap_force_min";
+pub const EXPOSURE_MAX_CVAR: &str = "mat_tonemap_force_max";
+/// Voice chat is never recorded (owner decision 6, research §22.6).
+pub const VOICE_CVAR: &str = "snd_voipvolume";
+
+/// A SteamID no player has, for `mirv_deathmsg localPlayer` when nobody
+/// should be highlighted.
+pub const NOBODY_XUID: u64 = 1;
+
+/// The cvars and HLAE commands that give a shot `v`'s look. `pov` is the
+/// POV player's SteamID64; the kill feed's player options, the viewmodel
+/// and the crosshair choice act only then. The options are set after the
+/// configs and commands, so they win (research §17, §22.13). A crosshair
+/// other than the player's own hides CS2's (§23.12); a drawn one is
+/// carried in [`ShotLook::crosshair`] for after recording, and so is a
+/// colour grade that changes anything ([`ShotLook::grade`], §23.13).
+pub fn look(v: &VisualSettings, pov: Option<u64>) -> ShotLook {
+    let set = |name: &str, value: i32, what: &str| CvarSet {
+        name: name.into(),
+        value: f64::from(value),
+        what: what.into(),
+    };
+    let is_pov = pov.is_some();
+    let hud = v.recorded_hud(is_pov);
+    let mut l = ShotLook {
+        hide_panels: v.hide_demo_panels,
+        replace_names: v.replace_names,
+        crosshair: v.drawn_crosshair(is_pov).cloned(),
+        grade: v.grade.is_set().then(|| v.grade.clone()),
+        ..ShotLook::default()
+    };
+    let o = &mut l.options;
+    match hud {
+        HudMode::Hidden => {
+            o.push(set(DRAW_HUD_CVAR, 0, "the HUD"));
+            o.push(set(DEATH_NOTICES_CVAR, -1, "the kill feed"));
+        }
+        HudMode::KillFeed => {
+            o.push(set(DRAW_HUD_CVAR, 0, "the HUD"));
+            o.push(set(DEATH_NOTICES_CVAR, 1, "the kill feed"));
+        }
+        HudMode::CrosshairKillFeed => {
+            o.push(set(DRAW_HUD_CVAR, 1, "the HUD"));
+            o.push(set(
+                ONLY_DEATH_NOTICES_CVAR,
+                1,
+                "the crosshair and kill feed",
+            ));
+        }
+        HudMode::Game => {
+            if v.hides_game_crosshair(is_pov) {
+                o.push(set(CROSSHAIR_CVAR, 0, "the crosshair"));
+            }
+        }
+    }
+    match v.radar {
+        Radar::Game => {}
+        Radar::Shown => o.push(set(RADAR_CVAR, 1, "the radar")),
+        Radar::Hidden => o.push(set(RADAR_CVAR, -1, "the radar")),
+    }
+    if v.hide_overhead {
+        o.push(set(OVERHEAD_CVAR, -1, "names over players"));
+    }
+    if v.hide_target_id && matches!(hud, HudMode::Game | HudMode::CrosshairKillFeed) {
+        o.push(set(TARGET_ID_CVAR, 0, "the name under the crosshair"));
+    }
+    if v.hide_xray {
+        o.push(set(XRAY_CVAR, 0, "X-ray"));
+    }
+    if v.hide_build_info {
+        o.push(set(BUILD_INFO_CVAR, 0, "the build number"));
+    }
+    if v.hide_telemetry {
+        o.push(set(FRAMETIME_CVAR, 0, "the FPS readout"));
+        o.push(set(PING_CVAR, 0, "the ping readout"));
+    }
+    if pov.is_some() && !v.viewmodel.shown {
+        o.push(set(VIEWMODEL_CVAR, 0, "the gun"));
+    }
+    if v.no_fog {
+        o.push(set(FOG_OVERRIDE_CVAR, 1, "the fog"));
+        o.push(set(FOG_ENABLE_CVAR, 0, "the fog"));
+    }
+    if v.no_post_processing {
+        o.push(set(POST_PROCESSING_CVAR, 1, "post-processing"));
+    }
+    if let Exposure::Fixed(e) = v.exposure {
+        let e = if e.is_finite() {
+            e.clamp(*EXPOSURE_RANGE.start(), *EXPOSURE_RANGE.end())
+        } else {
+            DEFAULT_FIXED_EXPOSURE
+        };
+        for name in [EXPOSURE_MIN_CVAR, EXPOSURE_MAX_CVAR] {
+            o.push(CvarSet {
+                name: name.into(),
+                value: e,
+                what: "the exposure".into(),
+            });
+        }
+    }
+    o.push(set(VOICE_CVAR, 0, "voice chat"));
+
+    // HLAE commands, each with the one that undoes it (research §22.13).
+    let mut cmd = |run: String, undo: &str| {
+        l.commands.push(run);
+        if !l.undo.iter().any(|u| u == undo) {
+            l.undo.push(undo.to_string());
+        }
+    };
+    if hud.shows_kill_feed() {
+        // CS2 highlights the spectated player's kills by itself, so "no
+        // highlight" (and every camera path) points the highlight at
+        // `x1`, a SteamID nobody has (bots are 0). Checked in CS2,
+        // research §22.13.
+        let highlight = match pov {
+            Some(id) if v.kill_feed.highlight_pov => id,
+            _ => NOBODY_XUID,
+        };
+        cmd(
+            format!("mirv_deathmsg localPlayer x{highlight}"),
+            "mirv_deathmsg localPlayer default",
+        );
+        if let Some(id) = pov.filter(|_| v.kill_feed.only_pov_kills) {
+            cmd(
+                format!("mirv_deathmsg filter add attackerMatch=!x{id} block=1"),
+                "mirv_deathmsg filter clear",
+            );
+        }
+        if let Some(t) = v.kill_feed.lifetime.filter(|t| t.is_finite() && *t > 0.0) {
+            cmd(
+                format!("mirv_deathmsg lifetime {t}"),
+                "mirv_deathmsg lifetime default",
+            );
+            // The highlighted player's kills last `lifetime` times CS2's
+            // local-player modifier; 1 makes every kill last `t`.
+            cmd(
+                "mirv_deathmsg lifetimeMod 1".into(),
+                "mirv_deathmsg lifetimeMod default",
+            );
+        }
+    }
+    if pov.is_some() && v.viewmodel.shown && v.viewmodel.custom {
+        let m = &v.viewmodel;
+        let hand = match m.hand {
+            Hand::Game => "*",
+            Hand::Right => "0",
+            Hand::Left => "1",
+        };
+        let fov = m.fov.clamp(1.0, sightline_core::visuals::MAX_VIEWMODEL_FOV);
+        cmd(
+            format!(
+                "mirv_viewmodel set {} {} {} {fov} {hand}",
+                m.offset[0], m.offset[1], m.offset[2]
+            ),
+            "mirv_viewmodel enabled 0",
+        );
+        cmd(
+            "mirv_viewmodel enabled 1".into(),
+            "mirv_viewmodel enabled 0",
+        );
+    }
+    if v.no_flash {
+        cmd("mirv_noflash 1".into(), "mirv_noflash 0");
+    }
+    // The sky (research §23.9). A swap survives a seek, so each shot puts
+    // the map's back after it.
+    if let Some(m) = v.sky.material().filter(|m| sky_material_ok(m)) {
+        cmd(
+            format!("mirv_sky material {m}"),
+            "mirv_sky material default",
+        );
+    }
+    let brightness = if v.sky_brightness.is_finite() {
+        v.sky_brightness.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if v.sky != Sky::Off && (v.sky_tint.is_some() || brightness < 1.0) {
+        let [r, g, b] = v.sky_tint.unwrap_or([255; 3]);
+        // A / 255 is the brightness scale, not transparency.
+        let a = (brightness * 255.0).round() as u8;
+        cmd(
+            format!("mirv_sky color {r} {g} {b} {a}"),
+            "mirv_sky color default",
+        );
+    }
+    if !v.sky_clouds {
+        cmd("mirv_sky clouds draw 0".into(), "mirv_sky clouds draw 1");
+    }
+    l
+}
+
+/// [`RenderSettings`] as files have it, older ones included.
+#[derive(Deserialize)]
+#[serde(default)]
+struct RenderSettingsRaw {
+    fps: f64,
+    preroll_ticks: u32,
+    preset: Option<String>,
+    commands: Vec<String>,
+    quit_after: bool,
+    width: u32,
+    height: u32,
+    configs: Vec<PathBuf>,
+    output_dir: Option<PathBuf>,
+    image_type: ImageType,
+    frames_video: Option<FramesVideo>,
+    delete_frames: bool,
+    keep_tga: bool,
+    path_audio: bool,
+    visuals: MaybeVisuals,
+    // Before visuals (read only when `visuals` is missing).
+    hud: HudMode,
+    hide_xray: bool,
+    hide_overhead: bool,
+    hide_build_info: bool,
+    hide_telemetry: bool,
+    hide_demo_panels: bool,
+}
+
+/// `visuals` if the file has it. A newtype rather than `Option`, so RON
+/// reads `visuals: (...)` without `Some`.
+#[derive(Default)]
+struct MaybeVisuals(Option<Visuals>);
+
+impl<'de> Deserialize<'de> for MaybeVisuals {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Visuals::deserialize(d).map(|v| Self(Some(v)))
+    }
+}
+
+impl Default for RenderSettingsRaw {
+    fn default() -> Self {
+        let s = RenderSettings::default();
+        let v = VisualSettings::default();
+        Self {
+            fps: s.fps,
+            preroll_ticks: s.preroll_ticks,
+            preset: s.preset,
+            commands: s.commands,
+            quit_after: s.quit_after,
+            width: s.width,
+            height: s.height,
+            configs: s.configs,
+            output_dir: s.output_dir,
+            image_type: s.image_type,
+            frames_video: s.frames_video,
+            delete_frames: s.delete_frames,
+            keep_tga: s.keep_tga,
+            path_audio: s.path_audio,
+            visuals: MaybeVisuals(None),
+            hud: v.hud,
+            hide_xray: v.hide_xray,
+            hide_overhead: v.hide_overhead,
+            hide_build_info: v.hide_build_info,
+            hide_telemetry: v.hide_telemetry,
+            hide_demo_panels: v.hide_demo_panels,
+        }
+    }
+}
+
+impl From<RenderSettingsRaw> for RenderSettings {
+    fn from(r: RenderSettingsRaw) -> Self {
+        let visuals = r.visuals.0.unwrap_or_else(|| Visuals {
+            preset: None,
+            settings: VisualSettings {
+                hud: r.hud,
+                hide_xray: r.hide_xray,
+                hide_overhead: r.hide_overhead,
+                hide_build_info: r.hide_build_info,
+                hide_telemetry: r.hide_telemetry,
+                hide_demo_panels: r.hide_demo_panels,
+                // Renders before these options showed the name under the
+                // crosshair with the HUD on, and never hid the target id.
+                hide_target_id: false,
+                ..VisualSettings::default()
+            },
+        });
+        Self {
+            fps: r.fps,
+            preroll_ticks: r.preroll_ticks,
+            preset: r.preset,
+            commands: r.commands,
+            quit_after: r.quit_after,
+            width: r.width,
+            height: r.height,
+            configs: r.configs,
+            output_dir: r.output_dir,
+            image_type: r.image_type,
+            frames_video: r.frames_video,
+            delete_frames: r.delete_frames,
+            keep_tga: r.keep_tga,
+            visuals,
+            path_audio: r.path_audio,
+        }
+    }
+}
 
 impl Default for RenderSettings {
     fn default() -> Self {
@@ -169,18 +459,14 @@ impl Default for RenderSettings {
             quit_after: true,
             width: WINDOW_WIDTH,
             height: WINDOW_HEIGHT,
-            hide_xray: true,
             configs: Vec::new(),
             output_dir: None,
             image_type: ImageType::default(),
             frames_video: None,
             delete_frames: false,
             keep_tga: false,
-            hud: HudMode::default(),
-            hide_overhead: true,
-            hide_build_info: true,
-            hide_telemetry: true,
-            hide_demo_panels: true,
+            visuals: Visuals::default(),
+            path_audio: false,
         }
     }
 }
@@ -209,36 +495,10 @@ impl RenderSettings {
         self.width as f32 / self.height.max(1) as f32
     }
 
-    /// The cvars the recording options set, in the order they are set.
-    pub fn options(&self) -> Vec<CvarSet> {
-        let set = |name: &str, value: i32, what: &str| CvarSet {
-            name: name.into(),
-            value,
-            what: what.into(),
-        };
-        let mut out = Vec::new();
-        match self.hud {
-            HudMode::Hidden => {
-                out.push(set(DRAW_HUD_CVAR, 0, "the HUD"));
-                out.push(set(DEATH_NOTICES_CVAR, -1, "the kill feed"));
-            }
-            HudMode::KillFeed => {
-                out.push(set(DRAW_HUD_CVAR, 0, "the HUD"));
-                out.push(set(DEATH_NOTICES_CVAR, 1, "the kill feed"));
-            }
-            HudMode::Game => {}
-        }
-        if self.hide_overhead {
-            out.push(set(OVERHEAD_CVAR, -1, "names over players"));
-        }
-        if self.hide_build_info {
-            out.push(set(BUILD_INFO_CVAR, 0, "the build number"));
-        }
-        if self.hide_telemetry {
-            out.push(set(FRAMETIME_CVAR, 0, "the FPS readout"));
-            out.push(set(PING_CVAR, 0, "the ping readout"));
-        }
-        out
+    /// The visual settings a shot renders with: its own, else these
+    /// settings'.
+    pub fn visuals_of<'a>(&'a self, own: Option<&'a Visuals>) -> &'a VisualSettings {
+        &own.unwrap_or(&self.visuals).settings
     }
 }
 
@@ -290,13 +550,12 @@ impl Commands {
         Ok(out)
     }
 
-    /// First words of the commands that run, once each, plus the X-ray cvar
-    /// when it is hidden: what the script saves and puts back.
-    pub fn cvars(&self, hide_xray: bool) -> Vec<String> {
+    /// First words of the commands that run, once each: what the script
+    /// saves and puts back.
+    pub fn cvars(&self) -> Vec<String> {
         let mut names: Vec<String> = Vec::new();
         let words = self.run.iter().map(|c| cfg::first_word(c));
-        let xray = hide_xray.then(|| XRAY_CVAR.to_string());
-        for w in words.chain(xray) {
+        for w in words {
             if !w.is_empty() && w != "alias" && !names.contains(&w) {
                 names.push(w);
             }
@@ -305,21 +564,69 @@ impl Commands {
     }
 }
 
+/// What a shot records. Flattened into `job.json` as a `"path"` or `"pov"`
+/// key, so folders from before POV shots still open.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ShotKind {
+    /// A camera path as exported (hold on, so edge frames never show the
+    /// game's own view).
+    #[serde(rename = "path")]
+    Path(CameraPath),
+    /// A player's eyes (research §22).
+    #[serde(rename = "pov")]
+    Pov(PovShot),
+}
+
+impl ShotKind {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Path(p) => &p.name,
+            Self::Pov(s) => &s.name,
+        }
+    }
+
+    /// First recorded tick, for the batch's order.
+    fn start(&self) -> f64 {
+        match self {
+            Self::Path(p) => p.tick_range().map_or(0.0, |r| r.0.0),
+            Self::Pov(s) => s.start.0,
+        }
+    }
+
+    fn normalize(&mut self) {
+        match self {
+            Self::Path(p) => p.normalize(),
+            Self::Pov(s) => s.normalize(),
+        }
+    }
+}
+
 /// One shot of a batch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderJob {
     pub dir: PathBuf,
-    /// The path as exported (hold on, so edge frames never show the game's
-    /// own view).
-    pub path: CameraPath,
+    #[serde(flatten)]
+    pub kind: ShotKind,
     pub tick_rate: f64,
     pub fps: f64,
     pub shot: ShotConfig,
 }
 
 impl RenderJob {
-    /// Write a shot folder `dir` (which must exist) for `path`.
     fn prepare(
+        kind: &ShotKind,
+        rate: TickRate,
+        settings: &RenderSettings,
+        dir: PathBuf,
+    ) -> Result<Self> {
+        match kind {
+            ShotKind::Path(p) => Self::prepare_path(p, rate, settings, dir),
+            ShotKind::Pov(s) => Self::prepare_pov(s, rate, settings, dir),
+        }
+    }
+
+    /// Write a shot folder `dir` (which must exist) for `path`.
+    fn prepare_path(
         path: &CameraPath,
         rate: TickRate,
         settings: &RenderSettings,
@@ -344,26 +651,100 @@ impl RenderJob {
             start_tick: first.0,
             start_time: rate.seconds(first),
             end_time: rate.seconds(last),
+            fps: settings.fps,
+            lead_in: LEAD_IN_FRAMES / settings.fps,
+            audio: settings.path_audio,
+            pov: None,
+            look: look(settings.visuals_of(path.visuals.as_ref()), None),
         };
         let job = Self {
             dir,
-            path: shot,
+            kind: ShotKind::Path(shot),
             tick_rate: rate.hz(),
             fps: settings.fps,
             shot: config,
         };
         write(&job.dir.join(SHOT), &xml)?;
-        write(
-            &job.dir.join(JOB),
-            &serde_json::to_string_pretty(&job).expect("RenderJob serialises"),
-        )?;
+        job.write()?;
         Ok(job)
+    }
+
+    /// Write a shot folder `dir` (which must exist) for a POV shot: no
+    /// campath; the script spectates the player in-eye (research §22.11).
+    fn prepare_pov(
+        pov: &PovShot,
+        rate: TickRate,
+        settings: &RenderSettings,
+        dir: PathBuf,
+    ) -> Result<Self> {
+        let mut pov = pov.clone();
+        pov.normalize();
+        let fps = pov.fps.unwrap_or(settings.fps);
+        if !(fps.is_finite() && fps > 0.0 && fps <= 1000.0) {
+            bail!(
+                "POV shot {:?}: fps must be between 0 and 1000, not {fps}",
+                pov.name
+            );
+        }
+        if let Some(f) = pov.fov
+            && !(f.is_finite() && f > 0.0 && f < 180.0)
+        {
+            bail!(
+                "POV shot {:?}: FOV must be between 0 and 180, not {f}",
+                pov.name
+            );
+        }
+        if pov.account_id().is_none() {
+            bail!("POV shot {:?} has no player SteamID", pov.name);
+        }
+        let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let preroll_tick = (pov.start.0 as i64 - i64::from(settings.preroll_ticks)).max(0);
+        let config = ShotConfig {
+            dir: dir.to_string_lossy().into_owned(),
+            shot: String::new(),
+            roundtrip: String::new(),
+            receipt_view: file(RECEIPT_VIEW),
+            receipt_clock: file(RECEIPT_CLOCK),
+            record_dir: file(TAKE),
+            preroll_tick,
+            start_tick: pov.start.0,
+            start_time: rate.seconds(pov.start),
+            end_time: rate.seconds(pov.end),
+            fps,
+            lead_in: LEAD_IN_FRAMES / fps,
+            audio: pov.audio(),
+            pov: Some(PovConfig {
+                steamid: pov.player.to_string(),
+                fov: pov.fov,
+            }),
+            look: look(settings.visuals_of(pov.visuals.as_ref()), Some(pov.player)),
+        };
+        let job = Self {
+            dir,
+            kind: ShotKind::Pov(pov),
+            tick_rate: rate.hz(),
+            fps,
+            shot: config,
+        };
+        job.write()?;
+        Ok(job)
+    }
+
+    fn write(&self) -> Result<()> {
+        write(
+            &self.dir.join(JOB),
+            &serde_json::to_string_pretty(self).expect("RenderJob serialises"),
+        )
+    }
+
+    pub fn name(&self) -> &str {
+        self.kind.name()
     }
 
     /// Re-open a shot folder.
     pub fn open(dir: &Path) -> Result<Self> {
         let mut job: Self = read_json(&dir.join(JOB))?;
-        job.path.normalize();
+        job.kind.normalize();
         Ok(job)
     }
 
@@ -387,17 +768,24 @@ impl RenderJob {
         campath::read_campath(&xml).with_context(|| format!("reading {}", p.display()))
     }
 
-    /// Compare the receipts with the preview.
+    /// Compare the receipts with the preview. A POV shot has no preview
+    /// to compare with: the script checked each frame against the player's
+    /// eyes, and failed the shot if it left them.
     pub fn report(&self) -> Result<RenderReport> {
         let rate = TickRate::new(self.tick_rate).context("bad tick rate in job.json")?;
-        let eval = self
-            .path
-            .evaluator(rate)
-            .context("the job's camera path can't be evaluated")?;
-        let ours = self.read(SHOT)?;
-        let roundtrip = match self.read(ROUNDTRIP) {
-            Ok(hlae) => roundtrip_differences(&ours, &hlae),
-            Err(e) => vec![format!("{e:#}")],
+        let (eval, roundtrip) = match &self.kind {
+            ShotKind::Path(path) => {
+                let eval = path
+                    .evaluator(rate)
+                    .context("the job's camera path can't be evaluated")?;
+                let ours = self.read(SHOT)?;
+                let roundtrip = match self.read(ROUNDTRIP) {
+                    Ok(hlae) => roundtrip_differences(&ours, &hlae),
+                    Err(e) => vec![format!("{e:#}")],
+                };
+                (Some(eval), roundtrip)
+            }
+            ShotKind::Pov(_) => (None, Vec::new()),
         };
         let view = self.read(RECEIPT_VIEW)?;
         let clock = self.read(RECEIPT_CLOCK)?;
@@ -417,8 +805,10 @@ impl RenderJob {
             roundtrip,
             ..RenderReport::default()
         };
-        for p in &view.points {
+        for p in view.points.iter().filter(|_| eval.is_some()) {
             let want = eval
+                .as_ref()
+                .expect("filtered")
                 .eval_seconds(p.t)
                 .expect("hold is on, so every time has a pose");
             let got = CamPose {
@@ -447,6 +837,16 @@ impl RenderJob {
         r.take = find_take(&self.dir.join(TAKE));
         r.video = r.take.as_deref().and_then(find_video);
         r.sequence = r.take.as_deref().and_then(Sequence::find);
+        r.fps = self.fps;
+        r.pov = self.shot.pov.is_some();
+        r.audio_wanted = self.shot.audio;
+        r.crosshair = self.shot.look.crosshair.clone();
+        r.grade = self.shot.look.grade.clone();
+        r.audio = r
+            .take
+            .as_deref()
+            .map(|t| t.join(AUDIO))
+            .filter(|a| a.is_file());
         Ok(r)
     }
 }
@@ -459,25 +859,38 @@ pub struct RenderBatch {
     /// Commands from the configs and the Commands box that were skipped.
     pub skipped: Vec<String>,
     pub script: ScriptConfig,
-    /// In recording order (by first key).
+    /// In recording order (by first recorded tick).
     pub shots: Vec<RenderJob>,
 }
 
+/// Every cvar any shot's look sets, first per name: what the script saves,
+/// puts back and reports on.
+fn union_options(shots: &[RenderJob]) -> Vec<CvarSet> {
+    let mut out: Vec<CvarSet> = Vec::new();
+    for o in shots.iter().flat_map(|s| &s.shot.look.options) {
+        if !out.iter().any(|x| x.name == o.name) {
+            out.push(o.clone());
+        }
+    }
+    out
+}
+
 impl RenderBatch {
-    /// Write a render folder under `root` for `paths` on `demo`.
+    /// Write a render folder under `root` for `paths` and POV `shots` on
+    /// `demo`.
     pub fn prepare(
         paths: &[CameraPath],
+        shots: &[PovShot],
         rate: TickRate,
         demo: &Path,
         settings: &RenderSettings,
         root: &Path,
     ) -> Result<Self> {
         settings.validate()?;
-        if paths.is_empty() {
-            bail!("there are no camera paths to render");
+        if paths.is_empty() && shots.is_empty() {
+            bail!("there are no camera paths or POV shots to render");
         }
-        let mut order: Vec<&CameraPath> = paths.iter().collect();
-        for p in &order {
+        for p in paths {
             if p.tick_range().is_none() {
                 bail!("camera path {:?} has no keys", p.name);
             }
@@ -488,16 +901,18 @@ impl RenderBatch {
                 );
             }
         }
-        order.sort_by(|a, b| {
-            let fa = a.tick_range().map_or(0.0, |r| r.0.0);
-            let fb = b.tick_range().map_or(0.0, |r| r.0.0);
-            fa.total_cmp(&fb)
-        });
+        let mut order: Vec<ShotKind> = paths
+            .iter()
+            .cloned()
+            .map(ShotKind::Path)
+            .chain(shots.iter().cloned().map(ShotKind::Pov))
+            .collect();
+        order.sort_by(|a, b| a.start().total_cmp(&b.start()));
         let commands = Commands::gather(settings)?;
 
         let demo = std::path::absolute(demo).context("resolving the demo path")?;
         let name = if order.len() == 1 {
-            order[0].name.as_str()
+            order[0].name()
         } else {
             "batch"
         };
@@ -510,12 +925,21 @@ impl RenderBatch {
                 );
             }
         }
-        let mut shots = Vec::new();
-        for (i, path) in order.into_iter().enumerate() {
-            let shot_dir = dir.join(format!("{:02}-{}", i + 1, slug(&path.name)));
+        let mut jobs = Vec::new();
+        for (i, kind) in order.iter().enumerate() {
+            let shot_dir = dir.join(format!("{:02}-{}", i + 1, slug(kind.name())));
             fs::create_dir(&shot_dir)
                 .with_context(|| format!("creating {}", shot_dir.display()))?;
-            shots.push(RenderJob::prepare(path, rate, settings, shot_dir)?);
+            jobs.push(RenderJob::prepare(kind, rate, settings, shot_dir)?);
+        }
+        let shots = jobs;
+        let mut cvars = commands.cvars();
+        if shots.iter().any(|s| s.shot.pov.is_some()) {
+            for c in POV_CVARS {
+                if !cvars.iter().any(|n| n == c) {
+                    cvars.push(c.to_string());
+                }
+            }
         }
         let script = ScriptConfig {
             dir: dir.to_string_lossy().into_owned(),
@@ -527,11 +951,9 @@ impl RenderBatch {
             image_format: RenderFormat::of(settings)
                 .is_sequence()
                 .then(|| settings.image_type.recorded().ext().to_string()),
-            cvars: commands.cvars(settings.hide_xray),
+            cvars,
             commands: commands.run,
-            hide_xray: settings.hide_xray,
-            hide_panels: settings.hide_demo_panels,
-            options: settings.options(),
+            options: union_options(&shots),
             quit_after: settings.quit_after,
             shots: shots.iter().map(|s| s.shot.clone()).collect(),
         };
@@ -557,7 +979,7 @@ impl RenderBatch {
     pub fn open(dir: &Path) -> Result<Self> {
         let mut batch: Self = read_json(&dir.join(BATCH))?;
         for s in &mut batch.shots {
-            s.path.normalize();
+            s.kind.normalize();
         }
         Ok(batch)
     }
@@ -600,7 +1022,7 @@ impl RenderBatch {
             .shots
             .iter()
             .map(|s| ShotResult {
-                name: s.path.name.clone(),
+                name: s.name().to_string(),
                 dir: s.dir.clone(),
                 state: match s.poll() {
                     RenderState::Running => {
@@ -612,6 +1034,7 @@ impl RenderBatch {
             .collect();
         let mut notes = Vec::new();
         if self.dir.join("note-xray.campath.xml").is_file() {
+            // Renders from before visual settings.
             notes.push(format!(
                 "CS2 has no visible {XRAY_CVAR} cvar, so X-ray was left as it was"
             ));
@@ -694,6 +1117,11 @@ pub enum RenderState {
 /// What the receipts say.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RenderReport {
+    /// The shot's frame rate (the project's, or a POV shot's own).
+    pub fps: f64,
+    /// A POV shot: the script checked every frame was the player's eyes,
+    /// so there is no pose against the preview (research §22).
+    pub pov: bool,
     pub frames: usize,
     pub clock_frames: usize,
     /// From the first recorded frame to the last key.
@@ -730,6 +1158,28 @@ pub struct RenderReport {
     pub png_error: Option<String>,
     /// TGA frames deleted after they were converted to PNG.
     pub tga_deleted: Option<usize>,
+    /// The shot asked for sound (`startMovieWav 1`).
+    pub audio_wanted: bool,
+    /// HLAE's `audio.wav`, if it wrote one.
+    pub audio: Option<PathBuf>,
+    /// The sound was muxed into [`video`](Self::video) (`crate::ffmpeg`).
+    pub audio_muxed: bool,
+    /// Why muxing the sound into the video failed.
+    pub audio_error: Option<String>,
+    /// The crosshair to draw on the frames after CS2 closes (a POV shot's
+    /// [`ShotLook::crosshair`], research §23.12).
+    pub crosshair: Option<sightline_core::Crosshair>,
+    /// It was drawn on every frame (`crate::ffmpeg::retouch`).
+    pub crosshair_drawn: bool,
+    /// Why drawing it failed.
+    pub crosshair_error: Option<String>,
+    /// The colour grade to put on the take after CS2 closes
+    /// ([`ShotLook::grade`], research §23.13).
+    pub grade: Option<sightline_core::ColourGrade>,
+    /// It was put on every frame (`crate::ffmpeg::retouch`).
+    pub graded: bool,
+    /// Why grading failed.
+    pub grade_error: Option<String>,
 }
 
 impl RenderReport {
@@ -803,6 +1253,18 @@ impl RenderReport {
         }
         if let Some(e) = &self.video_error {
             p.push(format!("making the video: {e}"));
+        }
+        if let Some(e) = &self.crosshair_error {
+            p.push(format!("drawing the crosshair: {e}"));
+        }
+        if let Some(e) = &self.grade_error {
+            p.push(format!("grading the colour: {e}"));
+        }
+        if self.audio_wanted && self.audio.is_none() {
+            p.push("sound was asked for but HLAE wrote no audio.wav".to_string());
+        }
+        if let Some(e) = &self.audio_error {
+            p.push(format!("adding the sound to the video: {e}"));
         }
         p
     }
@@ -1014,6 +1476,13 @@ fn failure_text(code: &str) -> String {
         "load" => "HLAE could not load the exported campath".into(),
         "demo" => "the demo did not start playing within 2 minutes".into(),
         "seek" => "the seek to just before the first keyframe did not land".into(),
+        "pov-player" => "the POV shot's player was not in the demo".into(),
+        "pov-acquire" => "the spectator did not reach the POV shot's player in time".into(),
+        "pov-target" => "CS2 switched to another player during the POV shot".into(),
+        "pov-mode" => "CS2 left the first-person view during the POV shot".into(),
+        "pov-view" => "the view left the player's eyes during the POV shot".into(),
+        "pov-dead" => "the POV shot's player died during the shot".into(),
+        "pov-check" => "the POV shot's per-frame check failed".into(),
         other => format!("the render script stopped ({other})"),
     }
 }
@@ -1053,6 +1522,7 @@ mod tests {
     fn one(root: &Path, settings: &RenderSettings) -> RenderBatch {
         RenderBatch::prepare(
             &[path()],
+            &[],
             TickRate::CS2_DEMO,
             Path::new("demo.dem"),
             settings,
@@ -1062,52 +1532,296 @@ mod tests {
     }
 
     #[test]
-    fn recording_options_become_cvars() {
-        let s = RenderSettings::default();
-        let names = |s: &RenderSettings| -> Vec<(String, i32)> {
-            s.options().into_iter().map(|o| (o.name, o.value)).collect()
+    fn visual_settings_become_cvars_and_commands() {
+        let names = |l: &ShotLook| -> Vec<(String, i32)> {
+            l.options
+                .iter()
+                .map(|o| (o.name.clone(), o.value as i32))
+                .collect()
         };
-        // New and old projects hide everything by default.
+        // The defaults hide everything.
+        let v = VisualSettings::default();
+        let l = look(&v, None);
         assert_eq!(
-            names(&s),
+            names(&l),
             [
                 ("cl_drawhud".into(), 0),
                 ("cl_drawhud_force_deathnotices".into(), -1),
                 ("cl_drawhud_force_teamid_overhead".into(), -1),
+                (XRAY_CVAR.into(), 0),
                 ("r_show_build_info".into(), 0),
                 ("cl_hud_telemetry_frametime_show".into(), 0),
                 ("cl_hud_telemetry_ping_show".into(), 0),
+                (VOICE_CVAR.into(), 0),
             ]
         );
-        let feed = RenderSettings {
-            hud: HudMode::KillFeed,
-            hide_overhead: false,
-            hide_build_info: false,
-            hide_telemetry: false,
-            ..s.clone()
-        };
+        assert!(l.hide_panels && l.commands.is_empty() && l.undo.is_empty());
+
+        // Frag clip on a POV shot: crosshair and kill feed, the player's
+        // kills only and highlighted, a custom gun, no flash.
+        let mut frag = sightline_core::visuals::built_in_presets()
+            .into_iter()
+            .find(|p| p.name == "Frag clip")
+            .unwrap()
+            .settings;
+        frag.kill_feed.lifetime = Some(4.5);
+        frag.viewmodel.custom = true;
+        frag.viewmodel.hand = Hand::Left;
+        frag.no_flash = true;
+        frag.radar = Radar::Hidden;
+        let l = look(&frag, Some(7));
+        let n = names(&l);
         assert_eq!(
-            names(&feed),
+            &n[..3],
             [
-                ("cl_drawhud".into(), 0),
-                ("cl_drawhud_force_deathnotices".into(), 1)
+                ("cl_drawhud".into(), 1),
+                (ONLY_DEATH_NOTICES_CVAR.into(), 1),
+                (RADAR_CVAR.into(), -1),
             ]
         );
-        let game = RenderSettings {
+        assert!(n.contains(&(TARGET_ID_CVAR.into(), 0)));
+        assert_eq!(
+            l.commands,
+            [
+                "mirv_deathmsg localPlayer x7",
+                "mirv_deathmsg filter add attackerMatch=!x7 block=1",
+                "mirv_deathmsg lifetime 4.5",
+                "mirv_deathmsg lifetimeMod 1",
+                "mirv_viewmodel set 2 2.5 -2 68 1",
+                "mirv_viewmodel enabled 1",
+                "mirv_noflash 1",
+            ]
+        );
+        assert_eq!(
+            l.undo,
+            [
+                "mirv_deathmsg localPlayer default",
+                "mirv_deathmsg filter clear",
+                "mirv_deathmsg lifetime default",
+                "mirv_deathmsg lifetimeMod default",
+                "mirv_viewmodel enabled 0",
+                "mirv_noflash 0",
+            ]
+        );
+        // A camera path has no player: nobody highlighted, no filter or gun.
+        let l = look(&frag, None);
+        assert_eq!(
+            l.commands,
+            [
+                "mirv_deathmsg localPlayer x1",
+                "mirv_deathmsg lifetime 4.5",
+                "mirv_deathmsg lifetimeMod 1",
+                "mirv_noflash 1"
+            ]
+        );
+        // Highlight off on a POV shot also points it at nobody, since
+        // CS2 highlights the spectated player by itself.
+        let mut plain = frag.clone();
+        plain.kill_feed.highlight_pov = false;
+        assert_eq!(
+            look(&plain, Some(7)).commands[0],
+            "mirv_deathmsg localPlayer x1"
+        );
+        // No kill feed, no kill feed commands; a hidden gun is a cvar.
+        let mut game = frag.clone();
+        game.hud = HudMode::Hidden;
+        game.viewmodel.shown = false;
+        let l = look(&game, Some(7));
+        assert_eq!(l.commands, ["mirv_noflash 1"]);
+        assert!(names(&l).contains(&(VIEWMODEL_CVAR.into(), 0)));
+        // The game's HUD sets no HUD cvars.
+        let hud = VisualSettings {
             hud: HudMode::Game,
-            ..feed
+            hide_target_id: false,
+            ..VisualSettings::default()
         };
-        assert!(game.options().is_empty());
-        // They reach the script, with the panels switch.
-        let root = temp_root("options");
-        let off = RenderSettings {
-            hide_demo_panels: false,
-            ..s.clone()
-        };
-        let b = one(&root, &off);
-        assert_eq!(b.script.options, s.options());
-        assert!(!b.script.hide_panels);
+        let n = names(&look(&hud, None));
+        assert!(
+            !n.iter()
+                .any(|(n, _)| n == DRAW_HUD_CVAR || n == DEATH_NOTICES_CVAR)
+        );
+    }
+
+    #[test]
+    fn each_shot_gets_its_own_look() {
+        let root = temp_root("looks");
+        let mut s = RenderSettings::default();
+        s.visuals.settings.hide_demo_panels = false;
+        let b = one(&root, &s);
+        let shot = &b.script.shots[0];
+        assert_eq!(shot.look, look(&s.visuals.settings, None));
+        assert!(!shot.look.hide_panels);
+        // The script saves every option any shot sets.
+        assert_eq!(b.script.options, shot.look.options);
+        // A path's own visuals win over the project's.
+        let mut own = Visuals::default();
+        own.settings.sky = Sky::Off;
+        assert_eq!(s.visuals_of(Some(&own)).sky, Sky::Off);
+        assert_eq!(s.visuals_of(None).sky, Sky::Map);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_render_settings_migrate() {
+        // Before visual settings: the hide options sat in RenderSettings.
+        let old: RenderSettings = serde_json::from_str(
+            r#"{"hud":"KillFeed","hide_xray":false,"hide_overhead":false,"hide_demo_panels":false}"#,
+        )
+        .unwrap();
+        let v = &old.visuals.settings;
+        assert_eq!(old.visuals.preset, None);
+        assert_eq!(v.hud, HudMode::KillFeed);
+        assert!(!v.hide_xray && !v.hide_overhead && !v.hide_demo_panels);
+        assert!(v.hide_build_info && v.hide_telemetry);
+        assert!(!v.hide_target_id, "older renders never hid it");
+        // Saved again, it reads back the same.
+        let again: RenderSettings =
+            serde_json::from_str(&serde_json::to_string(&old).unwrap()).unwrap();
+        assert_eq!(again, old);
+        // New settings keep their visuals.
+        let mut s = RenderSettings::default();
+        s.visuals.settings.no_fog = true;
+        let back: RenderSettings =
+            serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    #[test]
+    fn a_chosen_crosshair_hides_the_games_in_pov_shots() {
+        use sightline_core::visuals::{CrosshairChoice, HudMode};
+        let cvar =
+            |l: &ShotLook, name: &str| l.options.iter().find(|o| o.name == name).map(|o| o.value);
+        let drawn = sightline_core::Crosshair::default();
+        let v = VisualSettings {
+            hud: HudMode::CrosshairKillFeed,
+            crosshair: CrosshairChoice::Drawn(drawn.clone()),
+            ..VisualSettings::default()
+        };
+        // POV: kill feed only, and the crosshair carried for afterwards.
+        let l = look(&v, Some(7));
+        assert_eq!(cvar(&l, DRAW_HUD_CVAR), Some(0.0));
+        assert_eq!(cvar(&l, DEATH_NOTICES_CVAR), Some(1.0));
+        assert_eq!(cvar(&l, ONLY_DEATH_NOTICES_CVAR), None);
+        assert_eq!(l.crosshair, Some(drawn));
+        // A camera path ignores the choice.
+        let l = look(&v, None);
+        assert_eq!(
+            l,
+            look(
+                &VisualSettings {
+                    crosshair: CrosshairChoice::Own,
+                    ..v.clone()
+                },
+                None
+            )
+        );
+        assert_eq!(l.crosshair, None);
+
+        // The game's HUD with no crosshair: `crosshair 0`.
+        let v = VisualSettings {
+            hud: HudMode::Game,
+            crosshair: CrosshairChoice::None,
+            ..VisualSettings::default()
+        };
+        let l = look(&v, Some(7));
+        assert_eq!(cvar(&l, CROSSHAIR_CVAR), Some(0.0));
+        assert_eq!(l.crosshair, None);
+        assert_eq!(cvar(&look(&v, None), CROSSHAIR_CVAR), None);
+    }
+
+    #[test]
+    fn grade_rides_with_the_look_but_sets_nothing_in_game() {
+        assert_eq!(look(&VisualSettings::default(), None).grade, None);
+        let plain = look(&VisualSettings::default(), Some(7));
+        let grade = sightline_core::ColourGrade {
+            saturation: 1.3,
+            ..Default::default()
+        };
+        let v = VisualSettings {
+            grade: grade.clone(),
+            ..VisualSettings::default()
+        };
+        let l = look(&v, Some(7));
+        assert_eq!(l.grade, Some(grade));
+        assert_eq!(
+            (l.options, l.commands, l.undo),
+            (plain.options, plain.commands, plain.undo)
+        );
+    }
+
+    #[test]
+    fn world_look_sets_exposure_and_sky() {
+        // Default: no exposure cvars, no sky commands.
+        let l = look(&VisualSettings::default(), None);
+        assert!(!l.options.iter().any(|o| o.name.starts_with("mat_tonemap")));
+        assert!(l.commands.is_empty());
+
+        let v = VisualSettings {
+            exposure: Exposure::Fixed(2.5),
+            sky: Sky::Swap("materials/skybox/sky_rain_night_01.vmat_c".into()),
+            sky_tint: Some([255, 0, 0]),
+            sky_brightness: 0.5,
+            sky_clouds: false,
+            ..VisualSettings::default()
+        };
+        let l = look(&v, Some(7));
+        let exposure: Vec<(&str, f64)> = l
+            .options
+            .iter()
+            .filter(|o| o.what == "the exposure")
+            .map(|o| (o.name.as_str(), o.value))
+            .collect();
+        assert_eq!(
+            exposure,
+            [(EXPOSURE_MIN_CVAR, 2.5), (EXPOSURE_MAX_CVAR, 2.5)]
+        );
+        assert_eq!(
+            l.commands,
+            [
+                "mirv_sky material materials/skybox/sky_rain_night_01.vmat_c",
+                "mirv_sky color 255 0 0 128",
+                "mirv_sky clouds draw 0",
+            ]
+        );
+        assert_eq!(
+            l.undo,
+            [
+                "mirv_sky material default",
+                "mirv_sky color default",
+                "mirv_sky clouds draw 1",
+            ]
+        );
+
+        // Off is the black sky, never tinted; out-of-range values are
+        // clamped; dimming alone tints white.
+        let v = VisualSettings {
+            exposure: Exposure::Fixed(99.0),
+            sky: Sky::Off,
+            sky_tint: Some([1, 2, 3]),
+            ..VisualSettings::default()
+        };
+        let l = look(&v, None);
+        assert!(
+            l.options
+                .iter()
+                .any(|o| o.name == EXPOSURE_MAX_CVAR && o.value == 4.0)
+        );
+        assert_eq!(
+            l.commands,
+            ["mirv_sky material materials/skybox/sky_black.vmat_c"]
+        );
+        let v = VisualSettings {
+            sky_brightness: 0.2,
+            ..VisualSettings::default()
+        };
+        assert_eq!(look(&v, None).commands, ["mirv_sky color 255 255 255 51"]);
+
+        // A material that could break the console line is never sent.
+        let v = VisualSettings {
+            sky: Sky::Swap("materials/skybox/x.vmat_c; quit".into()),
+            ..VisualSettings::default()
+        };
+        assert!(look(&v, None).commands.is_empty());
     }
 
     #[test]
@@ -1115,8 +1829,11 @@ mod tests {
         let s = RenderSettings::default();
         assert!(s.validate().is_ok());
         assert_eq!((s.width, s.height), (1920, 1080));
-        assert!(s.hide_xray);
-        let old: RenderSettings = serde_json::from_str("{}").unwrap();
+        assert!(s.visuals.settings.hide_xray);
+        // Settings saved before visual settings read as they recorded then.
+        let mut old: RenderSettings = serde_json::from_str("{}").unwrap();
+        assert!(!old.visuals.settings.hide_target_id);
+        old.visuals.settings.hide_target_id = true;
         assert_eq!(old, s);
         let bad = RenderSettings {
             preset: Some("x; quit".into()),
@@ -1152,6 +1869,7 @@ mod tests {
         };
         let batch = RenderBatch::prepare(
             &[path_at("Late", 5000), path_at("Early: door", 2000)],
+            &[],
             TickRate::CS2_DEMO,
             Path::new("demo.dem"),
             &settings,
@@ -1177,7 +1895,10 @@ mod tests {
             .collect();
         assert_eq!(names, ["01-Early__door", "02-Late"]);
         let first = &batch.shots[0];
-        assert!(first.path.hold, "exported with hold on");
+        assert!(
+            matches!(&first.kind, ShotKind::Path(p) if p.hold),
+            "exported with hold on"
+        );
         for f in [SHOT, JOB] {
             assert!(first.dir.join(f).is_file(), "{f}");
         }
@@ -1186,7 +1907,8 @@ mod tests {
         assert_eq!(first.shot.end_time, 2192.0 / 64.0);
         assert_eq!(batch.script.shots.len(), 2);
         assert_eq!(batch.script.lead_in, 3.0 / 60.0);
-        assert_eq!(batch.script.cvars, [XRAY_CVAR]);
+        assert!(batch.script.cvars.is_empty());
+        assert!(batch.script.options.iter().any(|o| o.name == XRAY_CVAR));
 
         let cmd = batch.command_line().unwrap().to_string();
         assert!(
@@ -1217,17 +1939,168 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn pov(name: &str, start: i32, end: i32) -> PovShot {
+        let mut s = PovShot::new(
+            name,
+            sightline_core::pov::STEAMID64_BASE + 22,
+            Tick::from_int(start),
+            Tick::from_int(end),
+        );
+        s.fps = Some(30.0);
+        s.fov = Some(100.0);
+        s
+    }
+
+    #[test]
+    fn prepares_pov_shots_beside_paths() {
+        let root = temp_root("pov");
+        let batch = RenderBatch::prepare(
+            &[path_at("Door", 2000)],
+            &[pov("Entry", 1500, 1800)],
+            TickRate::CS2_DEMO,
+            Path::new("demo.dem"),
+            &RenderSettings::default(),
+            &root,
+        )
+        .unwrap();
+        let names: Vec<_> = batch.shots.iter().map(|s| s.name().to_string()).collect();
+        assert_eq!(names, ["Entry", "Door"], "in recording order");
+        let (eyes, door) = (&batch.shots[0], &batch.shots[1]);
+        assert!(eyes.dir.join(JOB).is_file());
+        assert!(!eyes.dir.join(SHOT).exists(), "a POV shot has no campath");
+        let cfg = eyes.shot.pov.as_ref().unwrap();
+        assert_eq!(cfg.steamid, "76561197960265750");
+        assert_eq!(cfg.fov, Some(100.0));
+        assert_eq!((eyes.fps, eyes.shot.fps), (30.0, 30.0));
+        assert_eq!(eyes.shot.lead_in, LEAD_IN_FRAMES / 30.0);
+        assert!(eyes.shot.audio, "POV shots record sound by default");
+        assert_eq!(eyes.shot.preroll_tick, 1500 - 128);
+        assert_eq!(eyes.shot.start_time, 1500.0 / 64.0);
+        assert_eq!(eyes.shot.end_time, 1800.0 / 64.0);
+        assert!(!door.shot.audio, "paths record sound only when asked");
+        assert_eq!(door.shot.fps, 60.0);
+        for c in POV_CVARS {
+            assert!(batch.script.cvars.iter().any(|n| n == c), "{c} is put back");
+        }
+        let json = fs::read_to_string(eyes.dir.join(JOB)).unwrap();
+        assert!(json.contains("\"pov\": {"), "{json}");
+        let json = fs::read_to_string(door.dir.join(JOB)).unwrap();
+        assert!(json.contains("\"path\": {"), "old folders read the same");
+        assert_eq!(&RenderJob::open(&eyes.dir).unwrap(), eyes);
+        let reopened = RenderJob::open(&door.dir).unwrap();
+        assert!(matches!(reopened.kind, ShotKind::Path(_)));
+        assert_eq!(reopened.shot, door.shot);
+        let reopened = RenderBatch::open(&batch.dir).unwrap();
+        assert_eq!(reopened.shots[0], *eyes);
+        assert_eq!(reopened.script, batch.script);
+        let js = fs::read_to_string(batch.dir.join(SCRIPT)).unwrap();
+        assert!(js.contains(r#""steamid": "76561197960265750""#));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn paths_alone_leave_the_spectator_cvars() {
+        let root = temp_root("nopov");
+        let batch = one(&root, &RenderSettings::default());
+        for c in POV_CVARS {
+            assert!(!batch.script.cvars.iter().any(|n| n == c), "{c}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_a_pov_shot_it_cannot_render() {
+        let root = temp_root("povrefuse");
+        let rate = TickRate::CS2_DEMO;
+        let demo = Path::new("demo.dem");
+        let s = RenderSettings::default();
+        let mut bot = pov("Bot", 100, 200);
+        bot.player = 0;
+        let err = RenderBatch::prepare(&[], &[bot], rate, demo, &s, &root).unwrap_err();
+        assert!(err.to_string().contains("SteamID"), "{err}");
+        let mut wide = pov("Wide", 100, 200);
+        wide.fov = Some(200.0);
+        let err = RenderBatch::prepare(&[], &[wide], rate, demo, &s, &root).unwrap_err();
+        assert!(err.to_string().contains("FOV"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Write what HLAE would for a POV shot: receipts and a video, and
+    /// `audio.wav` if `audio`.
+    fn fake_pov_render(job: &RenderJob, audio: bool) {
+        let mut view = CameraPath::new("view");
+        let mut clock = CameraPath::new("clock");
+        let first = job.shot.start_time - job.shot.lead_in;
+        let n = expected_frames(first, job.shot.end_time, job.fps);
+        for i in 0..n {
+            let t = first + i as f64 / job.fps;
+            let tick = TickRate::CS2_DEMO.ticks(t);
+            view.insert(CameraKey {
+                tick,
+                pos: [i as f64, 0.0, 64.0],
+                rot: Quaternion::IDENTITY,
+                fov: 100.0,
+            });
+            clock.insert(CameraKey {
+                tick,
+                pos: [t, tick.0.floor(), 1000.0 + t],
+                rot: Quaternion::IDENTITY,
+                fov: 90.0,
+            });
+        }
+        for (p, name) in [(&view, RECEIPT_VIEW), (&clock, RECEIPT_CLOCK)] {
+            let xml = campath::write_campath(p, TickRate::CS2_DEMO).unwrap();
+            fs::write(job.dir.join(name), xml).unwrap();
+        }
+        let take = job.dir.join(TAKE).join("take0000");
+        fs::create_dir_all(&take).unwrap();
+        fs::write(take.join("video.mp4"), "").unwrap();
+        if audio {
+            fs::write(take.join(AUDIO), "").unwrap();
+        }
+        fs::write(job.dir.join(DONE), "").unwrap();
+    }
+
+    #[test]
+    fn reports_a_pov_render() {
+        let root = temp_root("povreport");
+        let rate = TickRate::CS2_DEMO;
+        let s = RenderSettings::default();
+        let shots = [pov("A", 1000, 1300), pov("B", 2000, 2300)];
+        let batch =
+            RenderBatch::prepare(&[], &shots, rate, Path::new("demo.dem"), &s, &root).unwrap();
+        fake_pov_render(&batch.shots[0], true);
+        fake_pov_render(&batch.shots[1], false);
+        let RenderState::Finished(a) = batch.shots[0].poll() else {
+            panic!("A should be finished");
+        };
+        assert!(a.passed(), "{:?}", a.problems());
+        assert!(a.audio.is_some() && a.audio_wanted);
+        assert!((a.lead_in_frames - LEAD_IN_FRAMES).abs() < 1e-6);
+        let RenderState::Finished(b) = batch.shots[1].poll() else {
+            panic!("B should be finished");
+        };
+        assert!(
+            b.problems().iter().any(|p| p.contains("audio.wav")),
+            "{:?}",
+            b.problems()
+        );
+        fs::write(batch.shots[0].dir.join("failed-pov-dead.campath.xml"), "").unwrap();
+        assert!(matches!(batch.shots[0].poll(), RenderState::Failed(m) if m.contains("died")));
+        let _ = fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn refuses_paths_it_cannot_render() {
         let root = temp_root("refuse");
         let rate = TickRate::CS2_DEMO;
         let demo = Path::new("demo.dem");
         let s = RenderSettings::default();
-        let err = RenderBatch::prepare(&[], rate, demo, &s, &root).unwrap_err();
+        let err = RenderBatch::prepare(&[], &[], rate, demo, &s, &root).unwrap_err();
         assert!(err.to_string().contains("no camera paths"));
         let mut short = CameraPath::new("Short");
         short.insert(path().keys()[0]);
-        let err = RenderBatch::prepare(&[path(), short], rate, demo, &s, &root).unwrap_err();
+        let err = RenderBatch::prepare(&[path(), short], &[], rate, demo, &s, &root).unwrap_err();
         assert!(err.to_string().contains("\"Short\""), "{err}");
         let _ = fs::remove_dir_all(&root);
     }
@@ -1266,7 +2139,7 @@ mod tests {
         assert!(c.skipped[1].starts_with("Commands:1: demo_timescale 2 ("));
         assert_eq!(c.aliases, 1);
         assert_eq!(
-            c.cvars(true),
+            c.cvars(),
             ["cl_drawhud", "spec_show_xray", "r_drawviewmodel"]
         );
 
@@ -1287,7 +2160,10 @@ mod tests {
     /// frames before the first key.
     fn fake_render(job: &RenderJob, lead_in: f64) -> usize {
         fs::copy(job.dir.join(SHOT), job.dir.join(ROUNDTRIP)).unwrap();
-        let eval = job.path.evaluator(TickRate::CS2_DEMO).unwrap();
+        let eval = match &job.kind {
+            ShotKind::Path(p) => p.evaluator(TickRate::CS2_DEMO).unwrap(),
+            ShotKind::Pov(_) => panic!("fake_render is for camera paths"),
+        };
         let mut view = CameraPath::new("view");
         let mut clock = CameraPath::new("clock");
         let first = job.shot.start_time - lead_in / job.fps;

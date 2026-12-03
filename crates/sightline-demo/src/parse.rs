@@ -13,7 +13,7 @@ use sightline_core::TickRate;
 
 use crate::timeline::{
     AreaEffect, DemoInfo, EffectKind, GrenadeKind, GrenadeTrack, KillEvent, NO_AGENT, Player,
-    PlayerSample, RoundSpan, Team, Timeline, TrackPoint,
+    PlayerSample, RoundSpan, Team, Timeline, TrackPoint, eye_height_guess,
 };
 
 /// Identifies the parser in the cache header, so a parser upgrade
@@ -47,6 +47,7 @@ impl Players {
         self.list.push(Player {
             name: name.to_owned(),
             steamid,
+            crosshair: None,
         });
         self.index.insert(key, i);
         i
@@ -93,6 +94,8 @@ impl Extend<PlayerState> for Chunk {
                     agent: NO_AGENT,
                     crouched: s.is_crouched,
                     airborne: s.is_jumping,
+                    // Filled in from the body pass too.
+                    eye_height: eye_height_guess(s.is_crouched),
                 },
             ));
         }
@@ -102,14 +105,15 @@ impl Extend<PlayerState> for Chunk {
 const PAWN_CLASS: &str = "CCSPlayerPawn";
 const CONTROLLER_CLASS: &str = "CCSPlayerController";
 
-/// What awpy's `PlayerState` doesn't carry: the body's own yaw and the
-/// agent (research §19.5).
+/// What awpy's `PlayerState` doesn't carry: the body's own yaw, the agent
+/// (research §19.5) and the eye height (§22.10).
 #[derive(Clone, Copy)]
 struct BodyRow {
     tick: i32,
     player: u16,
     body_yaw: Option<f32>,
     agent: u16,
+    eye_height: Option<f32>,
 }
 
 /// Field keys for [`BodyChunk`], resolved once per segment.
@@ -119,6 +123,8 @@ struct BodyKeys {
     pawn: Option<u64>,
     agent: Option<u64>,
     rotation: Option<u64>,
+    view_z: Option<u64>,
+    crosshair: Option<u64>,
 }
 
 impl BodyKeys {
@@ -134,6 +140,8 @@ impl BodyKeys {
                 PAWN_CLASS,
                 "CBodyComponent.m_skeletonInstance.m_angRotation",
             ),
+            view_z: key(PAWN_CLASS, "m_vecViewOffset.m_vecZ"),
+            crosshair: key(CONTROLLER_CLASS, "m_szCrosshairCodes"),
         }
     }
 }
@@ -164,6 +172,10 @@ impl BodyChunk {
                 Some(FieldValue::QAngle(a)) => Some(a[1]),
                 _ => None,
             };
+            let eye_height = match pawn.field_value(k.view_z) {
+                Some(FieldValue::F32(z)) => Some(*z),
+                _ => None,
+            };
             let agent = c
                 .get_u64(k.agent)
                 .and_then(|n| u16::try_from(n).ok())
@@ -173,11 +185,18 @@ impl BodyChunk {
             let player = self
                 .players
                 .intern(c.get_u64(k.steamid), name.as_deref().unwrap_or("?"));
+            if let Some(code) = c.get_string(k.crosshair).filter(|s| !s.is_empty()) {
+                let kept = &mut self.players.list[usize::from(player)].crosshair;
+                if kept.as_deref() != Some(code.as_str()) {
+                    *kept = Some(code);
+                }
+            }
             self.rows.push(BodyRow {
                 tick: ctx.tick(),
                 player,
                 body_yaw,
                 agent,
+                eye_height,
             });
         }
     }
@@ -207,9 +226,10 @@ fn body_chunks(parser: &Parser) -> Result<Vec<BodyChunk>> {
     )
 }
 
-/// Copy body yaw and agent onto the rows with the same tick and player.
-/// Rows the body pass didn't see keep the eye yaw and [`NO_AGENT`].
-fn merge_body(rows: &mut [(i32, PlayerSample)], players: &Players, chunks: Vec<BodyChunk>) {
+/// Copy body yaw, agent and eye height onto the rows with the same tick and player.
+/// Rows the body pass didn't see keep the eye yaw and [`NO_AGENT`]. Each
+/// player keeps the crosshair code of the last segment that saw one.
+fn merge_body(rows: &mut [(i32, PlayerSample)], players: &mut Players, chunks: Vec<BodyChunk>) {
     let mut body: Vec<BodyRow> = Vec::new();
     for chunk in chunks {
         let remap: Vec<Option<u16>> = chunk
@@ -218,6 +238,11 @@ fn merge_body(rows: &mut [(i32, PlayerSample)], players: &Players, chunks: Vec<B
             .iter()
             .map(|p| players.find(p.steamid, Some(&p.name)))
             .collect();
+        for (p, to) in chunk.players.list.iter().zip(&remap) {
+            if let (Some(code), Some(to)) = (&p.crosshair, to) {
+                players.list[usize::from(*to)].crosshair = Some(code.clone());
+            }
+        }
         body.extend(chunk.rows.into_iter().filter_map(|mut r| {
             r.player = remap[usize::from(r.player)]?;
             Some(r)
@@ -231,6 +256,9 @@ fn merge_body(rows: &mut [(i32, PlayerSample)], players: &Players, chunks: Vec<B
                 s.body_yaw = y;
             }
             s.agent = r.agent;
+            if let Some(z) = r.eye_height {
+                s.eye_height = z;
+            }
         }
     }
 }
@@ -297,7 +325,7 @@ pub fn parse_demo(path: &Path) -> Result<Timeline> {
             (tick, s)
         }));
     }
-    merge_body(&mut rows, &players, body_chunks(&parser)?);
+    merge_body(&mut rows, &mut players, body_chunks(&parser)?);
 
     let proj = awpy(
         "projectiles",

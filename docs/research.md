@@ -389,6 +389,12 @@ Latest on crates.io (2026-11-29):
     - lines that fight what Sightline controls (FOV and camera from the campath, demo seeking and timescale, `mirv_streams record`) are shown and skipped, not run silently;
     - check whether changed settings stay in the user's normal CS2 config after the session, and put them back if so.
 15. **Key bindings file.** Decided 2026-11-29: rebound keys are saved per Windows user in `%APPDATA%\Sightline\settings.ron`. Sightline owns and writes that file, and it holds only the keys that differ from the defaults. It is not `sightline.local.ron`, which depends on the working directory and is hand-written, so rewriting it would drop comments. It is not the project either, because bindings belong to a person, not a shot. Built with the rebind screen (Phase 5, Settings > Keys; the stored shape is in §14).
+16. **POV shots and visual presets** (2026-12-02, §22). Checked in game 2026-12-02 (§22.11): `spec_lock_to_accountid` alone does not move a demo spectator, `spec_player <controller index>` does and holds across seeks; the view leaves the eyes on the death tick; `mirv_fov` and `startMovieWav 0` work. Look cvars and crosshair checked in game 2026-12-02 (§23.8): a POV take always shows the observed player's own crosshair, and of the world cvars only fog off (Phase D) and exposure change the picture. Still open: sync by ear. The original questions:
+    - does `spec_mode 2` together with `spec_lock_to_accountid` hold a player through a tick range;
+    - what happens at the player's death;
+    - which of the fog, sky, viewmodel and post cvars are cheat-flagged in demo playback;
+    - whose crosshair a spectator sees;
+    - whether the take's `audio.wav` stays in sync once the lead-in is trimmed.
 
 ## 10. Summary of differences from the brief
 
@@ -408,6 +414,8 @@ Latest on crates.io (2026-11-29):
 | Fixed 1920x1080 window (owner, Phase 3) | Phase 4 asks for render presets with a resolution | Always windowed, 1920x1080 by default, size set per render or preset; the preview's letterbox follows (§13) |
 | First-frame lead-in of 2 frames (Phase 3 plan) | Recording started up to 2 frames late (§12) | 3 frames, one frame of margin (§13) |
 | Map folder set by the user | The map importer needs a folder to write to | `maps_dir` defaults to `%LOCALAPPDATA%\\Sightline\\maps` (§13) |
+| Let the user pick the crosshair a POV records (owner, 2026-12-02) | In a demo POV, CS2 draws the observed player's own crosshair whatever the local crosshair cvars or `cl_show_observer_crosshair` say (§23.8) | Proposed: record with the game's crosshair hidden and draw the chosen one onto the frames after recording (FFmpeg `overlay`), or keep the player's own; owner to decide |
+| Sky, fog colour, colour grading, DOF in game (owner, 2026-12-02) | Of the cvars, only fog off and exposure change a POV take; sky off, fog colour, post-processing switches, DOF and mirror don't (§23.8). HLAE's `mirv_sky` does swap and tint the sky (§23.9). ReShade, through HLAE's addon, can grade and blur in game (§23.10) | Offer fog off, exposure and `mirv_sky` in game; grade colour after recording (F3); ReShade as an optional extra, owner to decide |
 
 ---
 
@@ -460,6 +468,7 @@ Sightline's own format; nothing external reads it. HLAE gets campaths (§1) expo
 - Command-line flags win over the project's `demo` and `map`; the project wins over `sightline.local.ron`.
 - `render` (Phase 3) holds how to record (§12). It and each of its fields default, so files without it load.
 - `view` (version 2, Phase 5) is where the session was looking when it was saved: playhead tick, free camera pose and fly speed, Free/Path view, active path and selected key. It is optional and every field defaults, so version 1 files open unchanged; a version 1 file is written back as version 2 on its next save. Changing the view alone doesn't mark the project unsaved.
+- `left_out` (UI-5b, the Render workspace's queue): `true` on a path or a POV shot whose tick is cleared, so Start render leaves it out. Ticked is the default, so the field is only written when `true` (`skip_serializing_if`), older files open with everything ticked, and the version stays 3. The ticks are part of the paths and shots, so they are undone like any other edit.
 - Known limit: the `map://` asset root is fixed when the app starts. Opening a project whose map lies outside it, from the Open button, can't load that map until the app is restarted with `--project`. (Since Phase 5 this is File > Open, the toolbar or dropping the file on the window.)
 
 ---
@@ -554,6 +563,7 @@ What works: HLAE's `mirv_panorama panelStyle panelId=<id> opacity=<f>` ([DeathMs
 - The demo header is `CDemoFileHeader`; its `patch_version` is protobuf field 2 (awpy-proto 0.2.11228971+2000943, `src/proto.rs` L49-50). awpy exposes it as `Parser::file_header()`.
 - The installed game's patch is the `PatchVersion=` line of `game\csgo\steam.inf`. On 2026-11-29 it read `1.42.0.1`.
 - The demo that plays has header patch 14201, which is `1.42.0.1` without the dots. 61 older local replays, January 2024 to November 2026, have header patches that rise with their dates, from 13984 to 14196. Observed, not from source.
+- On 2026-12-02 a downloaded demo with header patch 14200 played and recorded normally in the game at 14201. CS2 accepts at least a demo one patch older. Observed, not from source.
 - Sightline therefore compares the demo's patch with `PatchVersion` with the dots removed, read as an integer. If either can't be read, it says it can't compare. A lower demo patch gets a warning in the Demo section, the Record section and `--render`. It never blocks a render, because CS2, not Sightline, decides which old demos it plays (owner decision, §9.11).
 
 ### Player highlights (X-ray, §9.13)
@@ -1188,3 +1198,494 @@ Sightline accepts a signature only if: it is v4, binary (`0x00`), Ed25519Legacy,
 - **Fallbacks for other scripts (added 2026-12-01):** Inter and egui's bundled fonts (Ubuntu-Light, Noto Emoji, the emoji icon font) cover Latin, Greek and Cyrillic but no CJK, Hangul, Thai or Indic, so player names in those scripts drew as empty boxes. `theme::fonts` now appends Windows' own fonts, read at runtime from `%WINDIR%\Fonts` and never bundled or shipped: `segoeui.ttf`, `seguisym.ttf`, `msyh.ttc` face 0 (Microsoft YaHei; Chinese and Japanese kana), `malgun.ttf` (Korean), `Nirmala.ttc` face 0 (Indic) and `LeelawUI.ttf` (Thai, Lao, Khmer). About 40 MiB, read once and kept for the run. They go after egui's fonts, so Inter and egui's icons win wherever they have the glyph. egui picks a glyph from the first font in the family list that has it ([`FontDefinitions::families`](https://docs.rs/epaint/0.36.2/epaint/text/struct.FontDefinitions.html#structfield.families)).
   - [`FontData::index`](https://docs.rs/epaint/0.36.2/epaint/text/struct.FontData.html#structfield.index) picks the face inside a `.ttc` collection.
   - epaint 0.36.2 panics on a font that doesn't parse (`Fonts::new`: "Error parsing … TTF/OTF font file"), so each file is first checked with [`skrifa::FontRef::from_index`](https://docs.rs/skrifa/0.44.0/skrifa/struct.FontRef.html#method.from_index). skrifa 0.44.0 is the parser epaint itself uses, so it is a direct dependency at that version, which adds nothing to the build. A missing or bad file is skipped.
+
+## 22. POV shots, visual settings and audio (checked 2026-12-02, research only)
+
+Research for the next feature set (planned, not built): first-person POV shots of one player over a tick range, saveable visual presets, preview, and an audio toggle. HLAE links are to the pinned commit d732556b (`H` = `https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/`). CS2 cvars and help texts were read from the strings of the installed `game/bin/win64/client.dll`, `engine2.dll` and `soundsystem.dll` (build of 2026-11-28, the same install as §17). A cvar's existence and help text come from there; its flags (cheat, replicated) and its default **do not**, so every "test" below needs one in-game check before it ships. Nothing here has been run in the game yet.
+
+### 22.1 Locked first-person spectate of one player
+
+- **Commands (client.dll help texts):**
+  - `spec_mode`: "Set spectator mode". Sent by the client as `spec_mode %i`. The observer-mode enum strings come in the order `OBS_MODE_NONE, OBS_MODE_FIXED, OBS_MODE_IN_EYE, OBS_MODE_CHASE, OBS_MODE_ROAMING, NUM_OBSERVER_MODES`, so in-eye is **2** if the enum is numbered from 0 (test).
+  - `spec_lock_to_accountid`: "As an observer, lock the spectator target to the given accountid." In demo playback it does **not** move the spectator; `spec_player <controller entity index>` does (§22.11).
+  - `spec_lock_to_current_player`: "As an observer, lock the spectator target to the currently observed target". It prints "spec_lock_to_current_player failed." when it can't.
+  - `spec_player`: "Spectate a player by name or slot" (`spec_player %d`). `spec_next` and `spec_prev` cycle targets.
+  - `spec_autodirector`: "Auto-director chooses best view modes while spectating". It must be 0, or it moves the target.
+  - `cl_obs_interp_enable`: "Enables interpolation between observer targets". Use 0, so a target change is a cut and not a glide.
+- **Account id.** `spec_lock_to_accountid` takes the 32-bit account id. That is the SteamID64 minus `76561197960265728` (the individual-account base, [Valve: SteamID](https://developer.valvesoftware.com/wiki/SteamID)). The timeline already has each player's SteamID64 (`Player::steamid`, from `m_steamID`), so a shot stores it and nothing new is parsed. It stays in the local `.sightline` file, like the demo path.
+- **Verification from the script.** mirv-script's `Entity` has `getObserverMode()` and `getObserverTargetHandle()` (HLAE 2.171+, [mirv.d.ts L676-682](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/mirv.d.ts#L676)), `getSteamId()` (L664), `getRenderEyeOrigin()`/`getRenderEyeAngles()` (L633), and `mirv.getEntityFromSplitScreenPlayer(0)` for the local observer (L284). So each frame the script can check "in-eye on the right pawn" and log the eye pose as the receipt, the way campath shots log the camera today (§12).
+- **Death and target switches.**
+  - When the observed player dies, CS2 runs its death cam. The cvars include `spec_freeze_time`, `spec_freeze_traveltime` and `spec_freeze_deathanim_time` ("time the death cam will spend watching the player's ragdoll before going into the freeze death cam"), `spec_replay_*` and `mp_fadetoblack`. After that it switches to another target.
+  - Whether `spec_lock_to_accountid` holds through death or respawn is **not** known from the strings. Test.
+  - Plan: a POV shot ends at or before the player's death. The timeline has kills with victims, so the editor clamps the end tick and shows the death. The script fails a shot whose observer target or mode changes before the end tick.
+- **Why not a campath from the player's eye pose?** A campath that replays the eye pose (`getRenderEyeOrigin`) is a free camera, so it would show no viewmodel, no crosshair, no flash and no scope overlay. A real POV needs in-eye spectating. The campath and `mirv_input`/`mirv_camio` must be off for a POV shot (the reverse of today's cfg skip list, §13).
+- `cl_demoviewoverride` ("Override view during demo playback") and `cl_demo_view_offset_left` exist but are not needed.
+
+### 22.2 FOV in a POV shot
+
+- [`mirv_fov`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvCommands.cpp#L106) options:
+  - `mirv_fov <f>` and `mirv_fov default`.
+  - `mirv_fov handleZoom enabled 0|1` (on by default).
+  - `mirv_fov handleZoom minUnzoomedFov <f>|current` (default 90).
+- With handleZoom on, the override applies only while the game's FOV is at least the threshold, so scoped zoom still shows. That is what a POV wants: the custom FOV unscoped, the real zoom scoped.
+- `fov_cs_debug` ("Sets the view fov if cheats are on.") needs cheats. Use `mirv_fov`.
+- `mirv_fov` is not a cvar: the script sets `mirv_fov default` after each shot.
+
+### 22.3 Viewmodel
+
+- [`mirv_viewmodel`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/ViewModel.cpp#L179) ("Set custom viewmodel"):
+  - `enabled 0|1`.
+  - `set <OffsetX|*> <OffsetY|*> <OffsetZ|*> <FOV|*> <Hand|*>`: hand 0 is right, 1 is left; `*` keeps the game's value. HLAE's example is `set 2 2.5 -2 68 0`.
+- It hooks the function that reads `viewmodel_offset_x/y/z` and `viewmodel_fov`, so it applies whatever the user's config says. The source notes 68 as the game's maximum viewmodel FOV.
+- Not a cvar: the script runs `mirv_viewmodel enabled 0` after the batch.
+- CS2 cvars (client.dll):
+  - `r_drawviewmodel` "Render view model": off hides the viewmodel. Likely cheat-flagged; test.
+  - `viewmodel_fov` "Viewmodel FOV".
+  - `viewmodel_offset_x/y/z`.
+  - `viewmodel_presetpos` "1 = Desktop, 2 = Classic".
+  - `cl_prefer_lefthanded` "Left handed preference".
+  - These are the user's own archived settings. `mirv_viewmodel` changes the view without touching them, so prefer it.
+
+### 22.4 HUD pieces
+
+- **Already built** (§17): `cl_drawhud`, `cl_drawhud_force_deathnotices` (kill feed only), `cl_drawhud_force_teamid_overhead`, `r_show_build_info`, telemetry and `HIDDEN_PANELS`.
+- **New, client.dll help texts:**
+  - `cl_drawhud_force_radar` "0: default; 1: draw radar even if hud disabled; -1: force no radar".
+  - `cl_draw_only_deathnotices` "For drawing only the crosshair and death notices (used for moviemaking)". §17 rejected it for campaths because it draws the crosshair. For a POV frag clip, crosshair plus kill feed is exactly the look, so it is a fourth `HudMode` candidate.
+  - `hud_showtargetid` "Enables display of target names" (name under the crosshair, which shows a player name).
+  - `cl_hud_color`, `hud_scaling`, `cl_hud_radar_scale`.
+  - The `cl_crosshair*` family: `cl_crosshairstyle`, `size`, `gap`, `thickness`, `color_r/g/b`, `alpha`, `dot`, `cl_crosshair_drawoutline`, and so on. These are the user's archived settings. Whether a spectator sees their own crosshair or the observed player's is unknown; test.
+- **Panels by id:** `mirv_panorama` panelStyle (§17) can hide any HUD panel by id, the way `HIDDEN_PANELS` hides the demo bar. The ids come from CS2's hud layout files (read locally, §17). The per-element list is a build-time task.
+- **Kill feed for POVs**, from [`mirv_deathmsg`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/DeathMsg.cpp#L1857) and [shared/MirvDeathMsgFilter.cpp](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/shared/MirvDeathMsgFilter.cpp):
+  - `mirv_deathmsg localPlayer default|<userid>|x<xuid>|k<specKey>|trace|xTrace` makes a chosen player the "local" one. Their kills get the local highlight, as in a real POV.
+  - `lifetime` and `lifetimeMod` set how long notices stay ("Life time modifier (for player considered to be local player)"). Their exact value syntax is the shared `Console_Edit` helper, to read before building.
+  - `filter add|edit|move|remove|clear|print` holds a rule list:
+    - matching uses `attackerMatch`/`assisterMatch`/`victimMatch=<matchExpr>`;
+    - actions: `block=1`, `lastRule=1`, `lifetime=`, and rewrites (`attackerName=`, `weapon=`, `headshot=`, ...).
+    - So "only this player's kills" is a rule that blocks everything else.
+    - The match-expression grammar is not read yet.
+  - `colors` sets CT/T/border/background colours.
+  - These are HLAE state, not cvars. The script undoes them after the batch (`filter clear`, `localPlayer default`).
+- **Anonymising names.** [`mirv_replace_name`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/ReplaceName.cpp#L157) `byXuid add x<xuid> <name> [<tag>]` (and `byUserId`) replaces a player's name and clan tag everywhere the game draws it. That makes kill-feed recordings publishable without real names, an option the owner may want given the privacy rules.
+
+### 22.5 Skybox, fog, post-processing, DOF
+
+- **Skybox.** ~~HLAE's CS2 hook has no sky command.~~ Wrong: the §22.8 list missed `mirv_sky` (in `SceneSystem.cpp`, not `MirvCommands.cpp`). It swaps the sky material and tints it; see §23.9 (corrected 2026-12-02).
+  - client.dll has `sv_skyname` "Current name of the skybox texture" (default `sky_urb01`, a Source 1 name). CS2 maps draw their sky from map entities (`C_SkyCamera`, `m_skyboxData`), so changing it during demo playback is not expected to work. Test before promising anything.
+  - `r_drawskybox` and `r_draw3dskybox` exist (no help text). With them the sky could be turned **off**, for example for compositing; test. Swapping in another sky has no known in-game route.
+- **Fog** (client.dll):
+  - `fog_override` "Overrides the map's fog settings (-1 populates fog_ vars with map's values)".
+  - `fog_enable` "Enable fog".
+  - `fog_start`, `fog_end`, `fog_color`, `fog_maxdensity`, `fog_hdrcolorscale`, and `*skybox` versions of each.
+  - Probably cheat-flagged in Source 2, as in Source 1 (test). HLAE has `mirv_cvar_unlock_sv_cheats` ([main.cpp L1293](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/main.cpp#L1293)) and `mirv_cvar_unhide_all` (L1254) if needed.
+  - Volumetric and height fog are map entities (`env_volumetric_fog_controller`, `height_fog_*` keys), not cvars.
+- **Post-processing and colour:**
+  - `cl_disable_postprocessing` (no help text; test).
+  - `spec_replay_colorcorrection` "Amount of color correction in deathcam replay".
+  - `mat_colcorrection_disableentities`.
+  - The death cam's own post effects are `lighting/postprocessing/effects/death_cam_phase1/2.vpost`. A POV that ends before death never shows them.
+- **DOF:** no depth-of-field cvar in client.dll. HLAE offers [`mirv_reshade`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/RenderSystemDX11Hooks.cpp#L6340) `enabled 0|1`, `depthCompositeSmoke`, `forceFullResSmoke`, which feeds depth to a separately installed ReShade with add-on support. That is a third-party install Sightline would neither ship nor download, so DOF is out of scope unless the owner wants it (§23.10).
+- **Other HLAE looks:**
+  - [`mirv_noflash <0..1>`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvCommands.cpp#L82) removes the flash overlay.
+  - [`mirv_endofmatch 0|1`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvCommands.cpp#L44) turns the end-of-match scene off or on.
+  - [`mirv_glow`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvCommands.cpp#L308): per-team glow for projectiles, players by xuid, entities. It only acts with X-ray on.
+  - [`mirv_colors`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvColors.cpp#L699): `glow`, `trails`, `smokes`, `teamid`, each with T/CT colours.
+  - [`mirv_fix`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvFix.cpp#L87): `time` (panorama and scene time), and `forceClInterpRatio` "Whether to force cl_interp_ratio to 1 if it is 0 during demo playback for smooth animations during recording", on by default.
+
+### 22.6 Audio
+
+- [`mirv_streams record startMovieWav 0|1`](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/RenderSystemDX11Hooks.cpp#L6168) is on by default (L4397). `startMovieWavPath` (L6185) defaults to `{take}\audio.wav` (L4405).
+  - At record start HLAE runs the engine's `startmovie <key> wav` (L5870-5882) and redirects the file through its file hooks ([main.cpp L1710/L1750](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/main.cpp#L1710)). It runs `endmovie` at the end (L5928-5934).
+  - `startmovie` and `endmovie` are engine2.dll commands.
+- **Before Phase C** Sightline never sent `startMovieWav`, so every take wrote `audio.wav` beside its frames, even for silent cinematics (§15 lists the file). `make_video` does not mux it.
+- **The toggle** is one line per shot, before `record start`: `mirv_streams record startMovieWav 0|1`. Off saves disk and time for campaths. The script sets it back to HLAE's default (1) when the batch ends.
+- **Muxing (built in Phase C, 2026-12-02).** Once the take has a video (HLAE's FFmpeg preset, or `make_video` from a sequence), a second FFmpeg pass adds `audio.wav` without re-encoding the video:
+  `ffmpeg -hide_banner -nostdin -n -i video.<ext> -i audio.wav -map 0:v:0 -map 1:a:0 -c:v copy <audio> video.sound.<ext>`, then `video.sound.<ext>` replaces `video.<ext>`. `<audio>` is `-c:a aac -b:a 192k` for MP4 and `-c:a copy` for AVI and MOV.
+  - [`-map`](https://ffmpeg.org/ffmpeg.html#Advanced-options) with [stream specifiers](https://ffmpeg.org/ffmpeg.html#Stream-specifiers-1): `0:v:0` is the first video stream of the first input, `1:a:0` the first audio stream of the second. Mapping turns off the default stream selection.
+  - [`-c:v copy`](https://ffmpeg.org/ffmpeg.html#Main-options): "the stream is not to be re-encoded" ([Streamcopy](https://ffmpeg.org/ffmpeg.html#Streamcopy): no decoding or encoding, no quality loss).
+  - **No [`-shortest`](https://ffmpeg.org/ffmpeg.html#Advanced-options).** The doc says it finishes when the shortest stream ends, and its only caveat is buffering latency. But with `-c:v copy` it dropped video frames in practice: a 31-frame MP4 came out with 29 frames and an AVI with 30 (audio 1.05 s), and real renders lost 1-2 frames (183 → 181, 572 → 571). Without it every frame is kept, and the audio may run up to about one frame past the video (HLAE's WAV covers the take; 9.53 s against 9.52 s on a 572-frame shot). Checked with ffprobe `-count_frames`, 2026-12-02.
+  - [`aac`](https://ffmpeg.org/ffmpeg-codecs.html#aac) is FFmpeg's native, default AAC encoder (128 kb/s unless `-b:a` says otherwise). MP4 gets AAC because PCM in MP4 plays in few players.
+  - HLAE writes `audio.wav` as `pcm_s16le`, 44.1 kHz, stereo (ffprobe on a Phase A take). AVI and MOV take PCM, so `-c:a copy` keeps it lossless; ffmpeg-codecs doesn't document PCM encoders, so Sightline copies rather than encodes.
+  - [`-n`](https://ffmpeg.org/ffmpeg.html#Main-options): "Do not overwrite output files"; [`-nostdin`](https://ffmpeg.org/ffmpeg.html#Main-options) turns off interaction. Same as `make_video` (§15).
+  - HLAE's FFmpeg (the HLAE FFMPEG package, §15; n9.0.2 here) lists `aac` and `pcm_s16le` under `-encoders`.
+- **Timing.** HLAE runs `startmovie` at record start, so `audio.wav` starts on the same frame as the take, lead-in frames included (`LEAD_IN_FRAMES`, §13), and Phase A measured its length equal to the frames' (§22.11). Sightline keeps the lead-in frames in the video, so the audio needs no offset or trim. If the lead-in is ever cut from the video, cut the audio by the same time ([`-ss`](https://ffmpeg.org/ffmpeg.html#Main-options) on the audio input).
+- **Volume and voice:**
+  - soundsystem.dll has `volume` ("Sound volume"), `snd_musicvolume`, `snd_voipvolume` and `snd_gamevoicevolume`.
+  - engine2.dll has `tv_listen_voice_indices` and `_h`, which pick whose recorded voice plays from a demo.
+  - Voice is personal data. Off by default, and never in anything published.
+  - `snd_mute_losefocus` (engine2.dll) matters if CS2 records unfocused. Test.
+
+### 22.7 Per-shot frame rate
+
+- The script fixes `host_framerate` when a shot arms (§13) from one batch-wide `ScriptConfig::fps`.
+- Per-shot FPS means moving `fps` into `ShotConfig` and setting it per shot. The arming code already sets it per shot; it just reads the batch value.
+- HLAE's FFmpeg preset and the video's frame rate follow the same value.
+
+### 22.8 What HLAE's CS2 hook offers (CON_COMMANDs at d732556b)
+
+- `mirv_listentities`, `mirv_deathmsg`, `mirv_panorama`, `mirv_colors`, `mirv_endofmatch`, `mirv_noflash`, `mirv_fov`, `mirv_glow`, `mirv_fix`, `mirv_streams`, `mirv_reshade`, `mirv_replace_name`, `mirv_viewmodel`, `mirv_loadlibrary`, `mirv_input`, `mirv_campath`, `mirv_camio`, `mirv_vscript_exec`, `mirv_cvar_unhide_all`, `mirv_cvar_unlock_sv_cheats`, `mirv_cmd`, `mirv_skip`.
+- Missed in the first pass (they are in other files): `mirv_sky` (`SceneSystem.cpp`, §23.9), `mirv_script_load` and `mirv_script_exec` (`AfxHookSource2Rs.cpp`). The full list, every `CON_COMMAND(` in `AfxHookSource2/*.cpp` at d732556b (rechecked 2026-12-02): the above plus those three, and `__mirv_*` debug commands.
+- No fog, colour-grading or DOF command. Those come from CS2 cvars (§22.5) or ReShade (§23.10).
+
+### 22.9 Preview without the game: what is honest
+
+- **First-person eye view with FOV: feasible.** The timeline has each player's position, view angles and crouch. Eye height is not in awpy (§9.8), so it would be the standing/crouching eye offsets, to be sourced from CS2. The FOV is the shot's. `key_preview`'s render-to-texture camera, posed through `camera::shown_from_source`, can show it as is. It is not frame-exact against the game: there is no view punch, recoil or bob.
+- **HUD mockup: approximate.** egui can draw a kill feed from the timeline's kills (who, weapon name, headshot) and a crosshair box. CS2's fonts, icons and layout are Valve assets and not shipped, so it is a schematic, not a look-alike.
+- **Viewmodel: not feasible** in an honest way. The arms and weapon models are Valve assets that would need exporting per weapon, with animations Sightline doesn't have (§19 has bodies only). A box marking where it sits is possible.
+- **Skybox swap: in game yes (`mirv_sky material`, §23.9); in Sightline's preview no.** Sightline's map export has no sky (§3), so the preview can only name the chosen sky. Sky on or off in the map preview is trivial.
+- **Fog: approximate.** Bevy's distance fog with `fog_start/end/color`, if fog override proves usable in-game.
+
+### 22.10 Player view: the eyes in the preview (2026-12-02)
+
+Pulled forward from Phase E at the owner's request: Sightline shows a player's first-person view itself (View > Player's eyes, the Free/Path/Player toggle, `[` / `]`, Watch POV, and the eyes preview for a selected POV shot).
+
+- **Eye height is read from the demo**, not guessed. The pawn's `m_vecViewOffset.m_vecZ` (`C_CSPlayerPawn`) is resolved with the demo's serializer (`resolve_field_key("m_vecViewOffset.m_vecZ")`, `sightline-demo` `parse.rs`) and read as an `F32` per sample beside the body yaw (cache format 4). On the de_cache test demo it reads about 64 standing and about 46 crouched, sliding between the two while crouching; the X and Y offsets are 0. Where a sample has no value, `eye_height_guess` uses those two numbers from the crouch flag. Eye = feet origin + (0, 0, view offset Z), as "Player data from the demo" above says.
+- **FOV 90** when the shot gives none: CS2's unzoomed FOV, the same default HLAE assumes in `mirv_fov handleZoom minUnzoomedFov` (§22.2, [MirvCommands.cpp L106](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvCommands.cpp#L106)). It goes through `coords::source_fov_to_vertical` like a campath FOV, checked against a recording in §9.3. A player's own `fov_desired` setting is not in the timeline; zoomed scopes are not shown.
+- **Angles** are the demo's view angles (pitch, yaw), no roll. No view punch, recoil, bob or interpolation between ticks: the preview steps per tick (as §22.9 says, it is not frame-exact against the game).
+- **Hidden:** the watched player's body and view arrow, in Player view and while the eyes preview shows. With the body drawn, the third-person arms filled the eyes preview on the test demo.
+- **Not shown:** viewmodel, HUD, kill feed (§22.9).
+
+### 22.11 In-game results (Phase A, 2026-12-02)
+
+Checked in CS2 (build of 2026-11-28, HLAE as in §20) with the dev probe `crates/sightline-app/examples/pov_probe.rs` on a de_cache demo with bots. The probe is a mirv-script that logs every rendered frame (demo tick, observer mode and target from `getObserverMode`/`getObserverTargetHandle`, the view from `cViewRenderSetupView`, each player's `getRenderEyeOrigin`) to campath files, then the Rust side reads them back. Runs 3 and 4 are the ones with results; runs 1 and 2 died on a script error (reading some cvars' `.value` throws; wrap every read in try/catch, as `script.rs` `saveCvars` already does).
+
+- **Getting onto the player.** `spec_lock_to_accountid <account id>` (with `spec_autodirector 0`, `cl_obs_interp_enable 0`, `spec_mode 2`) did **not** move the demo spectator to that player: for over 15 frames, and again after a seek, the target stayed on whoever the demo was showing. `spec_player <controller entity index>` did, within one 25-frame step. So "slot" in its help text is the controller's entity index (here 5). The script finds that index at run time: the controller whose `getSteamId()` equals the shot's SteamID64. It then ran `spec_lock_to_current_player`. Which of the two keeps the target afterwards was not separated; run both.
+- **In-eye.** Observer mode read 2 the whole time, and the rendered view sat exactly on the target's `getRenderEyeOrigin` (distance 0.000 on every frame on the player). So `spec_mode 2` is in-eye, as the enum order suggested.
+- **Seeks.** After `spec_player` + `spec_lock_to_current_player`, the target held through a seek backwards (55 of 55 frames) and a seek forwards (no re-target needed) with no new command.
+- **Death.** On the death tick itself the view was already 23 u from the eyes (the death cam starting). About 120 ticks later the target was dropped, and 74 ticks after that the game picked another player, with `spec_autodirector 0`. So a POV shot must end **before** the death tick (`editor::new_shot` already ends 1 tick before it), and the script should fail a shot whose target changes or whose view leaves the eyes.
+- **`mirv_fov 100`** changed the rendered FOV from 90 to 100 during demo playback; `mirv_fov default` put it back.
+- **Audio.** A take recorded with `startMovieWav 1` wrote `audio.wav` of 1.033 s beside 31 frames at 30 fps (1.033 s). With `startMovieWav 0` no `audio.wav` was written. Sync by ear and the lead-in trim are still to check when muxing is built (Phase C).
+- **Console-set cvars** (set with the console command, read back through `AdvancedfxCVar`; "accepted" means the value changed, not that the picture changed):
+  - accepted: `spec_autodirector`, `cl_obs_interp_enable`, `cl_show_observer_crosshair`, `cl_draw_only_deathnotices`, `cl_drawhud_force_radar`, `hud_showtargetid`, `r_drawviewmodel`, `r_drawskybox`, `fog_override`, `fog_enable`, `fog_start`, `fog_end`, `cl_disable_postprocessing`, `sv_skyname`;
+  - refused: `r_draw3dskybox`, `mat_colcorrection_disableentities`, `viewmodel_fov` (the probe asked for 0, which may simply be below its range; `mirv_viewmodel` is the planned route anyway, §22.3);
+  - `spec_mode` could not be read through `AdvancedfxCVar` at all.
+  - Each accepted look cvar still needs a picture check before it becomes a preset option.
+- **Crosshair.** Both takes show one. With `cl_show_observer_crosshair 2` on a human player, a small dot (that player's style); with `0` on a bot, a cross. Those differ, so the setting has an effect, but this pair doesn't separate it from `cl_observed_bot_crosshair` (bots). The help texts (client.dll): `cl_show_observer_crosshair` "Show the crosshair of the player being observed. 0 = off, 1 = friends and party only, 2 = everyone"; `cl_observed_bot_crosshair` "Crosshair shown when observing a bot. 0 = show your crosshair, 1 = show your crosshair only when the bot can be taken over (otherwise default), 2 = always show the default crosshair".
+- **`cl_draw_only_deathnotices 1`** still drew the "bomb has been planted" centre message; no kill happened in the take, so the kill feed wasn't seen. The demo bar showed because the probe doesn't hide `HIDDEN_PANELS`.
+- **Settings** were put back after every run (`cs2_video.txt` restored, the script's `restored` marker written).
+- **Still not checked:** `mirv_viewmodel`, `mirv_deathmsg` filters, `mirv_replace_name`, whether the fog/sky cvars change the picture, `snd_mute_losefocus`.
+
+### 22.12 How a POV shot renders (Phase C, 2026-12-02)
+
+Built from §22.1, §22.2, §22.6 and the Phase A results (§22.11). Run in CS2 on 2026-12-02; the results are at the end of this section.
+
+- **Job.** A batch holds camera paths and POV shots (`RenderJob::kind`, `ShotKind::Path`/`Pov`, sorted by first tick). A POV job writes no `shot.campath.xml` and no roundtrip campath. `job.json` from before Phase C still opens (the kind is flattened into the job, so old files read as paths).
+- **Per shot** (`ShotConfig`): `fps` (a POV shot's own, else the project's), `lead_in`, `audio` (`startMovieWav`) and `pov { steamid, fov }`. `host_framerate`, `mirv_streams record fps` and the frame check all use the shot's `fps`.
+- **Script, on arming a POV shot:** `mirv_fov <fov>` if the shot sets one; `spec_autodirector 0`, `cl_obs_interp_enable 0` (both saved and put back with the batch's cvars, `POV_CVARS`); `spec_mode 2`; `spec_player <index>`, where `<index>` is the player controller whose `getSteamId()` equals the shot's SteamID64 (`pov-player` if none). It then waits until `getObserverTargetHandle()` points at that controller's pawn in mode 2 (re-sending `spec_mode 2` and `spec_player` every 25 frames; `pov-acquire` only once the demo reaches the shot's lead-in, or after `POV_ACQUIRE_MS` = 60 s of wall-clock time, with a `seen-mode…-target…-pawn…-tick…` marker of what the spectator was on), runs `spec_lock_to_current_player`, and records.
+- **Per-frame checks while recording** (each fails the shot, and the batch goes on to the next): target is another pawn (`pov-target`); observer mode isn't 2 (`pov-mode`); the target's health is 0 (`pov-dead`); the rendered view is more than `POV_EYE_TOLERANCE` (1 u) from the target's `getRenderEyeOrigin()` (`pov-view`); a getter threw (`pov-check`). After the shot: `mirv_fov default`.
+- **Sound.** POV shots record sound unless the shot's Audio is off; camera paths only with Render > Video > Sound for camera paths (`RenderSettings::path_audio`, off by default). After the video exists (HLAE's preset, or `make_video`), `ffmpeg::add_audio` runs the §22.6 command, logs to `ffmpeg-audio.log` beside the take and replaces `video.<ext>`. The WAV is kept. A shot that asked for sound and got no `audio.wav` fails its check.
+- **App.** Render (one) takes the selected POV shot, else the active path, in the drawer, the Render menu and `--render`; Render all and `--render-all` take every path and POV shot.
+- **In-game run (2026-12-02, de_cache demo one patch old, debug build, `--render-all`, MP4 preset):**
+  - First try: the POV shot failed `pov-acquire` after the original 150-frame limit. The `seen` marker showed mode 2 on another pawn, and the demo tick still at the pre-roll tick: after `demo_gototick` the demo sat almost still. On the passing run the spectator reached the player after 4,927 frames while the tick went only from 13978 to 13999. So the deadline is now the demo's own progress, not a frame count.
+  - Then: the POV shot (607 ticks at 60 fps) passed. 572 frames for 572 expected, the view on the player's eyes every frame, clock drift 0.002 ticks, FOV 120 via `mirv_fov`. A 3 s camera path with sound passed in the same batch: 183/183 frames, pose error 0.0001 u.
+  - Sound: both videos got an AAC stereo 44.1 kHz track the length of the take (POV: video 9.52 s, audio 9.53 s). `-shortest` cost 1-2 frames and was dropped (§22.6).
+  - Frames checked locally only: they show player names.
+
+
+### 22.13 Visual settings and presets (Phase D, 2026-12-02)
+
+Command syntax read in HLAE's source at the pinned commit d732556b:
+
+- **`mirv_deathmsg`** ([DeathMsg.cpp L300-365, L1522](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/DeathMsg.cpp#L300); [shared/MirvDeathMsgFilter.h L180-220, L350-400](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/shared/MirvDeathMsgFilter.h#L180)):
+  - `lifetime <seconds>|default`.
+  - `localPlayer default|x<xuid>`. `x<n>` is the SteamID64.
+  - `filter add attackerMatch=!x<xuid> block=1` blocks every notice whose attacker isn't that player.
+  - `filter clear` removes every rule, the user's own too. There is no "remove the rule I added" by content, so the undo is `filter clear`; the UI says so.
+- **`mirv_replace_name`** ([ReplaceName.cpp L198-226](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/ReplaceName.cpp#L198)): `byXuid add x<xuid> <name> [<tag>]`, undone with `byXuid remove x<xuid>`.
+- **`mirv_viewmodel`** ([ViewModel.cpp L110-175](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/ViewModel.cpp#L110)): `set X Y Z FOV Hand` (`*` keeps the game's value; hand 0 right, 1 left), `enabled 0|1`. FOV at most 68.
+- **`mirv_noflash <0..1>`** ([MirvCommands.cpp L61-84](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/MirvCommands.cpp#L61)): undone with `mirv_noflash 0`.
+- **mirv-script cvar types** (`AdvancedfxCVar`): Bool 0, Int16-UInt32 1-4, Int64/UInt64 5-6, Float32/64 7-8, String 9. X-ray (`spec_show_xray`) is now set like any other option instead of by its own code path.
+
+How it is built:
+
+- `sightline_core::visuals::VisualSettings` (HUD mode, radar, kill feed, viewmodel, no flash/sky/fog/post-processing, the hide options of §17 plus the name under the crosshair, replace names). `Visuals { preset, settings }` is what a project, a camera path or a POV shot keeps: a copy, so a project renders the same on a PC without that preset.
+- `RenderSettings::visuals` replaces §17's hide fields. Older projects and presets migrate field by field; `hide_target_id` (new) migrates as off, so an old project records exactly what it did before. Such a project shows "Custom" until a preset is picked.
+- `CameraPath::visuals` and `PovShot::visuals` are `Option`: `None` uses the project's.
+- Presets: built in "Clean" (the old defaults), "Frag clip" (crosshair and kill feed, the POV player's kills only, highlighted) and "Game HUD"; the user's own in `settings.ron` (`visual_presets`). Users can't take a built-in name.
+- `sightline_hlae::render::look(settings, pov)` turns one shot's settings into cvars (`CvarSet`, saved before the batch, set when the shot arms, put back after) and HLAE commands with their undo. Each shot sets every option to its own value or the value saved before the batch, so a shot never keeps the previous shot's look. The kill-feed player options and the viewmodel act only in POV shots (they need a SteamID / a first-person view).
+- `cl_drawhud 1` plus `cl_draw_only_deathnotices 1` is the "Crosshair and kill feed" HUD (§22.4); CS2 still shows the bomb-planted message (§22.11).
+- Replace names numbers players "Player 1", "Player 2", … in controller entity order.
+- No fog is `fog_override 1`, `fog_enable 0`; fog can only be turned off, not edited.
+- UI: the Render drawer's Visuals card (preset, every option, Save as preset), the same options in the prompt before a render, a Visuals row on the path and POV shot cards (the project's, a copy of it, or a preset, with its own editor), and a warning line in the render checklist listing the options in use that haven't been checked in CS2 yet (`VisualSettings::untested`).
+
+Checked in CS2 on 2026-12-02: two batches of four shots each, rendered headless (`--render-all`), POV shots and camera paths. Every shot passed: frame counts, clock drift 0.001-0.002 ticks, poses, and the POV eyes every frame. The frames were checked locally only, because they show the map's players.
+
+- **Work as built:**
+  - the HUD modes (Game, crosshair and kill feed, kill feed only);
+  - radar Shown and Hidden;
+  - kill feed highlight;
+  - only the player's kills (another player's kill was missing from the filtered shot and present in the unfiltered one);
+  - hidden viewmodel, and moved viewmodel (left hand, offset);
+  - no sky (black sky);
+  - no fog (no haze);
+  - replaced names ("Player N" in the kill feed).
+- **Two fixes came from it:**
+  - **Highlight off.** `mirv_deathmsg localPlayer default` sets `useHighlightId = false` ([MirvDeathMsgFilter.cpp L250-275](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/shared/MirvDeathMsgFilter.cpp#L250)). That leaves the highlight to CS2, which highlights the spectated player's kills. So a POV shot with the highlight off, and every camera path, now sends `localPlayer x1`. That SteamID belongs to nobody: bots are 0, and HLAE compares the controller's xuid (`render::NOBODY_XUID`). With this fix, the shot showed no red frame.
+  - **Kill feed time.** The highlighted player's notices last `lifetime` times CS2's local-player modifier. HLAE writes `LifetimeMod` into that field only while it is set ([DeathMsg.cpp L945-1120](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/DeathMsg.cpp#L945)). Before the fix, a 2 s lifetime still left the highlighted kill on screen. Now `lifetime <t>` is followed by `lifetimeMod 1` (undone with `lifetimeMod default`). After the fix, the highlighted and the plain kill began fading at the same moment, about 2.3 s after the kill.
+- **Still not checked** (the checklist warns, `VisualSettings::untested`):
+  - **No flash:** the test shots had no flashbang.
+  - **No post-processing:** frames with it on and off looked the same on the test map (PSNR 32 dB, equal mean saturation). This proves neither that it works nor that it doesn't.
+- **Seen, not investigated:** the test campath, whose keys have identity quaternions, recorded upside down, and it still passed the pose check against the preview. It is a test-data question, left for later.
+
+## 23. Crosshair and world look (checked 2026-12-02, research only)
+
+The owner's request (2026-12-02): let the user pick or build the crosshair that POV recordings show, and change the sky, fog, colours and colour correction. Sources: CS2's own DLLs (strings and help texts read from the local install of 2026-11-28; a help text is quoted where the DLL has one), the local `cs2_user_convars_0_slot0.vcfg` files, HLAE at d732556b (§22.8) and the pages linked below. Nothing here has been tried in game unless §22.11 says so.
+
+### 23.1 CS2's crosshair cvars after the September 2026 rework
+
+CS2 reworked the crosshair in late September 2026: sizes no longer depend on the resolution, new styles, a half outline and an outline colour, and new share codes ([dust2.us, Sept 22](https://www.dust2.us/news/78121/breaking-cs2-september-22nd-update-brings-silent-reloads-new-gamemode-changes-to-premier-in-rush-hour-patch), [talkesport, Sept 24](https://www.talkesport.com/news/cs2/cs2-september-24-update-patch-notes/), [Steam news, Oct 1](https://store.steampowered.com/news/app/730/view/675133527946166402)). The current names, with client.dll's help texts:
+
+| Cvar | Help text (client.dll) |
+|---|---|
+| `cl_crosshairstyle` | 0 = Dynamic Cross, 1 = Dynamic Circle, 2 = Dynamic Cross (Legacy), 3 = Static Circle, 4 = Static Cross, 5 = Static Cross (Shot Feedback), 6 = Dot Only, 7 = Dynamic Quad, 8 = Static Square, 9 = Static Quad |
+| `cl_crosshair_length` | Length of each crosshair bar, scaled with screen resolution |
+| `cl_crosshair_gap` | Offset added to the gap between the crosshair center and the bars |
+| `cl_crosshair_thickness` | Thickness of the crosshair bars and circle, scaled with screen resolution (minimum 1 pixel) |
+| `cl_crosshair_screen_height` | The resolution the user authored their size settings at |
+| `cl_crosshaircolor_r/g/b`, `cl_crosshaircolor_a` | colour; alpha "0 = fully transparent, 255 = fully opaque" |
+| `cl_crosshairoutline_r/g/b/a` | outline colour |
+| `cl_crosshair_drawoutline` | 0 = No outline, 1 = Full outline, 2 = Half outline |
+| `cl_crosshair_t` | T-style crosshair: hide the top bar |
+| `cl_crosshairdot` | Draw a dot at the center of the crosshair |
+| `cl_crosshair_recoil` | Crosshair follows the weapon's predicted recoil (aim punch) |
+| `cl_crosshair_dynamic_splitdist`, `_splitalpha_innermod`, `_splitalpha_outermod`, `_maxdist_splitratio` | the legacy dynamic style's split (style 2) |
+| `cl_crosshair_dynamic_spread_limit` | how far the dynamic styles open |
+| `cl_ironsight_dot_scale`, `cl_ironsight_usecrosshaircolor` | the scope dot |
+| `crosshair` | on/off |
+
+- The pre-rework names (`cl_crosshairsize`, `cl_crosshairthickness`, `cl_crosshairgap`, `cl_crosshairalpha`, `cl_crosshaircolor`, `cl_fixedcrosshairgap`, …) are still in older vcfg files. client.dll has "Renaming '%s' to new convar '%s'", so CS2 migrates them on load. Sightline writes only the new names.
+- They are **user convars**, saved per Steam account in `cs2_user_convars_0_slot0.vcfg`. `guard` (§17) snapshots `cs2_video.txt` and `cs2_machine_convars.vcfg` only. If the script changes the crosshair and CS2 then crashes, the user's own crosshair would stay changed, so `guard` must cover this file too before Sightline sets any crosshair cvar.
+- `apply_crosshair_code` "Apply a crosshair code to the current crosshair settings." client.dll also has `BValidateCrosshairCode` and "Crosshair settings were imported, disabling cl_crosshair_recoil.", so importing a code turns recoil-follow off.
+
+### 23.2 Share codes (`cs2-v1`)
+
+From the MIT-licensed [csgo-sharecode 7.0.1](https://cdn.jsdelivr.net/npm/csgo-sharecode@7.0.1/README.md) ([`src/crosshair.ts`](https://cdn.jsdelivr.net/npm/csgo-sharecode@7.0.1/src/crosshair.ts), [`src/share-code.ts`](https://cdn.jsdelivr.net/npm/csgo-sharecode@7.0.1/src/share-code.ts)), read, not run:
+
+- Since the 2026-09-30 update (CS2 1.41.8.8) codes are `CS` followed by 44 characters, no dashes. The old `CSGO-xxxxx-…` codes are refused on import. Interim formats `legacy-v3`/`legacy-v4` existed for a week.
+- The 44 characters are one base-57 number, least significant digit first, alphabet `ABCDEFGHJKLMNOPQRSTUVWXYZabcdefhijkmnopqrstuvwxyz23456789`, written as 32 big-endian bytes.
+- Byte 0 is a checksum: the sum of bytes 1–31 mod 256. Byte 1 is the version (1).
+
+| Bytes | Field |
+|---|---|
+| 2–3 | `screenHeight`, u16 LE (0 refused; below 240 raised to 240) |
+| 4 | bits 0–4 style (≤ 9), bit 5 follow recoil, bit 6 centre dot, bit 7 T style |
+| 5–8 | colour R, G, B, A |
+| 9–12 | outline R, G, B, A |
+| 13 | bits 0–5 thickness (≤ 32), bits 6–7 outline mode (≤ 2) |
+| 14–15 | gap, i16 LE, −3840..3840, raw |
+| 16 | length, raw |
+| 17 | dynamic spread limit, raw |
+| 18–21 | u32 LE: bits 0–6 split distance; 7–13 inner split alpha ÷ 100; 14–20 outer split alpha (+30) ÷ 100; 21–27 split size ratio ÷ 100; bit 28 scope dot uses crosshair colour |
+| 22 | scope dot scale = (byte + 10) ÷ 100, ≤ 2 |
+| 23–31 | unused (zero) |
+
+The library maps each field to the cvar of the same meaning in §23.1 (`crosshairToConVars`). How the raw gap, length and thickness relate to the cvar values (a scale or not) is the library's reading; check one known code against the cvars CS2 writes after `apply_crosshair_code` before trusting a Sightline decoder. Writing our own decoder is about 100 lines with no dependency. Checked in game (§23.8): `apply_crosshair_code` rescales length, thickness, gap, spread limit and split distance from the code's `screenHeight` to 1080, and maps the split alphas as in the table. A decoder that sets `cl_crosshair_screen_height` to the code's value and the raw sizes needs no rescaling and no unlock.
+
+### 23.3 Whose crosshair a POV shows
+
+- `cl_show_observer_crosshair` "Show the crosshair of the player being observed. 0 = off, 1 = friends and party only, 2 = everyone" and `cl_observed_bot_crosshair` (§22.11). With 2, Phase A's take showed the observed human's style.
+- **Each player's code is in the demo:** `CCSPlayerController::m_szCrosshairCodes` is a networked string (client.dll's network var list). `sightline-demo` already reads controller fields by name (`BodyKeys`, `m_steamID`, `m_iszPlayerName`), so the same route reads it. Not yet tried on a real demo; old demos may hold pre-rework codes.
+- So three sources for a shot's crosshair: the player's own (CS2 draws it, `cl_show_observer_crosshair 2`), a code (the user's, pasted; or the player's own from the demo, for the preview), or one built in Sightline. For the last two, whether a spectator with `cl_show_observer_crosshair 0` sees **their own** settings (the cvars Sightline sets) is the key in-game test; the bot take in §22.11 suggests yes (a cross, not the bot's dot), but bots have their own cvar.
+- The crosshair only draws when the HUD draws it: `HudMode` Crosshair + kill feed or Game (§22.13).
+
+### 23.4 Sky
+
+- `r_drawskybox` "Render the 2d skybox." (engine2) turns the sky off; confirmed in game (Phase D, `no_sky`). `r_draw3dskybox` was refused (§22.11).
+- `sv_skyname` is accepted but CS2 maps draw their sky from map entities (§22.5). `r_drawblankworld` "Render blank instead of the game world" exists (engine2); no change in game (§23.8).
+- HLAE's `mirv_sky` swaps and tints the sky (§23.9; the first pass of this section missed it).
+
+### 23.5 Fog
+
+- client.dll: `fog_override`, `fog_enable`, `fog_start`, `fog_end`, `fog_color`, `fog_maxdensity`, `fog_hdrcolorscale`, and `fog_*skybox` versions (§22.5). `no_fog` works in game (Phase D).
+- **engine2.dll has its own override set:** `fog_override_enable` "Use fog_override convars instead of world fog data", `fog_override_color` "Sets the fog color override", `fog_override_start`, `fog_override_end`, `fog_override_max_density`, `fog_override_exponent`. That is the route for "my own fog colour and distance". Untested.
+- `r_csgo_enable_volume_fog`, `r_csgo_enable_cubemap_fog`, `r_csgo_enable_gradient_fog` (client.dll, no help text) switch each fog kind; `r_player_fog_distance_multiplier`, `r_player_fog_maxdensity_multiplier` exist. Untested.
+
+### 23.6 Colour, exposure, post-processing, DOF
+
+- client.dll, no help texts, untested: `r_csgo_postprocess_enable`, `r_csgo_enable_tonemapping`, `r_csgo_render_post_colorcorrection`, `r_csgo_render_post_bloom`, `r_csgo_render_post_bloom_strength`, `r_csgo_render_post_film_grain`, `r_csgo_render_post_local_contrast`, `r_csgo_render_post_fxaa`, `r_csgo_effects_bloom`, `r_ssao`, `r_ssao_strength`, `r_ssao_radius`. Each is an on/off or a strength for one post effect, so "no colour correction", "no bloom", "no film grain" are single cvars if CS2 lets them be set.
+- `cl_disable_postprocessing` is accepted; its picture effect is not proven (§22.13).
+- scenesystem.dll: `mat_tonemap_force_min`, `_max`, `_scale`, `_rate`, `_percent_target`, `_percent_bright_pixels`, `mat_tonemap_uncap_exposure`, `mat_tonemap_bloom_scale` (help texts only say "Override. Old default was …"). These pin exposure, which an auto-exposure flicker in a clip would want.
+- materialsystem2.dll: `mat_colorcorrection` and `CPostProcessingSystem::ComputeOverrideColorCorrection`. Colour grading in CS2 is a LUT the map's post-processing volume picks; there is no cvar that takes a user LUT, so "my own colour grade" in game has no known route. HLAE has none either (§22.8). Grading is better done after recording, on the video (FFmpeg filters such as `eq` or `lut3d` in `make_video`), which also previews honestly.
+- DOF: engine2.dll has `r_dof_override`, `r_dof_override_near_blurry`, `_near_crisp`, `_far_crisp`, `_far_blurry`, `_tilt_to_ground` (no help texts); client.dll has `r_dof2_maxblursize`, `r_dof2_radiusscale`. §22.5 said "no DOF cvar"; that was client.dll only. Untested whether demo playback renders it.
+- **Cheat flags:** strings don't show a cvar's flags. Many `r_` and `mat_` cvars are cheats in Source games. HLAE has `mirv_cvar_unlock_sv_cheats` and `mirv_cvar_unhide_all` (§22.5). One probe run (like §22.11's) answers, per cvar, whether it is accepted without them and with them, and a picture check whether it changes anything.
+
+### 23.7 What needs the game (one probe run, owner's OK)
+
+1. Crosshair: with `cl_show_observer_crosshair 0` on a human POV, set a distinctive crosshair through cvars, then through `apply_crosshair_code`; does the take show it? Read back the cvars after `apply_crosshair_code <known code>` to check the decoder's scale.
+2. `guard` restores `cs2_user_convars_0_slot0.vcfg` (unit test, no game).
+3. Each untested cvar of §23.4-23.6: accepted plain, accepted after `mirv_cvar_unlock_sv_cheats 1`, picture changes (frame diff against a take without it).
+
+### 23.8 In-game results (2026-12-02, `look_probe`, runs 1-4)
+
+Probe: `crates/sightline-app/examples/look_probe.rs` (dev only; launches CS2 through `Cs2CommandLine`, settings snapshot and restore as for a render). One human POV on a current-patch demo, 1920x1080, `mirv_streams` takes compared by mean absolute difference per channel (noise between two base takes of the same ticks: about 5).
+
+How to probe (learned the hard way):
+
+- `clientFrameStageNotify` stage 5 does not fire while the demo is paused; a script that waits on it freezes (run 1). Stage 12 fires every drawn frame.
+- **A paused demo shows no cvar change at all**, not even exposure (run 2). Every variant must replay ticks: `demo_gototick`, play, record.
+- Run 4 used the render script's order for each variant (`script.rs` `arm()`): leave the eyes (`spec_mode 3`), seek, set the look, `spec_mode 2` + `spec_player <controller index>`, wait 20 frames on the player, record. Run 3 set the look while already locked on the player. The results below agree between the two.
+
+Crosshair (§23.1-23.3):
+
+- **In every take the crosshair is the observed player's own**, identical pixel for pixel across `cl_show_observer_crosshair` 2 and 0, a magenta crosshair set through the cvars (with 0 and with 2), a code's values set as plain cvars, and `apply_crosshair_code`. The cvars read back changed each time; the picture did not. So in demo playback the local crosshair settings do not reach a POV, and Sightline cannot pick the crosshair a POV records through the game.
+- `apply_crosshair_code "<code>"` changes the cvars only after `mirv_cvar_unhide_all` + `mirv_cvar_unlock_sv_cheats` (run 3); without them, quoted or not, nothing changes (runs 3-4). Its readback confirms §23.2's mapping: sizes are rescaled from the code's `screenHeight` to 1080 (a 720 code: length 55 → 83, thickness 20 → 30, gap −25 → −38, spread limit 40 → 60, split distance 7 → 11); inner split alpha = raw ÷ 100, outer = (raw + 30) ÷ 100, ratio = raw ÷ 100; recoil is forced off. A 1080 code's raw values are set unchanged.
+- Plain sets of every `cl_crosshair*` cvar, including `cl_crosshair_screen_height`, work without the unlock.
+- `cl_draw_only_deathnotices 1` did not hide the spectator HUD in these takes (team bar, health, ammo stayed).
+
+World (§23.4-23.6), accepted plain / picture:
+
+| Cvar | Set plain | Picture in a POV take |
+|---|---|---|
+| `mat_tonemap_force_scale 3` | yes | much brighter (diff 49-54) |
+| `mat_tonemap_force_min`/`_max 3` | yes | brighter (diff 23) |
+| `fog_enable 0` / `fog_override 1` | yes | Phase D: no fog works; here no visible fog to remove |
+| `r_drawskybox 0` | yes | no change on this map (its sky and backdrop stayed; Phase D saw it work on another shot) |
+| `r_drawblankworld 1` | yes | no change |
+| `fog_override_*` (engine2), client `fog_color`/`fog_start`/`fog_end`/`fog_maxdensity` (red fog) | yes (`fog_override_color` unreadable) | no visible tint |
+| `r_csgo_postprocess_enable 0`, `cl_disable_postprocessing 1`, `r_csgo_enable_tonemapping 0`, bloom (`r_csgo_render_post_bloom`, `_strength`, `r_csgo_effects_bloom`), `_local_contrast` | yes | no change beyond noise |
+| `r_dof_override` + near/far | yes | no blur (run 4 crop) |
+| `r_csgo_render_post_mirror_horizontal 1` | yes (reads 1) | not mirrored |
+| `r_csgo_render_post_colorcorrection`, `_film_grain`, `_fxaa` | read 0 before and after | — |
+| `mat_colcorrection_disableentities`, `r_ssao 0` | only after the unlock | no change |
+| `r_csgo_enable_volume_fog`, `_cubemap_fog`, `_gradient_fog`, `r_player_fog_distance_multiplier` | hidden until `mirv_cvar_unhide_all`; cubemap, gradient and player fog set after the unlock | no visible change |
+
+Consequences for the plan (crosshair and world look):
+
+- Crosshair in game: only "the player's own" (or none, through the HUD mode). A chosen crosshair (a code, the player's code from the demo, or one built in Sightline) would have to be drawn on the frames after recording, which is the same step as F3's colour grade (FFmpeg after CS2 closes). Owner approved drawing it (2026-12-02): CS2 records with the HUD's crosshair hidden, Sightline draws the chosen one after CS2 closes.
+- World look in game through cvars: fog off and fixed exposure. Fog colour, colour grading, DOF: not through cvars; grading after recording (F3), or ReShade (§23.10). Sky swap and tint: `mirv_sky` (§23.9), tested in its own run; it records.
+- The cheat unlock adds nothing a recording can use, so Sightline need not run it.
+
+### 23.9 `mirv_sky`: swap and tint the sky (checked 2026-12-02, source and one CS2 run)
+
+Missed by §22.8's first pass because it lives in `SceneSystem.cpp`. Added in AfxHookSource2 0.37.0 (HLAE changelog). Wiki: [Source2:mirv_sky](https://github.com/advancedfx/advancedfx/wiki/Source2%3Amirv_sky); tutorial: [Change the skybox](https://github.com/advancedfx/advancedfx/wiki/Tutorials-%28CS2%29#change-the-skybox).
+
+- Command: [https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/SceneSystem.cpp#L1322-L1462](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/SceneSystem.cpp#L1322-L1462).
+  - `mirv_sky material <path.vmat_c> | default`: strips the trailing `_c`, precaches the material and sets it on every sky entity (`updateSkyboxEntities`, [L159-L230](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/SceneSystem.cpp#L159-L230)). `default` puts the map's own back. Has to be given again after a map change.
+  - `mirv_sky color <R> <G> <B> <A> | default`: sets the sky entities' `C_EnvSky.m_vTintColor` to RGBA and `m_flBrightnessScale` to A / 255 (at least 1e-6) ([L194-L195](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/SceneSystem.cpp#L194-L195), [L1361-L1389](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/SceneSystem.cpp#L1361-L1389)). So A is brightness, not transparency.
+  - `mirv_sky clouds color <R> <G> <B> | default`: the cloud materials' `g_vColorTint`; again after a map change.
+  - `mirv_sky clouds draw 0|1`.
+- Materials: any compiled sky material the game can load. CS2's `pak01_dir.vpk` has 31 under `materials/skybox/` on this install (2026-12-02, `vpkls … materials/skybox .vmat_c`), for example `sky_de_dust2`, `sky_de_mirage`, `sky_de_nuke`, `sky_de_vertigo`, `sky_cs15_daylight01_hdr`, `sky_csgo_cloudy01`, `sky_overcast_01`, `sky_rain_night_01`, `sky_black`, plus test and lighting variants. Custom ones go, compiled, under `<HLAE>\resources\AfxHookSource2\cs2\materials` (tutorial). Sightline would list the VPK's at runtime with `sightline-source2::vpk`, never ship them.
+- For a render: the script sets the shot's sky after the seek, like the other look cvars, and puts back `mirv_sky material default`, `mirv_sky color default`, `mirv_sky clouds color default`, `mirv_sky clouds draw 1` per shot and at the end.
+- The preview can't show it (the map export has no sky, §3).
+
+Tested in CS2 on 2026-12-02 with `look_probe` (`LOOK_PROBE_ONLY=sky`, HLAE at d732556b, a de_inferno demo; frames checked locally, not published). Each take is 6-10 frames at one tick, through either a fixed campath looking up at the sky from above the player ("cam") or the player's eyes ("pov"). "Diff" is the mean absolute pixel difference from the base cam take (0-255), whole frame and centre:
+
+| Take | Commands | Diff | Seen |
+|---|---|---|---|
+| base cam / pov | none | 0 | the map's blue sky with clouds |
+| black cam | `material materials/skybox/sky_black.vmat_c` | 39.4 / 33.0 | sky fully black |
+| black pov | same | 6.5 | black where the sky shows (little sky in that view) |
+| night cam | `material …/sky_rain_night_01.vmat_c` | 27.8 / 23.6 | dark blue night sky |
+| dust2 cam | `material …/sky_de_dust2.vmat_c` | 8.8 / 6.8 | brighter, clearer blue sky |
+| tint red cam / pov | `color 255 0 0 255` | 30.3 / 24.6, pov 6.9 | sky solid red, clouds red too |
+| dim cam | `color 255 255 255 80` | 22.3 / 17.1 | sky darker (A is brightness) |
+| clouds off cam | `clouds draw 0` | 0.5 / 0.2 | barely changed |
+| clouds red cam | `clouds color 255 0 0` | 0.5 / 0.2 | barely changed |
+| black kept, then after seek | black, not reset; next take seeks with `demo_gototick` | 39.4, then 39.9 | still black after the seek |
+| end | all four `default`s | 1.0 / 0.8 | back to the map's sky |
+
+- Recorded: `mirv_sky` changes show in `mirv_streams` takes, through a campath and through a POV. Materials swap, `color` tints (the map's clouds are part of the sky material and tint with it), and A dims.
+- A swap survives `demo_gototick`, so the script sets it once per shot after the seek and resets it per shot and at the end. The four `default`s put the map's sky back.
+- `clouds draw` and `clouds color` barely change de_inferno. Its clouds are in the sky material, not separate cloud materials. Untested on maps with cloud layers. Sightline can offer them as advanced options, or leave them out.
+- The map's lighting and fog don't follow the new sky: the night sky over day-lit buildings looks like a backdrop, not night. Fog off (§23.8) and exposure are the levers for the rest.
+- For a probe or script camera: only `mirv.getMainCampath()` drives the view. A cubic campath needs at least 4 keys (`CamPath::CanEval`), and with fewer the view silently stays on the player.
+
+### 23.10 ReShade and HLAE's ReShade addon (checked 2026-12-02, source and wiki only)
+
+What ReShade is: a post-processing injector for games. It loads into the game as `dxgi.dll`, takes each frame (and the depth buffer) and runs shader effects (`.fx`) over it: colour grading and LUTs, curves, levels, vibrance, sharpening, bloom, film grain, vignette, and depth-based ones like depth of field and ambient occlusion. Its overlay (Home key) picks the effects and their settings; a preset is an `.ini`. People use it to make games look different or for screenshots and videos.
+
+HLAE's addon: [ReShade_advancedfx wiki](https://github.com/advancedfx/ReShade_advancedfx/wiki).
+
+- Gives ReShade HLAE's depth buffer (better than ReShade's guess) and runs the effects before CS2 draws the HUD, so text and the crosshair stay sharp. HLAE changelog: "Added better depth for ReShade and mirv_streams".
+- CS2 needs HLAE 2.182.0+, ReShade 6.4.1+ "with full add-on support", addon 1.4.1+.
+- Setup (wiki): the custom loader injects `AfxHookSource2.dll` first and ReShade's `dxgi.dll` second; MSAA and FSR off; ReShade's Generic Depth addon off; preprocessor `RESHADE_DEPTH_INPUT_IS_REVERSED 0`, `RESHADE_DEPTH_LINEARIZATION_FAR_PLANE 255`; a `ReShade.ini` may be needed beside `cs2.exe`. Known issue: ReShade can switch itself off for a moment when video settings change.
+- Loader: `-hookDllPath` may be given more than once; the first clears the list, each one appends, injected in order ([https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/hlae/Program.cs#L177-L193](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/hlae/Program.cs#L177-L193)). Sightline's `launch.rs` passes one today, so adding ReShade is a second `-hookDllPath`.
+- `mirv_reshade enabled 0|1`, `depthCompositeSmoke 0|1`, `forceFullResSmoke 0|1` ([https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/RenderSystemDX11Hooks.cpp#L6340](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/RenderSystemDX11Hooks.cpp#L6340)); warns when ReShade or the addon isn't loaded. No preset switching.
+- The effects are drawn into the game's render target before the UI ([L2545-L2581](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/AfxHookSource2/RenderSystemDX11Hooks.cpp#L2545-L2581); fallback before Present, L2908), so recordings should include them. Untested.
+- What it would mean for Sightline: in-game colour grading and real DOF, which CS2's cvars can't do (§23.8). Costs: the user installs ReShade and the addon themselves (Sightline never downloads them), a change to how CS2 is launched (an architectural change, owner to decide), MSAA and FSR off, and looks are built in ReShade's own overlay, not in Sightline. Open: picking a preset per shot (ReShade.ini's preset path, not checked), and whether takes record it. Grading after recording (F3, FFmpeg) needs none of this.
+
+### 23.11 World look in Sightline (F2, built 2026-12-02)
+
+What the World card sets per shot, from §23.8-§23.9. Code: `sightline_core::visuals` (`Sky`, `Exposure`), `sightline_hlae::render::look`, `sightline-app` `skies` and `ui::sky_options`/`exposure_options`.
+
+- **Sky** (`VisualSettings::sky`): Map's own (nothing sent), Off, or Swap to a material from CS2's `pak01_dir.vpk`.
+  - Off is `mirv_sky material materials/skybox/sky_black.vmat_c` (`BLACK_SKY`), because `r_drawskybox 0` changed nothing in a take (§23.8). The old `no_sky` field (never released) is gone; older files load without it.
+  - The list is every `materials/skybox/*.vmat_c` in `pak01_dir.vpk`, read at runtime on a background thread (`skies`, 31 on this install, the same as §23.9). Sightline ships none.
+  - A material only reaches the console if `sky_material_ok` passes: relative, ends in `.vmat_c`, no `..`, only `[A-Za-z0-9_-./]`.
+  - Undo per shot: `mirv_sky material default`.
+- **Tint and brightness** (`sky_tint`, `sky_brightness`): one `mirv_sky color R G B A`, sent when a tint is set or brightness is under 100%. No tint is 255 255 255; A = brightness × 255, rounded (A is brightness, §23.9). Not sent with the sky off. Undo `mirv_sky color default`.
+- **Cloud layers** (`sky_clouds`, default on): off sends `mirv_sky clouds draw 0`, undo `mirv_sky clouds draw 1`. Barely visible on de_inferno (§23.9), so it is listed as not checked in CS2 (`untested`). Cloud colour is left out.
+- **Fog**: unchanged, `fog_override 1`, `fog_enable 0` (§23.8).
+- **Exposure** (`Exposure::Auto`, or `Fixed(v)` with v in 0.1-4, default 1): fixed sets both `mat_tonemap_force_min` and `mat_tonemap_force_max` to v (§23.8: equal values pin exposure; 3 is brighter). They are option cvars, saved and put back by the script like the others. `CvarSet::value` became an `f64` for this; whole numbers still print as before.
+- Order in a shot: after the seek, like every look command, so a swap is never lost to `demo_gototick` (§23.9).
+- The map view can't show any of the sky settings (the export has no sky, §3), so the card names the chosen sky and says it shows only in the recording.
+- **Render check (2026-12-02):** one headless `--render-all` of four paths with the same fixed camera, 64 ticks each, on de_inferno (demo patch 14200, game 14201), 1280x720 at 60 fps.
+  - Paths: Plain; Night tinted (`sky_rain_night_01`, tint 255 120 60); No sky, no fog, fixed 3; Dust2 at 40% with clouds off.
+  - Every shot passed: 63/63 frames, pose against the preview 0, clock drift at most 0.006 ticks, the HLAE round trip identical. `cs2_video.txt` was put back afterwards.
+  - The last frames show each look.
+    - Night tinted: a dark, orange-brown night sky.
+    - Off: a black sky, with the buildings brighter under the fixed exposure.
+    - Dust2 dim: a plain, darker blue sky with no clouds.
+    - Plain: the map's own cloudy blue sky.
+  - Fog off can't be told apart from the fixed exposure on this view. Clouds off on a swapped sky is visible (Dust2 shows none), so `sky_clouds` could leave `untested`. That wasn't changed here.
+  - The takes came out as `video.mp4` although the test project set `image_type: Tga`. That is expected: `image_type` counts only with preset `afxClassic`, and the project set no preset, so HLAE's own default was kept (`RenderSettings::image_type`, §15).
+
+### 23.12 Crosshair drawn by Sightline (F1, built 2026-12-02)
+
+CS2 can't record a chosen crosshair on a POV (§23.8), so Sightline hides the game's and draws its own on the frames after CS2 closes. Code: `sightline_core::crosshair` (share code, `Crosshair::sprite`), `sightline_core::visuals` (`CrosshairChoice`), `sightline_hlae::ffmpeg::Retouch` (the pass it shares with the colour grade, §23.13), `sightline-app` `record` and `ui::crosshair_options`.
+
+- **Choice** (`VisualSettings::crosshair`): Player's own (default, nothing changes), None, or Drawn (a `Crosshair`). POV shots only; a camera path ignores it (it has no crosshair).
+  - None and Drawn hide CS2's crosshair: HUD mode Crosshair + kill feed records as Kill feed only, and Game HUD adds `crosshair 0` (`CROSSHAIR_CVAR`, an option cvar put back after the take). `crosshair 0` with the game HUD is listed as not checked in CS2.
+  - Saved crosshairs live in visual presets (the crosshair is part of `VisualSettings`); there is no separate crosshair list.
+- **Player's code from the demo:** `CCSPlayerController::m_szCrosshairCodes` (§23.3), the last non-empty value kept per player as `Player::crosshair`. Timeline cache format 5. The UI offers it as the starting point of a drawn crosshair ("Use the player's crosshair").
+- **Share codes:** read and written as in §23.2 (`Crosshair::from_code`, `code`). Only the cs2-v1 fields Sightline draws are edited in the builder (style, colour, length, gap, thickness, outline and its colour, dot, T); the rest round-trip unchanged.
+- **Drawing** (`Crosshair::sprite`): a straight-alpha RGBA picture with even sides, its centre on the frame's centre.
+  - Sizes are the code's raw values in pixels at its `screen_height` (at least 240), times frame height ÷ `screen_height`, rounded to whole pixels. This matches what `apply_crosshair_code` does to the cvars (§23.8: rescaled to 1080).
+  - Bars run from `BASE_GAP + gap` to that plus `length` on each side; T leaves out the top bar; the dot is a thickness-sized square. Thickness is at least 1 px; an odd thickness takes the extra row above and column left.
+  - Outline: the fill's rectangles grown by `OUTLINE_WIDTH` (Full) or half that, at least 1 px (Half), in the outline colour and alpha, under the fill.
+  - Drawn styles: Dynamic cross, Legacy, Static cross, Shot feedback (all at rest) and Dot only (`Style::drawn`). The circle, quad and square styles are refused with a checklist warning.
+  - **Checked against CS2 (2026-12-03):** three players' own crosshairs (static cross, thickness 2; gap 1 length 2 at 1080; gap 0 length 3 at 960; length 0 with dot and full outline at 960) were recorded on 1920x1080 POV takes, then the same codes from the demo drawn by Sightline on takes with CS2's crosshair hidden, same ticks. The centre 20x20 pixels matched exactly (TGA frames, the other differences were the background). So `BASE_GAP` 0 and `OUTLINE_WIDTH` 1 are right, sizes scale by frame height ÷ `screen_height` with rounding, and the bars, dot and outline sit where `sprite` puts them. Pinned by the test `matches_cs2s_own_crosshair`.
+  - **Still not checked** (`Crosshair::unchecked`, listed in the checklist's not checked in CS2): other styles, the half outline, T, and an odd thickness in pixels at 1080 (which side takes the extra row). The demo had none of these. Checking them needs a player who uses them, since CS2 records only the POV player's own crosshair (§23.8).
+  - Limits: no spread or recoil; it stays on while scoped and while dead or spectating is cut away (a POV shot ends at the death anyway).
+- **The FFmpeg pass** (`Retouch`, HLAE's FFmpeg, §15; its log is `ffmpeg-retouch.log` beside the take). The sprite is written next to the take as `crosshair.tga` (uncompressed 32-bit TGA, alpha straight).
+  - [`overlay`](https://ffmpeg.org/ffmpeg-filters.html#overlay-1) with `-filter_complex "[0:v][1:v]overlay=x=(W-w)/2:y=(H-h)/2:format=auto"`. `W`/`H` and `w`/`h` are the main and overlaid sizes; both are even, so the offsets are whole. The single-frame second input is repeated to the end (`eof_action` defaults to `repeat`). `format=auto` blends in the main input's own pixel format.
+  - **Image sequences** (TGA, BMP, or PNG before its conversion): `-start_number 0 -i <take>\%05d.<ext>` ([image2](https://ffmpeg.org/ffmpeg-formats.html#image2-1)), then `-fps_mode passthrough -pix_fmt bgr24` (one frame out per frame in, HLAE's own pixel format), and for TGA `-rle 0` (the [targa encoder](https://ffmpeg.org/ffmpeg-codecs.html)'s `rle` option defaults to on; HLAE writes uncompressed), `-start_number 0`, into `retouch.tmp\%05d.<ext>` (a video goes to `<name>.retouch.<ext>`). Only when FFmpeg succeeds and every frame is there do the new frames replace HLAE's.
+  - **Videos** (HLAE's FFmpeg presets): re-encoded into `<stem>.crosshair.<ext>` with the preset's own encoder arguments (`RenderFormat::encoder_args`, the table in §15: MP4 `libx264 yuv420p slow crf 22`, MP4 lossless `libx264rgb ultrafast crf 0`, AVI lossless `huffyuv`, ProRes `prores_ks profile 3 yuv422p10le`), then renamed over the original. MP4 at crf 22 loses a little more quality in the second encode; the lossless ones don't. A **custom** HLAE preset is refused (its arguments are unknown), with a checklist warning.
+  - **Order after CS2 closes:** crosshair, then TGA → PNG, then the frames → video, then the audio mux (§22.6). So the PNGs and the made video already carry it, and a re-encoded video has no audio track yet to lose.
+  - The report says "Crosshair: drawn on every frame" or "Crosshair not drawn: <reason>"; a failed pass leaves the take as CS2 recorded it (without a crosshair).
+  - Checked with HLAE's FFmpeg on synthetic TGA frames and a synthetic MP4 (`cargo test -p sightline-hlae -- --ignored`); not yet on a real take.
+- **Checklist:** a drawn crosshair without HLAE's FFmpeg is a problem ("HLAE's FFmpeg wasn't found (the chosen crosshair needs it)"); a custom preset or an undrawn style is a warning.
+- **Preview:** the Player view card draws the same `sprite` at 1080 lines (zoomed ×2), so the preview and the frames come from one function.
+
+### 23.13 Colour grade after recording (F3, built 2026-12-03)
+
+CS2 has no cvar that takes a user LUT (§23.6) and HLAE has none either (§22.8), so the grade is done by FFmpeg after CS2 closes, in the same pass that draws the crosshair (§23.12). Code: `sightline_core::grade` (`ColourGrade`, the `.cube` writer), `VisualSettings::grade`, `ShotLook::grade`, `sightline_hlae::ffmpeg::Retouch`, `sightline-app` `record` and `ui::grade_options`.
+
+- **Settings** (`ColourGrade`, part of `VisualSettings`, so presets, paths and POV shots carry it): brightness (−0.5 to 0.5, default 0), contrast (0 to 2, default 1), saturation (0 to 2, default 1) and an optional LUT file. All defaults = no grade, no FFmpeg run.
+- **Math**, on the recorded sRGB values as 0-1 (no linearisation, like most editors' basic sliders): contrast `v' = (v − 0.5)·c + 0.5`, then brightness `v' + b`, then saturation `Y + (v' − Y)·s` with `Y = 0.2126 r + 0.7152 g + 0.0722 b` (Rec. 709 luma weights), then clamped to 0-1 (`ColourGrade::apply`).
+- **Why a generated 3D LUT, not `eq`:** FFmpeg's [`eq`](https://ffmpeg.org/ffmpeg-filters.html#eq) works on planar YUV ([vf_eq.c](https://github.com/FFmpeg/FFmpeg/blob/release/9.0/libavfilter/vf_eq.c) lists only GRAY8 and planar YUV formats, lines 212-218), so HLAE's bgr24 frames would be converted to YUV and back, losing colour detail on lossless takes. The sliders are written instead as a 17³ Adobe `.cube` file (`CUBE_SIZE`; the sliders are affine before the clamp, so trilinear or tetrahedral interpolation reproduces them exactly at any size, and 17 leaves room for curved sliders later) (`ColourGrade::cube`) and applied with [`lut3d`](https://ffmpeg.org/ffmpeg-filters.html#lut3d-1), which works in RGB24/BGR24 directly.
+- **`lut3d` facts from the source** ([vf_lut3d.c, release/9.0](https://github.com/FFmpeg/FFmpeg/blob/release/9.0/libavfilter/vf_lut3d.c)):
+  - Options `file` and `interp` (nearest, trilinear, tetrahedral (default), pyramid, prism).
+  - The format is picked by the file's extension: `dat`, `3dl`, `cube`, `m3d`, `csp`. These are the LUT files Sightline accepts.
+  - `parse_cube` reads `LUT_3D_SIZE N`, `DOMAIN_MIN`/`DOMAIN_MAX` and `TITLE`, skips `#` comments and blank lines, and loops blue, green, red outermost to innermost, storing `lut[r·N² + g·N + b]`: **red changes fastest**, as in Adobe's Cube LUT spec. Sizes 2 to `MAX_LEVEL`.
+  - Pixel formats include RGB24, BGR24, RGBA, BGRA, so the frames stay in HLAE's format.
+  - `parse_cube` does not clamp the values it reads; the interpolated result is clipped on output.
+  - **8-bit output truncates:** the packed 8-bit path writes `av_clip_uint8(vec.r * 255)` ([lines 523-525](https://github.com/FFmpeg/FFmpeg/blob/release/9.0/libavfilter/vf_lut3d.c#L523-L525)), a float-to-int conversion that drops the fraction instead of rounding; the 16-bit and planar paths do the same with `av_clip_uintp2(vec * max, depth)` ([lines 365-367](https://github.com/FFmpeg/FFmpeg/blob/release/9.0/libavfilter/vf_lut3d.c#L365-L367)). An identity cube therefore darkens some values by one level. So `ColourGrade::cube` writes the **unclamped** slider values plus half an 8-bit step (0.5/255): `lut3d` clips them to 0-1 and its truncation then rounds, exact for HLAE's 8-bit frames. In a pipeline of more than 8 bits that bias is at most half an 8-bit step brighter. A user's own LUT gets FFmpeg's truncation as it is (up to one level darker), as it would in any FFmpeg pipeline.
+- **Filter graph** (FFmpeg runs with its working folder set to the take's folder, so the LUT names need no escaping for Windows paths in a filter graph): the user's LUT is copied next to the take as `grade-lut.<ext>` and the sliders written as `grade.cube`, then `[0:v]lut3d=file=grade-lut.<ext>,lut3d=file=grade.cube[g];[g][1:v]overlay=…` (the crosshair goes on after the grade, so its colour stays as chosen). Without a crosshair the graph ends at the grade; without a LUT or with neutral sliders that filter is left out. **Order:** the user's LUT first (a "look" or a conversion), then the sliders to fine-tune it.
+- **Frames and videos** are handled as in §23.12: an image sequence is rewritten into `retouch.tmp` and then replaces HLAE's frames; a video is re-encoded with its preset's arguments, and a custom preset is refused. Order after CS2 closes: grade and crosshair, TGA → PNG, frames → video, audio.
+- **Not "redo without re-recording" yet:** the plan said the grade could be redone without re-recording. As built, the graded frames replace CS2's, like the crosshair, so a new grade needs a new take. Keeping the ungraded frames (twice the disk) or grading only the made video would allow it; owner to decide.
+- **Checklist** (all warnings, since the take still records, ungraded): a grade without HLAE's FFmpeg; a LUT file that is missing or not one of the five extensions (`isn't a LUT`, the whole grade is skipped and the report says why); a custom video preset. Only paths and shots in the queue count. A bad LUT never stops the crosshair: the report lists the grade's error and the pass draws the crosshair alone.
+- Checked with HLAE's FFmpeg (n9.0.2) on synthetic TGA frames: a user LUT (a 2-point invert, half-step biased) then the sliders, every pixel within 1 level of `ColourGrade::apply` (before the half-step bias the error was 2-3 levels, which is how the truncation was found); then grade and crosshair together, the crosshair's colour exact over the graded background (`grades_with_hlaes_ffmpeg`, ignored by default).
+- **Render check in CS2 (2026-12-03):** one `--render-all` batch of four 33-frame POV shots of the same ticks: no grade, sliders only (brightness 0.05, contrast 1.2, saturation 0.6), a user LUT (a 5³ red↔blue swap) plus those sliders, and a LUT path that doesn't exist. The first three PASS and report "Colour grade: applied to every frame"; the last FAILs as designed ("Colour grade not applied: copying the LUT …") with its drawn crosshair still on every frame. Sightline's own `grade.cube` run by HLAE's FFmpeg on the ungraded take's frames is within 1 level of `ColourGrade::apply` (0.01% of values off by one); with the test LUT first, within 2 (0.1-0.3% off by one, from interpolating a 5³ LUT that has no half-step bias). The graded takes against the ungraded take graded in Python differ by 0.9 levels on average (max 14 and 25) on the last frame, the same as two ungraded takes of the same ticks differ (0.8, max 23): **CS2 doesn't record the same ticks pixel-identically twice**, so a grade can only be checked on the same take's frames. Outside the crosshair the overlay changes nothing (max 0).
+- **Leftovers in the frames folder:** the pass leaves `grade.cube`, `grade-lut.<ext>`, `crosshair.tga` and `ffmpeg-retouch.log` in `take\takeNNNN\` beside the frames. An editor importing the folder as a TGA sequence may pick up `crosshair.tga`. Not changed yet.
+
+## 24. Follow shots: a camera mounted on a player (checked 2026-12-03, research only)
+
+The owner asked for a third-person camera locked to a player: behind, in front, over a shoulder, or a chest "body cam". Sources at HLAE's pinned commit `d732556b`:
+
+- **Setting the view each frame.** `mirv.events.cViewRenderSetupView` takes a callback whose return value is the event's result ([events.d.ts L35](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/events.d.ts#L35): `Callback<EventType, ResultType> = (e: EventType) => ResultType`; `on` [L62](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/events.d.ts#L62)). For this event the result is `{ x?, y?, z?, rX?, rY?, rZ?, fov? }` or `undefined`, and "Unprovided members well remain at their original value" (sic) ([mirv.d.ts L36-50](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/mirv.d.ts#L36-L50)). So the render script can place the camera itself every frame, with no campath. The legacy `mirv.onCViewRenderSetupView` did the same by returning the view ([L551-569](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/mirv.d.ts#L551-L569)); it is deprecated since 2.190.0.
+- **Where the player is.** On a pawn: `getOrigin()` (x, y, z, since 2.163.0, [L627](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/mirv.d.ts#L627)), `getRenderEyeOrigin()` ([L633](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/mirv.d.ts#L633)) and `getRenderEyeAngles()` ([L639](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/mirv.d.ts#L639)). The POV probe found the in-eye view exactly on `getRenderEyeOrigin` (§22.11), so the render-eye values are the interpolated ones CS2 draws from. Whether `getOrigin()` is interpolated too is not known yet.
+- **Bones.** `getAttachment(name)` returns a position and a quaternion for a model attachment point, "e.g. player models (Pawns)", since 2.187.2 ([L701-704](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/misc/mirv-script/src/types/mirv.d.ts#L696-L704)). Names come from the model files (Source2Viewer). A chest mount could ride an attachment instead of the eyes. Which attachments CS2's agents have is not checked.
+- **No body-yaw getter.** The pawn API has no body angle; the demo has it (`m_angRotation`, §19.8). In the game the follow camera can use the eye yaw, smoothed, or an attachment's angles.
+- **Finding the pawn.** As for POV shots: the controller whose `getSteamId()` is the shot's, then `getPlayerPawnHandle()` (§22.12).
+- **Not known yet (needs a CS2 probe):** whether a returned view works while the spectator is in free mode with no campath (path shots record that way today, with players drawn); whether the followed player's own body is drawn, and whether a chest camera sees the inside of it; how much `getRenderEyeAngles` jitters frame to frame.

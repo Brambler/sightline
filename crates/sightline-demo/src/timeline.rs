@@ -58,6 +58,9 @@ pub struct DemoInfo {
 pub struct Player {
     pub name: String,
     pub steamid: Option<u64>,
+    /// The player's crosshair share code (`CS…`) as the controller last
+    /// networked it (`m_szCrosshairCodes`, research §23.8), if any.
+    pub crosshair: Option<String>,
 }
 
 /// One player at one recorded tick.
@@ -82,6 +85,21 @@ pub struct PlayerSample {
     pub crouched: bool,
     /// Off the ground (`FL_ONGROUND` clear): jumping or falling.
     pub airborne: bool,
+    /// Eyes above the feet, Source units: the pawn's
+    /// `m_vecViewOffset.m_vecZ` (research §22.10). About 64 standing and 46
+    /// crouched, in between while crouching; [`eye_height_guess`] when the
+    /// demo lacks it.
+    pub eye_height: f32,
+}
+
+/// Standing and crouched eye heights the demo's `m_vecViewOffset.m_vecZ`
+/// settles at (research §22.10).
+pub const STANDING_EYE: f32 = 64.0;
+pub const CROUCHED_EYE: f32 = 46.0;
+
+/// Eye height for a sample the demo gave no view offset for.
+pub fn eye_height_guess(crouched: bool) -> f32 {
+    if crouched { CROUCHED_EYE } else { STANDING_EYE }
 }
 
 /// [`PlayerSample::agent`] when the demo doesn't say. CS2 itself uses 65535
@@ -108,6 +126,16 @@ pub struct PlayerPose {
     /// Horizontal velocity, Source units per second (X, Y), averaged over
     /// [`VELOCITY_WINDOW`] ticks either side.
     pub velocity: [f64; 2],
+    /// Eyes above the feet, Source units ([`PlayerSample::eye_height`]).
+    pub eye_height: f64,
+}
+
+impl PlayerPose {
+    /// Where the player's eyes are, Source units: the feet raised by
+    /// [`Self::eye_height`].
+    pub fn eye(&self) -> [f64; 3] {
+        [self.pos[0], self.pos[1], self.pos[2] + self.eye_height]
+    }
 }
 
 /// Ticks either side of the playhead that [`PlayerPose::velocity`] averages
@@ -240,6 +268,21 @@ pub(crate) struct Frame {
 /// Players further apart than this between two recorded ticks teleported
 /// (respawn, round reset); snap instead of sliding across the map.
 const TELEPORT_UNITS: f32 = 256.0;
+
+/// One life of a player ([`Timeline::life_at`]), in demo ticks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Life {
+    /// First recorded tick they are alive.
+    pub start: i32,
+    /// Last tick a POV of them can show: the tick before their death, or
+    /// the last recorded tick they are alive when the demo has no kill for
+    /// it (round end, disconnect, end of the recording).
+    pub end: i32,
+    /// The tick of the kill that ends this life.
+    pub death: Option<i32>,
+    /// Their team at `tick` (the shot bar's colour).
+    pub team: Team,
+}
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Timeline {
@@ -442,6 +485,50 @@ impl Timeline {
         }
     }
 
+    /// The life of `player` that `tick` falls in, or `None` when they are
+    /// dead, absent or unrecorded at `tick` (the frame at or before it).
+    /// Walks the recorded frames either side, so it costs one binary search
+    /// per frame of that life.
+    pub fn life_at(&self, player: u16, tick: Tick) -> Option<Life> {
+        let sample = |i: usize| {
+            let s = self.frame_samples(i);
+            s.binary_search_by_key(&player, |s| s.player)
+                .ok()
+                .map(|k| &s[k])
+        };
+        let alive = |i: usize| sample(i).is_some_and(|s| s.alive);
+        let i = self
+            .frames
+            .partition_point(|f| f64::from(f.tick) <= tick.0)
+            .checked_sub(1)?;
+        let team = sample(i).filter(|s| s.alive)?.team;
+        let mut first = i;
+        while first > 0 && alive(first - 1) {
+            first -= 1;
+        }
+        let mut last = i;
+        while last + 1 < self.frames.len() && alive(last + 1) {
+            last += 1;
+        }
+        let start = self.frames[first].tick;
+        let last_alive = self.frames[last].tick;
+        // The kill that ends this life: the first one of `player` after the
+        // life starts and no later than the first frame they're dead in.
+        let dead_by = self.frames.get(last + 1).map_or(i32::MAX, |f| f.tick);
+        let from = self.kills.partition_point(|k| k.tick <= start);
+        let death = self.kills[from..]
+            .iter()
+            .take_while(|k| k.tick <= dead_by)
+            .find(|k| k.victim == Some(player))
+            .map(|k| k.tick);
+        Some(Life {
+            start,
+            end: death.map_or(last_alive, |d| (d - 1).max(start)),
+            death,
+            team,
+        })
+    }
+
     /// Fill in a pose's [`PlayerPose::travelled`] (interpolated between the
     /// samples either side) and [`PlayerPose::velocity`].
     fn moving(&self, mut p: PlayerPose, ra: f32, rb: f32, f: f64, t: f64) -> PlayerPose {
@@ -552,6 +639,7 @@ fn pose(a: &PlayerSample, b: &PlayerSample, f: f64) -> PlayerPose {
         agent: near.agent,
         crouched: near.crouched,
         airborne: near.airborne,
+        eye_height: f64::from(a.eye_height) + f64::from(b.eye_height - a.eye_height) * f,
         travelled: 0.0,
         velocity: [0.0; 2],
     }
@@ -573,6 +661,7 @@ mod tests {
             agent: NO_AGENT,
             crouched: false,
             airborne: false,
+            eye_height: STANDING_EYE,
         }
     }
 
@@ -581,6 +670,7 @@ mod tests {
             .map(|i| Player {
                 name: format!("p{i}"),
                 steamid: None,
+                crosshair: None,
             })
             .collect()
     }
@@ -806,5 +896,48 @@ mod tests {
         let tl = timeline(rows);
         assert_eq!(at(&tl, 3.0)[0].velocity, [0.0; 2]);
         assert_eq!(at(&tl, 10.0)[0].velocity, [0.0; 2]);
+    }
+
+    fn kill(tick: i32, victim: u16) -> KillEvent {
+        KillEvent {
+            tick,
+            attacker: Some(0),
+            victim: Some(victim),
+            attacker_team: Team::T,
+            victim_team: Team::Ct,
+            weapon: "ak47".into(),
+            headshot: false,
+        }
+    }
+
+    #[test]
+    fn life_spans_alive_frames_and_ends_before_the_kill() {
+        // Player 1: alive 10..=40, killed at 42 (dead from frame 50), alive
+        // again 60..=70 with no kill (round ended). Player 0 always alive.
+        let mut rows = Vec::new();
+        for t in (10..=70).step_by(10) {
+            rows.push((t, s(0, 0.0, 0.0, true)));
+            rows.push((t, s(1, 0.0, 0.0, t != 50)));
+        }
+        let tl = timeline(rows).with_kills(vec![kill(42, 1), kill(65, 0)]);
+        let life = tl.life_at(1, Tick::new(25.0)).unwrap();
+        assert_eq!(
+            life,
+            Life {
+                start: 10,
+                end: 41,
+                death: Some(42),
+                team: Team::T,
+            }
+        );
+        assert_eq!(tl.life_at(1, Tick::new(55.0)), None, "dead");
+        assert_eq!(tl.life_at(1, Tick::new(5.0)), None, "before the demo");
+        let later = tl.life_at(1, Tick::new(60.0)).unwrap();
+        assert_eq!((later.start, later.end, later.death), (60, 70, None));
+        // Another player's kill doesn't end this life; a kill inside the
+        // recorded life does, even with alive samples after it.
+        let p0 = tl.life_at(0, Tick::new(10.0)).unwrap();
+        assert_eq!((p0.start, p0.end, p0.death), (10, 64, Some(65)));
+        assert_eq!(tl.life_at(9, Tick::new(10.0)), None, "unknown player");
     }
 }

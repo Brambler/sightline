@@ -30,7 +30,8 @@ use crate::timeline::{
 const MAGIC: &[u8; 4] = b"SLTL";
 /// 2: the demo's patch version and the kill feed (Phase 4).
 /// 3: body yaw, agent, crouched and airborne per sample (Phase 8).
-const FORMAT_VERSION: u32 = 3;
+/// 4: eye height per sample (POV preview, research §22.10).
+const FORMAT_VERSION: u32 = 5;
 const EXTENSION: &str = "sltimeline";
 
 /// `%LOCALAPPDATA%\Sightline\cache` on Windows, `$XDG_CACHE_HOME/sightline`
@@ -177,6 +178,7 @@ fn encode(w: &mut Writer, tl: &Timeline) {
     for p in &tl.players {
         w.str(&p.name);
         w.opt_u64(p.steamid);
+        w.str(p.crosshair.as_deref().unwrap_or(""));
     }
     w.len(tl.frames.len());
     for f in &tl.frames {
@@ -194,6 +196,7 @@ fn encode(w: &mut Writer, tl: &Timeline) {
         w.f32(s.body_yaw);
         w.u16(s.agent);
         w.u8(u8::from(s.crouched) | u8::from(s.airborne) << 1);
+        w.f32(s.eye_height);
     }
     w.len(tl.grenades.len());
     for g in &tl.grenades {
@@ -249,6 +252,7 @@ fn decode(r: &mut Reader) -> Result<Timeline> {
         Ok(Player {
             name: r.str()?,
             steamid: r.opt_u64()?,
+            crosshair: Some(r.str()?).filter(|c| !c.is_empty()),
         })
     })?;
     let frames = r.list(|r| {
@@ -269,10 +273,12 @@ fn decode(r: &mut Reader) -> Result<Timeline> {
             agent: r.u16()?,
             crouched: false,
             airborne: false,
+            eye_height: 0.0,
         };
         let flags = r.u8()?;
         s.crouched = flags & 1 != 0;
         s.airborne = flags & 2 != 0;
+        s.eye_height = r.f32()?;
         Ok(s)
     })?;
     let grenades = r.list(|r| {
@@ -518,6 +524,7 @@ mod tests {
             agent: 5036,
             crouched: true,
             airborne: player == 1,
+            eye_height: 50.25,
         };
         Timeline::new(
             DemoInfo {
@@ -529,10 +536,12 @@ mod tests {
                 Player {
                     name: "a".into(),
                     steamid: Some(7),
+                    crosshair: Some(format!("CS{}", "A".repeat(44))),
                 },
                 Player {
                     name: "bot ü".into(),
                     steamid: None,
+                    crosshair: None,
                 },
             ],
             vec![(5, s(0, 1.0)), (5, s(1, 2.0)), (9, s(0, 4.0))],

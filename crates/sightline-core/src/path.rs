@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::interp::{DoubleChannel, DoubleInterp, QuatChannel, QuatInterp};
 use crate::quat::{QEulerAngles, Quaternion};
 use crate::time::{Tick, TickRate};
+use crate::visuals::Visuals;
 
 /// HLAE's default FOV for a key (`CamPathValue` default).
 pub const DEFAULT_FOV: f64 = 90.0;
@@ -71,6 +72,13 @@ pub struct CameraPath {
     pub rotation_interp: QuatInterp,
     pub fov_interp: DoubleInterp,
     pub hold: bool,
+    /// What the render shows; `None` = the project's render settings.
+    #[serde(default)]
+    pub visuals: Option<Visuals>,
+    /// Unticked in the Render queue (left out of "Render queued"). Older
+    /// files have no field: everything is queued.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub left_out: bool,
 }
 
 impl CameraPath {
@@ -82,6 +90,8 @@ impl CameraPath {
             rotation_interp: QuatInterp::default(),
             fov_interp: DoubleInterp::default(),
             hold: false,
+            visuals: None,
+            left_out: false,
         }
     }
 

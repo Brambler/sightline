@@ -16,6 +16,7 @@ use bevy::prelude::*;
 use sightline_core::coords;
 use sightline_demo::{EffectKind, GrenadeKind, GrenadeTrack, PlayerPose, RoundSpan, Team};
 
+use crate::camera::PathView;
 use crate::config::{Config, find_map, map_asset_path};
 use crate::demo::{AppConfig, DemoTimeline};
 use crate::playback::Playback;
@@ -51,8 +52,6 @@ impl Plugin for ScenePlugin {
 /// Approximate player hull: 72 units tall, 16 units radius.
 const HULL_HEIGHT: f64 = 72.0;
 const HULL_RADIUS: f64 = 16.0;
-/// Approximate standing eye height.
-const EYE_HEIGHT: f64 = 64.0;
 const VIEW_ARROW: f64 = 48.0;
 /// Approximate on-screen sizes for grenade effects (visual only).
 const GRENADE_RADIUS: f64 = 6.0;
@@ -305,10 +304,13 @@ pub(crate) fn team_material(assets: &Assets3d, team: Team) -> Handle<StandardMat
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn update_players(
     demo: Res<DemoTimeline>,
     playback: Res<Playback>,
     assets: Res<Assets3d>,
+    view: Res<PathView>,
+    preview: Option<Res<crate::key_preview::KeyPreview>>,
     mut poses: Local<Vec<PlayerPose>>,
     mut bodies: Query<(
         &PlayerBody,
@@ -319,8 +321,11 @@ pub(crate) fn update_players(
     mut gizmos: Gizmos,
 ) {
     demo.0.players_at(playback.tick, &mut poses);
+    let hidden = view.hidden_player(preview.map(|p| p.eyes).unwrap_or_default());
     for (body, mut transform, mut vis, mut mat) in &mut bodies {
-        let pose = poses.iter().find(|p| p.player == body.0 && p.alive);
+        let pose = poses
+            .iter()
+            .find(|p| p.player == body.0 && p.alive && Some(p.player) != hidden);
         let Some(pose) = pose else {
             *vis = Visibility::Hidden;
             continue;
@@ -332,7 +337,7 @@ pub(crate) fn update_players(
         if mat.0 != want {
             mat.0 = want;
         }
-        let eye = [x, y, z + EYE_HEIGHT];
+        let eye = pose.eye();
         let f = coords::source_forward(pose.angles);
         let tip = [
             eye[0] + f[0] * VIEW_ARROW,

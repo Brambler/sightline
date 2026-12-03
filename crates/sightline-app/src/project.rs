@@ -1,11 +1,11 @@
 //! Project files (`.sightline`) and the edit history.
 //!
 //! A project is Sightline's own file, written as RON. HLAE never reads it;
-//! Phase 3 exports campaths for HLAE separately. Version 2 looks like this:
+//! Phase 3 exports campaths for HLAE separately. Version 3 looks like this:
 //!
 //! ```ron
 //! (
-//!     version: 2,
+//!     version: 3,
 //!     demo: Some("D:/demos/match.dem"),
 //!     map: Some("D:/sightline-maps/de_inferno.glb"),
 //!     paths: [
@@ -19,6 +19,17 @@
 //!             rotation_interp: SCubic,
 //!             fov_interp: Cubic,
 //!             hold: false,
+//!         ),
+//!     ],
+//!     shots: [
+//!         (
+//!             name: "POV 1",
+//!             player: 76561197960287930,
+//!             start: 12000.0,
+//!             end: 12320.0,
+//!             fps: None,
+//!             fov: Some(90.0),
+//!             audio: None,
 //!         ),
 //!     ],
 //!     render: (
@@ -35,6 +46,7 @@
 //!         path_camera: false,
 //!         path: 0,
 //!         key: None,
+//!         shot: None,
 //!     )),
 //! )
 //! ```
@@ -51,9 +63,18 @@
 //!   active path and selected key). It is optional and every field defaults,
 //!   so version 1 files open unchanged. View changes alone don't mark the
 //!   project unsaved; they are saved with the next Save.
+//! - Version 3 (POV shots, plan of 2026-12-02) adds `shots`
+//!   ([`sightline_core::PovShot`]): a player's first-person view between
+//!   two ticks, the player named by SteamID64, so a project with shots holds
+//!   personal data and stays local like the demo. `view.shot` is the selected
+//!   shot. Both default, so version 1 and 2 files open unchanged.
+//! - The render queue's ticks (UI-5b) are `left_out: true` on a path or a
+//!   shot the Render workspace leaves out. Ticked is the default, so the
+//!   field is written only when it is `true` and older files open with
+//!   everything ticked. It needs no new version.
 //!
 //! Undo/redo is snapshot based: [`History`] keeps whole copies of the camera
-//! paths (render settings are not undone; they are a handful of fields). They are small (a few hundred keys at most), so copying is cheaper
+//! paths and POV shots (render settings are not undone; they are a handful of fields). They are small (a few hundred keys at most), so copying is cheaper
 //! than getting a command log right.
 
 use std::path::{Path, PathBuf};
@@ -61,14 +82,14 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
-use sightline_core::CameraPath;
+use sightline_core::{CameraPath, PovShot};
 use sightline_hlae::render::RenderSettings;
 
 /// File extension for project files.
 pub const EXTENSION: &str = "sightline";
 /// The project format this build writes. Older versions are read; newer ones
 /// are refused.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 /// Undo steps kept.
 pub const HISTORY_LIMIT: usize = 200;
 
@@ -82,6 +103,9 @@ pub struct ProjectFile {
     pub map: Option<PathBuf>,
     #[serde(default)]
     pub paths: Vec<CameraPath>,
+    /// Version 3: POV shots.
+    #[serde(default)]
+    pub shots: Vec<PovShot>,
     #[serde(default)]
     pub render: RenderSettings,
     /// Version 2: the view when the project was saved.
@@ -102,6 +126,8 @@ pub struct ViewState {
     pub path: usize,
     /// Selected key on the active path.
     pub key: Option<usize>,
+    /// Version 3: selected POV shot.
+    pub shot: Option<usize>,
 }
 
 /// The free camera's pose and settings: Source units and degrees.
@@ -126,6 +152,7 @@ impl ProjectFile {
             demo,
             map,
             paths,
+            shots: Vec::new(),
             render: RenderSettings::default(),
             view: None,
         }
@@ -150,6 +177,9 @@ impl ProjectFile {
         let mut p: Self = ron::from_str(text)?;
         for path in &mut p.paths {
             path.normalize();
+        }
+        for shot in &mut p.shots {
+            shot.normalize();
         }
         p.version = FORMAT_VERSION;
         Ok(p)
@@ -191,11 +221,38 @@ pub fn with_extension(path: &Path) -> PathBuf {
     }
 }
 
-/// What the user is editing: the camera paths and how to render them.
+/// What the user is editing: the camera paths, the POV shots and how to
+/// render them.
 #[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct Document {
     pub paths: Vec<CameraPath>,
+    pub shots: Vec<PovShot>,
     pub render: RenderSettings,
+}
+
+/// The part of a [`Document`] that undo and redo step through.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Edits {
+    paths: Vec<CameraPath>,
+    shots: Vec<PovShot>,
+}
+
+impl Edits {
+    fn of(doc: &Document) -> Self {
+        Self {
+            paths: doc.paths.clone(),
+            shots: doc.shots.clone(),
+        }
+    }
+
+    fn matches(&self, doc: &Document) -> bool {
+        self.paths == doc.paths && self.shots == doc.shots
+    }
+
+    fn apply(&self, doc: &mut Document) {
+        doc.paths.clone_from(&self.paths);
+        doc.shots.clone_from(&self.shots);
+    }
 }
 
 /// Snapshot undo/redo over [`Document`].
@@ -206,9 +263,9 @@ pub struct Document {
 /// frame.
 #[derive(Resource, Debug, Default)]
 pub struct History {
-    undo: Vec<Vec<CameraPath>>,
-    redo: Vec<Vec<CameraPath>>,
-    committed: Vec<CameraPath>,
+    undo: Vec<Edits>,
+    redo: Vec<Edits>,
+    committed: Edits,
 }
 
 impl History {
@@ -216,16 +273,16 @@ impl History {
     pub fn reset(&mut self, doc: &Document) {
         self.undo.clear();
         self.redo.clear();
-        self.committed = doc.paths.clone();
+        self.committed = Edits::of(doc);
     }
 
     /// Record the document as a new step if it changed. Returns whether it
     /// did.
     pub fn commit(&mut self, doc: &Document) -> bool {
-        if doc.paths == self.committed {
+        if self.committed.matches(doc) {
             return false;
         }
-        let prev = std::mem::replace(&mut self.committed, doc.paths.clone());
+        let prev = std::mem::replace(&mut self.committed, Edits::of(doc));
         self.undo.push(prev);
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
@@ -243,14 +300,14 @@ impl History {
         };
         let cur = std::mem::replace(&mut self.committed, prev);
         self.redo.push(cur);
-        doc.paths = self.committed.clone();
+        self.committed.apply(doc);
         true
     }
 
     /// Step forward again. Does nothing while an edit is in progress, since
     /// committing it would clear the redo steps anyway.
     pub fn redo(&mut self, doc: &mut Document) -> bool {
-        if doc.paths != self.committed {
+        if !self.committed.matches(doc) {
             return false;
         }
         let Some(next) = self.redo.pop() else {
@@ -258,16 +315,16 @@ impl History {
         };
         let cur = std::mem::replace(&mut self.committed, next);
         self.undo.push(cur);
-        doc.paths = self.committed.clone();
+        self.committed.apply(doc);
         true
     }
 
     pub fn can_undo(&self, doc: &Document) -> bool {
-        !self.undo.is_empty() || doc.paths != self.committed
+        !self.undo.is_empty() || !self.committed.matches(doc)
     }
 
     pub fn can_redo(&self, doc: &Document) -> bool {
-        !self.redo.is_empty() && doc.paths == self.committed
+        !self.redo.is_empty() && self.committed.matches(doc)
     }
 }
 
@@ -301,6 +358,13 @@ mod tests {
             Some(PathBuf::from("D:/maps/de_x.glb")),
             vec![a, b],
         );
+        p.shots = vec![PovShot::new(
+            "POV 1",
+            76_561_197_960_287_930,
+            Tick::new(120.0),
+            Tick::new(440.0),
+        )];
+        p.shots[0].fov = Some(100.0);
         p.render.fps = 30.0;
         p.render.commands = vec!["cl_drawhud 0".into()];
         p.view = Some(ViewState {
@@ -315,6 +379,7 @@ mod tests {
             path_camera: true,
             path: 1,
             key: Some(0),
+            shot: Some(0),
         });
         p
     }
@@ -365,8 +430,45 @@ mod tests {
     }
 
     #[test]
+    fn version_2_files_open_without_shots() {
+        let p =
+            ProjectFile::from_ron("(version: 2, paths: [], view: Some((key: Some(1))))").unwrap();
+        assert!(p.shots.is_empty());
+        assert_eq!(p.view.unwrap().shot, None);
+        // A hand-edited shot is put in order on load.
+        let p = ProjectFile::from_ron(
+            "(version: 3, shots: [(name: \"S\", player: 7, start: 90.4, end: 10.0)])",
+        )
+        .unwrap();
+        let s = &p.shots[0];
+        assert_eq!(
+            (s.start, s.end, s.fps, s.audio),
+            (Tick::new(10.0), Tick::new(90.0), None, None)
+        );
+    }
+
+    #[test]
+    fn undo_steps_through_shots() {
+        let mut h = History::default();
+        let mut doc = doc_with(&[1.0]);
+        h.reset(&doc);
+        doc.shots
+            .push(PovShot::new("S", 7, Tick::new(0.0), Tick::new(64.0)));
+        assert!(h.commit(&doc));
+        doc.shots[0].end = Tick::new(32.0);
+        h.commit(&doc);
+        assert!(h.undo(&mut doc));
+        assert_eq!(doc.shots[0].end, Tick::new(64.0));
+        assert!(h.undo(&mut doc));
+        assert!(doc.shots.is_empty());
+        assert_eq!(doc.paths, doc_with(&[1.0]).paths, "paths untouched");
+        assert!(h.redo(&mut doc));
+        assert_eq!(doc.shots.len(), 1);
+    }
+
+    #[test]
     fn newer_version_is_refused() {
-        let err = ProjectFile::from_ron("(version: 3, paths: \"anything\")").unwrap_err();
+        let err = ProjectFile::from_ron("(version: 4, paths: \"anything\")").unwrap_err();
         assert!(format!("{err:#}").contains("newer"), "{err:#}");
         assert!(ProjectFile::from_ron("(demo: None)").is_err());
     }
@@ -383,6 +485,7 @@ mod tests {
         assert_eq!(back.demo, Some(dir.join("demos/match.dem")));
         assert_eq!(back.map, p.map); // already absolute
         assert_eq!(back.paths, p.paths);
+        assert_eq!(back.shots, p.shots);
         assert_eq!(back.render, p.render);
         assert!(!dir.join("shot.sightline.tmp").exists());
         std::fs::remove_dir_all(&dir).unwrap();
