@@ -244,6 +244,10 @@ request (`.github/workflows/ci.yml`). Pushing a version tag such as `v0.1.2`
 builds the MSI and publishes the release (`.github/workflows/release.yml`). The
 tag has to match the version in `crates/sightline-app/Cargo.toml`.
 
+Want to help? Bug reports, ideas and pull requests are welcome; see
+[`CONTRIBUTING.md`](CONTRIBUTING.md). Report security problems privately
+([`SECURITY.md`](SECURITY.md)).
+
 ## License
 
 MIT, see [`LICENSE`](LICENSE). The bundled Inter font is under the SIL Open

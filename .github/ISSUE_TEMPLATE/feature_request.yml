@@ -1,0 +1,48 @@
+name: Feature request
+description: An idea for something Sightline could do.
+labels: ["enhancement", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Describe the shot or workflow you're after, not only the button you'd add.
+        It makes it much easier to find something that fits.
+
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: The shot, edit or workflow, and what gets in the way today.
+    validations:
+      required: true
+
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would help?
+      description: How you imagine it working. Sketches and mock-ups welcome.
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: How do you do it now?
+      description: Workarounds, or how other tools handle it.
+
+  - type: dropdown
+    id: contribute
+    attributes:
+      label: Would you like to build it?
+      options:
+        - No, just the idea
+        - Maybe, with some pointers
+        - Yes, I'd like to open a pull request
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and this isn't a duplicate.
+          required: true

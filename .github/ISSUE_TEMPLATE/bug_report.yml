@@ -1,0 +1,104 @@
+name: Bug report
+description: Something in Sightline doesn't work as it should.
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting this.
+
+        **Privacy first:** never attach `.dem` files, and crop or blur player names,
+        SteamIDs and demo file names in screenshots. Check pasted logs and paths for
+        your Windows user name. Never attach Valve game files (maps, textures, models).
+
+  - type: input
+    id: version
+    attributes:
+      label: Sightline version
+      description: Help > About Sightline. If you built it yourself, the commit.
+      placeholder: "0.1.2"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Loading a demo or the timeline
+        - Map, textures or player models
+        - Camera paths and keyframes
+        - POV shots
+        - Rendering in CS2 / HLAE
+        - Look, crosshair or colour grade (FFmpeg)
+        - Installer or HLAE setup
+        - Interface or settings
+        - Something else
+    validations:
+      required: true
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a demo on de_mirage
+        2. Add three keys
+        3. Click Render…
+    validations:
+      required: true
+
+  - type: textarea
+    id: demo
+    attributes:
+      label: About the demo (no file, please)
+      description: Map, roughly how long it is, and whether it's from the current CS2 patch.
+      placeholder: "de_inferno, about 40 minutes, current patch"
+
+  - type: textarea
+    id: render-report
+    attributes:
+      label: Render check report or error text
+      description: |
+        For render problems, the report Sightline showed (Render > Past renders), and
+        whether it was a camera path or a POV shot. For crashes, any error text. If you
+        ran Sightline from a terminal, paste the end of its output.
+      render: text
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: "Windows 11 24H2"
+    validations:
+      required: true
+
+  - type: input
+    id: hlae
+    attributes:
+      label: HLAE version (if rendering)
+      placeholder: "2.190.0"
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else
+      description: Screenshots (cropped), GPU, how often it happens.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checks
+      options:
+        - label: I searched existing issues and this isn't a duplicate.
+          required: true
+        - label: I removed player names, SteamIDs and demo file names from what I attached.
+          required: true

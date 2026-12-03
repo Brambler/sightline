@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security problem
+    url: https://github.com/Brambler/sightline/security/advisories/new
+    about: Please report security problems privately, not as a public issue.
+  - name: Contributing guide
+    url: https://github.com/Brambler/sightline/blob/main/CONTRIBUTING.md
+    about: How to report bugs, suggest features and send pull requests.
