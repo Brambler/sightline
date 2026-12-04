@@ -69,6 +69,7 @@ Expect rough edges anyway.
   Or just export the campath and record it yourself.
 - **HLAE, handled.** Sightline finds HLAE, Steam and CS2, and installs or
   updates HLAE after checking the download's SHA-256 and OpenPGP signature.
+  It also tells you when a new Sightline is out and installs it for you.
 
 ## What you need
 
@@ -137,9 +138,10 @@ the command line.
   by it.
 - **Rendered frames show what CS2 shows.** The default looks hide names, but
   check your frames before you publish them.
-- **Nothing is uploaded.** The only network traffic is to HLAE's GitHub
-  releases. Sightline checks the latest version, and downloads it only when you
-  click Install or Update.
+- **Nothing is uploaded.** The only network traffic is to GitHub releases,
+  HLAE's and Sightline's own. At startup Sightline checks for a newer version of
+  itself at most once a day (Settings > Interface turns it off). It downloads an
+  installer, HLAE's or its own, only when you click Install or Update.
 - **No Valve files or demos** are ever part of this repository.
 
 ## Contributing

@@ -17,6 +17,11 @@
 //!   or the Map tab; Phase 7).
 //! - `onboarding_done`: the getting-started tour was finished, skipped or
 //!   turned down, so the start screen stops offering it (`onboarding`).
+//! - `check_for_updates` (Settings > Interface, default on): ask GitHub for
+//!   Sightline's latest release at startup, at most once a day
+//!   (`last_update_check`, Unix seconds). `skipped_version` is a release the
+//!   user chose to skip; `installing_update` is the version handed to the
+//!   installer, checked on the next start (`app_update`).
 //! - `paths`: install and folder paths set in Settings > Paths. The command
 //!   line and `sightline.local.ron` win over them.
 //! - `keys`: the actions rebound or unbound in Settings > Keys, each with
@@ -42,6 +47,10 @@
 //!     reduce_motion: false,
 //!     map_textures: true,
 //!     onboarding_done: false,
+//!     check_for_updates: true,
+//!     last_update_check: 1764500000,
+//!     skipped_version: None,
+//!     installing_update: None,
 //!     paths: (hlae_dir: Some("D:\\HLAE")),
 //!     keys: Some((actions: [(Redo, []), (Save, [(key: "F5")])])),
 //! )
@@ -94,6 +103,16 @@ pub struct UserSettings {
     /// The getting-started tour was taken or turned down (`onboarding`):
     /// the start screen stops offering it.
     pub onboarding_done: bool,
+    /// Ask GitHub for Sightline's latest release at startup (`app_update`).
+    pub check_for_updates: bool,
+    /// When the startup check last asked GitHub (Unix seconds; 0 = never).
+    pub last_update_check: u64,
+    /// A release the user chose to skip: the startup check stays quiet
+    /// about it (Help > Check for updates still shows it).
+    pub skipped_version: Option<String>,
+    /// The version handed to the installer before Sightline closed; the
+    /// next start says whether it installed, then clears it.
+    pub installing_update: Option<String>,
     pub paths: UserPaths,
     pub keys: Option<crate::bindings::KeyOverrides>,
 }
@@ -113,6 +132,10 @@ impl Default for UserSettings {
             reduce_motion: false,
             map_textures: true,
             onboarding_done: false,
+            check_for_updates: true,
+            last_update_check: 0,
+            skipped_version: None,
+            installing_update: None,
             paths: UserPaths::default(),
             keys: None,
         }
@@ -476,6 +499,9 @@ mod tests {
         assert!(!s.reduce_motion, "animations stay on for older files");
         assert!(s.map_textures);
         assert!(!s.onboarding_done, "older files are offered the tour once");
+        assert!(s.check_for_updates, "older files check for updates");
+        assert_eq!(s.last_update_check, 0);
+        assert!(s.skipped_version.is_none() && s.installing_update.is_none());
         assert!(s.recent.is_empty() && s.demo_folders.is_empty() && s.keys.is_none());
         assert_eq!(s.paths, UserPaths::default());
     }

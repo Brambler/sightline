@@ -1,6 +1,6 @@
 [package]
 name = "sightline-app"
-version = "0.1.2"
+version = "0.1.3"
 description = "Sightline desktop app (Bevy + bevy_egui)."
 edition.workspace = true
 rust-version.workspace = true

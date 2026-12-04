@@ -192,6 +192,7 @@ fn request_frames(
         Res<DemoScan>,
         Res<PipelinesReady>,
     ),
+    app_update: Res<crate::app_update::AppUpdate>,
     (dialogs, model_textures, mut egui_ctx): (
         Res<FileDialogs>,
         Res<crate::model_textures::ModelTextures>,
@@ -217,6 +218,7 @@ fn request_frames(
             || textures.state == TextureState::Reading
             || model_textures.is_reading()
             || hlae.is_working()
+            || app_update.is_working()
             || scan.is_running()
             || !pipelines.0,
         slow,

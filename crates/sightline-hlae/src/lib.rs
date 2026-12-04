@@ -15,6 +15,8 @@
 //! - [`patch`]: the installed game's patch against a demo's (warn only).
 //! - [`pgp`]: the OpenPGP subset that checks HLAE_Setup.exe's detached
 //!   signature against HLAE's pinned key (research §20.3).
+//! - [`self_update`]: checking, downloading and installing Sightline's own
+//!   releases (research §20.7).
 //! - [`script`]: the mirv-script that plays the demo, records each shot and
 //!   saves receipts.
 //! - [`render`]: render settings, preparing a batch folder and checking the
@@ -33,6 +35,7 @@ pub mod patch;
 pub mod pgp;
 pub mod render;
 pub mod script;
+pub mod self_update;
 pub mod update;
 
 pub use cmdline::{

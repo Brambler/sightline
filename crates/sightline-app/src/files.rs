@@ -80,6 +80,8 @@ pub enum AppCommand {
     Save,
     SaveAs,
     Exit,
+    /// Close Sightline and install the downloaded update (`app_update`).
+    InstallUpdate,
     /// Open a dialog for something else (a setting, a moved project, a
     /// demo folder).
     Pick(PickFor),
@@ -277,6 +279,8 @@ pub enum Then {
     Open(PathBuf),
     OpenDialog,
     Exit,
+    /// Close Sightline and run the downloaded update's installer.
+    InstallUpdate,
 }
 
 impl Then {
@@ -291,6 +295,7 @@ impl Then {
             ),
             Self::OpenDialog => "opening another project".into(),
             Self::Exit => "closing Sightline".into(),
+            Self::InstallUpdate => "installing the update".into(),
         }
     }
 }
@@ -486,18 +491,34 @@ impl Doers<'_> {
             }
             Then::OpenDialog => self.pick(PickFor::OpenProject),
             Then::Exit => {
-                if self.recorder.busy() {
-                    self.state.error(
-                        "A render is running; wait for it to finish (Sightline puts \
-                         CS2's settings back afterwards).",
-                    );
-                } else if self.import.is_running() {
-                    self.state
-                        .error("A map import is running; cancel it in the Map tab first.");
-                } else {
+                if self.can_close() {
                     self.exit.write(AppExit::Success);
                 }
             }
+            // `app_update` starts the installer and closes Sightline.
+            Then::InstallUpdate => {
+                if self.can_close() {
+                    self.windows.install_update = true;
+                }
+            }
+        }
+    }
+
+    /// Nothing is running that closing Sightline would break; says why if
+    /// something is.
+    fn can_close(&mut self) -> bool {
+        if self.recorder.busy() {
+            self.state.error(
+                "A render is running; wait for it to finish (Sightline puts \
+                 CS2's settings back afterwards).",
+            );
+            false
+        } else if self.import.is_running() {
+            self.state
+                .error("A map import is running; cancel it in the Map tab first.");
+            false
+        } else {
+            true
         }
     }
 
@@ -654,6 +675,7 @@ fn run_commands(mut commands: MessageReader<AppCommand>, mut d: Doers) {
             AppCommand::Save => d.save(),
             AppCommand::SaveAs => d.pick(PickFor::SaveAs),
             AppCommand::Exit => d.guarded(Then::Exit),
+            AppCommand::InstallUpdate => d.guarded(Then::InstallUpdate),
             AppCommand::Pick(what) => d.pick(what),
             AppCommand::SetPath(s, v) => d.set_path(s, v),
             AppCommand::Answer(a) => {

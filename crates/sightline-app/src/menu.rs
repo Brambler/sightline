@@ -72,6 +72,15 @@ pub struct Windows {
     pub picked_lut: Option<(String, std::path::PathBuf)>,
     /// Start the getting-started tour on the next frame (`onboarding`).
     pub start_tour: bool,
+    /// The Sightline update window (`app_update`).
+    pub update: bool,
+    /// Check for a Sightline update now (Help > Check for updates).
+    pub check_update: bool,
+    /// A newer Sightline found by a check, for the status bar's chip.
+    pub update_available: Option<String>,
+    /// Start the downloaded update's installer and close (set by `files`
+    /// once nothing is unsaved or running).
+    pub install_update: bool,
 }
 
 impl Default for Windows {
@@ -91,6 +100,10 @@ impl Default for Windows {
             open_chip: None,
             picked_lut: None,
             start_tour: false,
+            update: false,
+            check_update: false,
+            update_available: None,
+            install_update: false,
         }
     }
 }
@@ -262,6 +275,10 @@ pub fn menu_bar(ui: &mut egui::Ui, m: &mut MenuCtx) {
             }
             if ui.button("Getting started tour").clicked() {
                 m.shell.windows.start_tour = true;
+            }
+            if ui.button("Check for updates...").clicked() {
+                m.shell.windows.update = true;
+                m.shell.windows.check_update = true;
             }
             if ui.button("Install or update HLAE...").clicked() {
                 m.shell.windows.open_hlae();

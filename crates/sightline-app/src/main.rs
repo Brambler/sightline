@@ -14,6 +14,7 @@
 // The installer's build has no console window (feature `windowed`).
 #![cfg_attr(feature = "windowed", windows_subsystem = "windows")]
 
+mod app_update;
 mod bindings;
 mod camera;
 mod capture;
@@ -196,6 +197,9 @@ fn main() -> ExitCode {
             splash::SplashPlugin { show: splash },
             onboarding::OnboardingPlugin { start: tour },
             redraw::RedrawPlugin {
+                enabled: screenshot.is_none() && !render,
+            },
+            app_update::AppUpdatePlugin {
                 enabled: screenshot.is_none() && !render,
             },
         ));

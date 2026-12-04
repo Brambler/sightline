@@ -513,6 +513,15 @@ fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
         )
         .changed();
     save |= ui
+        .checkbox(
+            &mut user.settings.check_for_updates,
+            "Check for Sightline updates at startup",
+        )
+        .on_hover_text(
+            "Asks GitHub for Sightline's latest release at most once a day. Help > Check for updates... works either way.",
+        )
+        .changed();
+    save |= ui
         .add_enabled(
             !user.settings.reduce_motion,
             egui::Checkbox::new(

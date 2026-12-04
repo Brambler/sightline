@@ -38,7 +38,7 @@ pub const SIGNATURE_ASSET: &str = "HLAE_Setup.exe.asc";
 /// Refuse an installer bigger than this (v2.193.2 is about 8 MB).
 pub const MAX_SETUP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 64 * 1024;
-const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const MAX_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The Uninstall keys HLAE's setup registers under (32-bit view first).
 const UNINSTALL_ROOTS: [&str; 2] = [
@@ -260,7 +260,7 @@ pub fn parse_release(json: &str) -> Result<Release> {
 }
 
 /// `sha256:<64 hex>`.
-fn parse_sha256(d: &str) -> Result<[u8; 32]> {
+pub(crate) fn parse_sha256(d: &str) -> Result<[u8; 32]> {
     let hex = d.strip_prefix("sha256:").context("not a sha256 digest")?;
     ensure!(hex.len() == 64, "bad sha256 length");
     let mut out = [0; 32];
@@ -270,7 +270,7 @@ fn parse_sha256(d: &str) -> Result<[u8; 32]> {
     Ok(out)
 }
 
-fn agent(timeout: Duration) -> ureq::Agent {
+pub(crate) fn agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::config_builder()
         .user_agent(concat!("Sightline/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
@@ -428,7 +428,7 @@ pub fn download_and_verify(
     }
 }
 
-fn check_size_and_hash(bytes: &[u8], asset: &Asset) -> Result<()> {
+pub(crate) fn check_size_and_hash(bytes: &[u8], asset: &Asset) -> Result<()> {
     ensure!(
         bytes.len() as u64 == asset.size,
         "{} is {} bytes, GitHub said {}",
@@ -446,7 +446,7 @@ fn check_size_and_hash(bytes: &[u8], asset: &Asset) -> Result<()> {
     Ok(())
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())

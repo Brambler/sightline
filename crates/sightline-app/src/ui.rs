@@ -2419,6 +2419,13 @@ fn status_chips(
     {
         widgets::chip(ui, "Older patch", widgets::Dot::Warn).on_hover_text(w);
     }
+    if let Some(v) = windows.update_available.clone()
+        && widgets::chip(ui, &format!("Sightline {v}"), widgets::Dot::Ok)
+            .on_hover_text("A newer Sightline is out. Click to see what's new and update.")
+            .clicked()
+    {
+        windows.update = true;
+    }
 }
 
 /// The Demo chip's text and dot.
