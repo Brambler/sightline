@@ -42,6 +42,7 @@ use sightline_demo::{KillEvent, Player, RoundSpan, Timeline};
 use crate::bindings::{Action, Bindings};
 use crate::camera::FlyCam;
 use crate::editor::{self, Invoke};
+use crate::onboarding;
 use crate::playback::Playback;
 use crate::theme;
 use crate::ui::{Editor, round_at, shot_player_name, transport, with_chord};
@@ -355,10 +356,15 @@ const SHOT_EDGE: f32 = 5.0;
 #[derive(Default)]
 struct PovMenu {
     players: Vec<(String, u64)>,
-    /// A player picked for a shot from the playhead.
-    picked: Option<u64>,
-    /// A kill picked for a shot through the killer's eyes.
-    kill: Option<usize>,
+    /// A player picked for a shot from the playhead, and whether it follows
+    /// them (over the shoulder) rather than looking through their eyes.
+    picked: Option<(u64, bool)>,
+    /// A kill picked for a shot of the killer, and whether it follows them.
+    kill: Option<(usize, bool)>,
+    /// The + Add menu asked for a key at the playhead.
+    add_key: bool,
+    /// The + Add menu asked for a new, empty camera path.
+    new_path: bool,
 }
 
 impl PovMenu {
@@ -379,29 +385,68 @@ impl PovMenu {
         }
     }
 
-    /// The "Add POV shot" submenu.
+    /// The ruler's + Add menu: everything that can go on the timeline.
+    fn add_menu(&mut self, ui: &mut egui::Ui, key_chord: &str) {
+        ui.weak("At the playhead:");
+        if ui
+            .button(with_chord("Camera key", key_chord))
+            .on_hover_text(
+                "A key on the active path from the current view; starts a path if there is none",
+            )
+            .clicked()
+        {
+            self.add_key = true;
+            ui.close();
+        }
+        if ui
+            .button("New camera path")
+            .on_hover_text("An empty camera path; add keys with the camera")
+            .clicked()
+        {
+            self.new_path = true;
+            ui.close();
+        }
+        ui.separator();
+        self.show(ui);
+        ui.separator();
+        ui.weak(
+            "A follow shot is a third-person camera on a player.
+             Pick its framing in the shot's Camera card.",
+        );
+    }
+
+    /// The "Add POV shot" and "Add follow shot" submenus.
     fn show(&mut self, ui: &mut egui::Ui) {
         let Self {
             players, picked, ..
         } = self;
-        ui.menu_button("Add POV shot", |ui| {
-            if players.is_empty() {
-                ui.weak("No player with a SteamID is alive at the playhead.");
-            }
-            for (name, id) in players.iter() {
-                if ui
-                    .button(name)
-                    .on_hover_text(format!(
-                        "A shot through this player's eyes from the playhead, {} s or until they die.",
-                        editor::SHOT_SECONDS
-                    ))
-                    .clicked()
-                {
-                    *picked = Some(*id);
-                    ui.close();
+        for (follow, label, how) in [
+            (false, "Add POV shot", "A shot through this player's eyes"),
+            (
+                true,
+                "Add follow shot",
+                "A third-person camera that follows this player, over the shoulder at first",
+            ),
+        ] {
+            ui.menu_button(label, |ui| {
+                if players.is_empty() {
+                    ui.weak("No player with a SteamID is alive at the playhead.");
                 }
-            }
-        });
+                for (name, id) in players.iter() {
+                    if ui
+                        .button(name)
+                        .on_hover_text(format!(
+                            "{how} from the playhead, {} s or until they die.",
+                            editor::SHOT_SECONDS
+                        ))
+                        .clicked()
+                    {
+                        *picked = Some((*id, follow));
+                        ui.close();
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -546,7 +591,10 @@ pub fn timeline_panel(
     }
 
     let top = ui.cursor().min.y;
-    let axis = ruler(ui, tl, rate, full, min_span, playback, ed, view, &mut pov);
+    let key_chord = bindings.chords_label(Action::AddKeyframe);
+    let axis = ruler(
+        ui, tl, rate, full, min_span, playback, ed, view, &mut pov, &key_chord,
+    );
     let grid = grid_lines(&axis, rate, lo.0);
 
     ui.spacing_mut().item_spacing.y = 1.0;
@@ -575,14 +623,30 @@ pub fn timeline_panel(
                 i += 1;
             }
         });
-    if let Some(id) = pov.picked {
-        match editor::shot_from_here(&mut ed.doc, &mut ed.sel, tl, id, playback.tick) {
+    if pov.new_path {
+        editor::new_path(&mut ed.doc, &mut ed.sel);
+    }
+    if pov.add_key {
+        invoke.write(Invoke(Action::AddKeyframe));
+    }
+    if let Some((id, follow)) = pov.picked {
+        let add = if follow {
+            editor::follow_from_here
+        } else {
+            editor::shot_from_here
+        };
+        match add(&mut ed.doc, &mut ed.sel, tl, id, playback.tick) {
             Ok(_) => playback.playing = false,
             Err(e) => ed.project.error(e),
         }
     }
-    if let Some(k) = pov.kill {
-        match editor::shot_of_kill(&mut ed.doc, &mut ed.sel, tl, k) {
+    if let Some((k, follow)) = pov.kill {
+        let add = if follow {
+            editor::follow_of_kill
+        } else {
+            editor::shot_of_kill
+        };
+        match add(&mut ed.doc, &mut ed.sel, tl, k) {
             Ok(i) => {
                 playback.playing = false;
                 playback.tick = ed.doc.shots[i].start;
@@ -694,8 +758,8 @@ fn small_button(ui: &mut egui::Ui, enabled: bool, text: &str, tip: &str) -> bool
     .clicked()
 }
 
-/// The ruler with the Fit buttons in its name column. Returns the axis
-/// every track uses.
+/// The ruler with the Fit buttons and the + Add menu in its name column.
+/// Returns the axis every track uses.
 #[allow(clippy::too_many_arguments)]
 fn ruler(
     ui: &mut egui::Ui,
@@ -707,24 +771,39 @@ fn ruler(
     ed: &Editor,
     view: &mut TimelineView,
     pov: &mut PovMenu,
+    key_chord: &str,
 ) -> Axis {
     let tick = playback.tick.0;
     let round = round_at(&tl.rounds, tick).map(round_span);
     let path = ed.sel.active(&ed.doc).and_then(|p| p.tick_range());
     let mut fit_to = None;
     let (rect, resp) = row(ui, "tl-ruler", RULER_H, |ui, _| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        ui.weak("Fit");
-        if small_button(ui, view.range.is_some(), "Demo", "Show the whole demo") {
-            fit_to = Some(None);
-        }
-        if small_button(ui, round.is_some(), "Round", "Show the playhead's round") {
-            fit_to = round.map(Some);
-        }
-        if small_button(ui, path.is_some(), "Path", "Show the active path") {
-            fit_to = path.map(|(a, b)| Some((a.0, b.0)));
-        }
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing = vec2(4.0, 2.0);
+            ui.horizontal(|ui| {
+                ui.menu_button(RichText::new("+ Add").size(12.0).strong(), |ui| {
+                    pov.add_menu(ui, key_chord);
+                })
+                .response
+                .on_hover_text(
+                    "Add a camera key, a camera path, a POV shot or a follow shot at the playhead",
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.weak("Fit");
+                if small_button(ui, view.range.is_some(), "Demo", "Show the whole demo") {
+                    fit_to = Some(None);
+                }
+                if small_button(ui, round.is_some(), "Round", "Show the playhead's round") {
+                    fit_to = round.map(Some);
+                }
+                if small_button(ui, path.is_some(), "Path", "Show the active path") {
+                    fit_to = path.map(|(a, b)| Some((a.0, b.0)));
+                }
+            });
+        });
     });
+    onboarding::anchor(ui.ctx(), onboarding::Anchor::Ruler, rect);
     let now = ui.input(|i| i.time);
     match fit_to {
         Some(None) => view.ease_to(None, now, theme::motion(ui.ctx())),
@@ -928,7 +1007,19 @@ impl RulerBar<'_> {
                         )),
                     };
                     if r.clicked() {
-                        pov.kill = Some(k);
+                        pov.kill = Some((k, false));
+                        ui.close();
+                    }
+                    let r = ui.add_enabled(why_not.is_none(), egui::Button::new("Follow this kill"));
+                    let r = match why_not {
+                        Some(w) => r.on_disabled_hover_text(w),
+                        None => r.on_hover_text(format!(
+                            "A camera over the killer's shoulder, from {} s before the kill to the kill.",
+                            editor::SHOT_SECONDS
+                        )),
+                    };
+                    if r.clicked() {
+                        pov.kill = Some((k, true));
                         ui.close();
                     }
                 }
@@ -1039,9 +1130,12 @@ fn empty_track(
     painter.text(
         rect.center(),
         Align2::CENTER_CENTER,
-        with_chord(
-            "Add a key to start a camera path",
-            &bindings.chords_label(Action::AddKeyframe),
+        format!(
+            "{} · + Add (top left) for a POV or follow shot",
+            with_chord(
+                "Add a key to start a camera path",
+                &bindings.chords_label(Action::AddKeyframe),
+            )
         ),
         FontId::proportional(12.0),
         ui.visuals().weak_text_color(),

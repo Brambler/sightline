@@ -92,6 +92,7 @@ impl Extend<PlayerState> for Chunk {
                     // Filled in from the body pass ([`body_chunks`]).
                     body_yaw: s.yaw,
                     agent: NO_AGENT,
+                    weapon: crate::weapon::weapon_code(s.active_weapon),
                     crouched: s.is_crouched,
                     airborne: s.is_jumping,
                     // Filled in from the body pass too.

@@ -22,6 +22,7 @@ mod demo;
 mod editor;
 mod files;
 mod hlae_setup;
+mod hud_preview;
 mod key_gizmo;
 mod key_preview;
 mod locomotion;
@@ -29,16 +30,20 @@ mod map_import;
 mod map_mesh;
 mod map_textures;
 mod menu;
+mod model_textures;
+mod onboarding;
 mod overlay;
 mod path_view;
 mod playback;
 mod player_models;
 mod project;
 mod record;
+mod redraw;
 mod scene;
 mod settings;
 mod settings_window;
 mod skies;
+mod splash;
 mod start_screen;
 mod theme;
 mod timeline;
@@ -104,6 +109,15 @@ fn main() -> ExitCode {
             && project.is_none()
             && screenshot.is_none()
             && !cfg.render);
+
+    // The logo animation plays unless the run is unattended or it's turned off.
+    let splash = screenshot.is_none()
+        && !cfg.render
+        && user.settings.startup_animation
+        && !user.settings.reduce_motion;
+
+    // `--tour` holds the getting-started tour on one step (never in a render).
+    let tour = args.tour.filter(|_| !cfg.render);
 
     let mut app = App::new();
     // Map glTFs live outside the repo, in a folder the user configures. The
@@ -171,6 +185,7 @@ fn main() -> ExitCode {
         ))
         .add_plugins((
             map_textures::MapTexturesPlugin,
+            model_textures::ModelTexturesPlugin,
             player_models::PlayerModelsPlugin,
             hlae_setup::HlaeSetupPlugin {
                 check_now: hlae_check,
@@ -178,6 +193,11 @@ fn main() -> ExitCode {
             window_icon::WindowIconPlugin,
             skies::SkiesPlugin,
             key_preview::KeyPreviewPlugin,
+            splash::SplashPlugin { show: splash },
+            onboarding::OnboardingPlugin { start: tour },
+            redraw::RedrawPlugin {
+                enabled: screenshot.is_none() && !render,
+            },
         ));
     if let Some(path) = screenshot {
         app.add_plugins(capture::CapturePlugin(path));

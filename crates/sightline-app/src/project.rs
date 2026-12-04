@@ -1,11 +1,11 @@
 //! Project files (`.sightline`) and the edit history.
 //!
 //! A project is Sightline's own file, written as RON. HLAE never reads it;
-//! Phase 3 exports campaths for HLAE separately. Version 3 looks like this:
+//! Phase 3 exports campaths for HLAE separately. Version 4 looks like this:
 //!
 //! ```ron
 //! (
-//!     version: 3,
+//!     version: 4,
 //!     demo: Some("D:/demos/match.dem"),
 //!     map: Some("D:/sightline-maps/de_inferno.glb"),
 //!     paths: [
@@ -30,6 +30,13 @@
 //!             fps: None,
 //!             fov: Some(90.0),
 //!             audio: None,
+//!         ),
+//!         (
+//!             name: "Follow 1",
+//!             player: 76561197960287930,
+//!             start: 13000.0,
+//!             end: 13320.0,
+//!             follow: Some((back: 45.0, right: 22.0, up: 4.0, smoothing: 0.1)),
 //!         ),
 //!     ],
 //!     render: (
@@ -72,6 +79,12 @@
 //!   shot the Render workspace leaves out. Ticked is the default, so the
 //!   field is written only when it is `true` and older files open with
 //!   everything ticked. It needs no new version.
+//! - Version 4 (follow shots, 2026-12-03) adds `follow` to a shot
+//!   ([`sightline_core::FollowCamera`]): the camera hangs off the player
+//!   instead of looking through their eyes. It is written only on follow
+//!   shots, so a version 4 file without follow shots differs from version 3
+//!   only in the number; the bump keeps an older build from opening a follow
+//!   shot as a POV shot (serde would drop the field it doesn't know).
 //!
 //! Undo/redo is snapshot based: [`History`] keeps whole copies of the camera
 //! paths and POV shots (render settings are not undone; they are a handful of fields). They are small (a few hundred keys at most), so copying is cheaper
@@ -89,7 +102,7 @@ use sightline_hlae::render::RenderSettings;
 pub const EXTENSION: &str = "sightline";
 /// The project format this build writes. Older versions are read; newer ones
 /// are refused.
-pub const FORMAT_VERSION: u32 = 3;
+pub const FORMAT_VERSION: u32 = 4;
 /// Undo steps kept.
 pub const HISTORY_LIMIT: usize = 200;
 
@@ -445,6 +458,22 @@ mod tests {
             (s.start, s.end, s.fps, s.audio),
             (Tick::new(10.0), Tick::new(90.0), None, None)
         );
+        assert_eq!(s.follow, None);
+    }
+
+    #[test]
+    fn version_4_files_keep_follow_shots() {
+        let p = ProjectFile::from_ron(
+            "(version: 4, shots: [(name: \"F\", player: 7, start: 0.0, end: 64.0, \
+             follow: Some((back: 60.0, smoothing: 9.0)))])",
+        )
+        .unwrap();
+        let f = p.shots[0].follow.expect("a follow shot");
+        // Missing fields default; out of range ones are clamped on load.
+        assert_eq!((f.back, f.right, f.up), (60.0, 22.0, 4.0));
+        assert_eq!(f.smoothing, sightline_core::pov::MAX_SMOOTHING);
+        let again = ProjectFile::from_ron(&p.to_ron().unwrap()).unwrap();
+        assert_eq!(again.shots, p.shots);
     }
 
     #[test]
@@ -468,7 +497,7 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused() {
-        let err = ProjectFile::from_ron("(version: 4, paths: \"anything\")").unwrap_err();
+        let err = ProjectFile::from_ron("(version: 5, paths: \"anything\")").unwrap_err();
         assert!(format!("{err:#}").contains("newer"), "{err:#}");
         assert!(ProjectFile::from_ron("(demo: None)").is_err());
     }

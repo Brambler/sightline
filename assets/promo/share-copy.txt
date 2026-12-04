@@ -1,0 +1,2 @@
+Plan the path in Sightline, watch the POV through their eyes, then record the same frames in CS2.
+Free and open source: github.com/Brambler/sightline

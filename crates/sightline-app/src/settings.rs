@@ -9,11 +9,14 @@
 //!   first, for the start screen and File > Open recent.
 //! - `demo_folders`: folders the user added to the start screen's "Demos
 //!   found" list (CS2's replays folder and Downloads are always searched).
-//! - `show_start_screen`, `ui_scale` and `reduce_motion` (Settings >
-//!   Interface). Reduce motion turns the on-screen animations off: camera
-//!   glides, card and drawer slides, timeline zoom easing, key pops, pulses.
+//! - `show_start_screen`, `startup_animation`, `ui_scale` and
+//!   `reduce_motion` (Settings > Interface). Reduce motion turns the
+//!   on-screen animations off: camera glides, card and drawer slides,
+//!   timeline zoom easing, key pops, pulses, and the startup animation.
 //! - `map_textures`: draw the map's colour textures (View > Map textures,
 //!   or the Map tab; Phase 7).
+//! - `onboarding_done`: the getting-started tour was finished, skipped or
+//!   turned down, so the start screen stops offering it (`onboarding`).
 //! - `paths`: install and folder paths set in Settings > Paths. The command
 //!   line and `sightline.local.ron` win over them.
 //! - `keys`: the actions rebound or unbound in Settings > Keys, each with
@@ -34,9 +37,11 @@
 //!     ],
 //!     demo_folders: ["D:\\Demos"],
 //!     show_start_screen: true,
+//!     startup_animation: true,
 //!     ui_scale: 1.0,
 //!     reduce_motion: false,
 //!     map_textures: true,
+//!     onboarding_done: false,
 //!     paths: (hlae_dir: Some("D:\\HLAE")),
 //!     keys: Some((actions: [(Redo, []), (Save, [(key: "F5")])])),
 //! )
@@ -77,6 +82,8 @@ pub struct UserSettings {
     pub recent: Vec<RecentProject>,
     pub demo_folders: Vec<PathBuf>,
     pub show_start_screen: bool,
+    /// Play the logo animation at launch (`splash`).
+    pub startup_animation: bool,
     /// Show the recording options before every render.
     pub ask_before_render: bool,
     pub ui_scale: f32,
@@ -84,6 +91,9 @@ pub struct UserSettings {
     pub reduce_motion: bool,
     /// Draw the map's colour textures, read from CS2's VPKs (Phase 7).
     pub map_textures: bool,
+    /// The getting-started tour was taken or turned down (`onboarding`):
+    /// the start screen stops offering it.
+    pub onboarding_done: bool,
     pub paths: UserPaths,
     pub keys: Option<crate::bindings::KeyOverrides>,
 }
@@ -97,10 +107,12 @@ impl Default for UserSettings {
             recent: Vec::new(),
             demo_folders: Vec::new(),
             show_start_screen: true,
+            startup_animation: true,
             ask_before_render: true,
             ui_scale: 1.0,
             reduce_motion: false,
             map_textures: true,
+            onboarding_done: false,
             paths: UserPaths::default(),
             keys: None,
         }
@@ -455,6 +467,7 @@ mod tests {
     fn phase_4_files_get_phase_5_defaults() {
         let s = UserSettings::from_ron("(version: 1, presets: [])").unwrap();
         assert!(s.show_start_screen);
+        assert!(s.startup_animation, "the animation plays for older files");
         assert!(
             s.ask_before_render,
             "older files show the recording options"
@@ -462,6 +475,7 @@ mod tests {
         assert_eq!(s.ui_scale, 1.0);
         assert!(!s.reduce_motion, "animations stay on for older files");
         assert!(s.map_textures);
+        assert!(!s.onboarding_done, "older files are offered the tour once");
         assert!(s.recent.is_empty() && s.demo_folders.is_empty() && s.keys.is_none());
         assert_eq!(s.paths, UserPaths::default());
     }

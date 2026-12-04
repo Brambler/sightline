@@ -2,7 +2,9 @@
 //! arrows, grenades, smokes and fires, all placed from the demo timeline at
 //! the playback tick. With [`SceneView::round_grenades`] it also draws every
 //! grenade of the playhead's round: its whole flight and where it ended,
-//! including throws that haven't happened yet (Phase 4).
+//! including throws that haven't happened yet (Phase 4). With
+//! [`SceneView::dead_players`] each player killed in the playhead's round
+//! gets a dimmed marker where they died, so it's clear who is still alive.
 //!
 //! Player sizes are approximate (a 72-unit standing hull 32 units wide, eyes
 //! at 64 units); they are for orientation, not measurement.
@@ -38,7 +40,12 @@ impl Plugin for ScenePlugin {
                     spawn_demo_scene
                         .run_if(resource_exists_and_changed::<DemoTimeline>)
                         .after(crate::playback::reset_on_new_demo),
-                    (update_players, draw_markers, draw_round_grenades)
+                    (
+                        update_players,
+                        draw_dead_players,
+                        draw_markers,
+                        draw_round_grenades,
+                    )
                         .run_if(resource_exists::<DemoTimeline>),
                     reload_map,
                     track_map_load,
@@ -59,6 +66,8 @@ const SMOKE_RADIUS: f64 = 144.0;
 const FIRE_RADIUS: f64 = 120.0;
 /// Ring drawn where a grenade's flight ended.
 const LANDING_RADIUS: f64 = 12.0;
+/// How strongly a dead player's marker shows its team colour.
+const DEAD_ALPHA: f32 = 0.45;
 
 /// Optional things the viewport draws.
 #[derive(Resource, Clone, Debug)]
@@ -69,6 +78,12 @@ pub struct SceneView {
     /// The map's colour textures (Phase 7, `map_textures`). Starts from the
     /// user's setting, which follows it.
     pub textures: bool,
+    /// The HUD mock-up over a shot's camera (`hud_preview`): kill feed,
+    /// crosshair, HUD boxes.
+    pub hud: bool,
+    /// A dimmed marker where each player killed this round died (owner,
+    /// 2026-12-02), so it's clear who is alive while framing shots.
+    pub dead_players: bool,
 }
 
 impl Default for SceneView {
@@ -76,6 +91,8 @@ impl Default for SceneView {
         Self {
             round_grenades: true,
             textures: true,
+            hud: true,
+            dead_players: true,
         }
     }
 }
@@ -350,6 +367,56 @@ pub(crate) fn update_players(
     }
 }
 
+/// Players dead at the playhead who died in its round: a ring the size of
+/// the hull on the floor where they last stood, crossed, turned the way the
+/// body faced. Dimmed team colours; nothing before the first round.
+fn draw_dead_players(
+    demo: Res<DemoTimeline>,
+    playback: Res<Playback>,
+    view: Res<SceneView>,
+    mut poses: Local<Vec<PlayerPose>>,
+    mut gizmos: Gizmos,
+) {
+    if !view.dead_players {
+        return;
+    }
+    let tl = &demo.0;
+    let Some((start, _)) = round_window(&tl.rounds, playback.tick.0) else {
+        return;
+    };
+    tl.players_at(playback.tick, &mut poses);
+    for pose in poses.iter().filter(|p| !p.alive) {
+        let Some(death) = tl.death_of(pose.player, start as i32, playback.tick) else {
+            continue;
+        };
+        let color = theme::team_arrow(death.team).with_alpha(DEAD_ALPHA);
+        let [x, y, z] = death.pos;
+        let centre = [x, y, z + 1.0];
+        gizmos.circle(
+            Isometry3d::new(world_pos(centre), Quat::from_rotation_x(FRAC_PI_2)),
+            len(HULL_RADIUS),
+            color,
+        );
+        for [a, b] in cross_ends(centre, death.body_yaw, HULL_RADIUS * 0.7) {
+            gizmos.line(world_pos(a), world_pos(b), color);
+        }
+    }
+}
+
+/// The two strokes of a floor cross at `centre` (Source units), turned by
+/// `yaw` (Source degrees), each `half` units from the centre at both ends.
+fn cross_ends(centre: [f64; 3], yaw: f64, half: f64) -> [[[f64; 3]; 2]; 2] {
+    let stroke = |deg: f64| {
+        let (s, c) = (yaw + deg).to_radians().sin_cos();
+        let [x, y, z] = centre;
+        [
+            [x - c * half, y - s * half, z],
+            [x + c * half, y + s * half, z],
+        ]
+    };
+    [stroke(45.0), stroke(-45.0)]
+}
+
 fn grenade_color(kind: GrenadeKind) -> Color {
     match kind {
         GrenadeKind::Smoke => Color::srgb(0.85, 0.85, 0.85),
@@ -494,5 +561,19 @@ mod tests {
         assert_eq!(grenades_in(&tracks, (100.0, 200.0)), 1..4);
         assert_eq!(grenades_in(&tracks, (300.0, 400.0)), 5..5);
         assert_eq!(grenades_in(&[], (0.0, 1.0)), 0..0);
+    }
+
+    #[test]
+    fn cross_is_turned_by_yaw_and_centred() {
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+        let h = 2f64.sqrt();
+        // Facing +X: strokes run along the diagonals.
+        let [s1, s2] = cross_ends([10.0, 20.0, 5.0], 0.0, 2.0);
+        assert!(near(s1[0], [10.0 - h, 20.0 - h, 5.0]));
+        assert!(near(s1[1], [10.0 + h, 20.0 + h, 5.0]));
+        assert!(near(s2[0], [10.0 - h, 20.0 + h, 5.0]));
+        // A quarter turn swaps the strokes' directions.
+        let [t1, _] = cross_ends([0.0, 0.0, 0.0], 90.0, 2.0);
+        assert!(near(t1[1], [-h, h, 0.0]));
     }
 }

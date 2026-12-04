@@ -31,7 +31,8 @@ const MAGIC: &[u8; 4] = b"SLTL";
 /// 2: the demo's patch version and the kill feed (Phase 4).
 /// 3: body yaw, agent, crouched and airborne per sample (Phase 8).
 /// 4: eye height per sample (POV preview, research §22.10).
-const FORMAT_VERSION: u32 = 5;
+/// 6: the weapon in hand per sample (player models, research §19.10).
+const FORMAT_VERSION: u32 = 6;
 const EXTENSION: &str = "sltimeline";
 
 /// `%LOCALAPPDATA%\Sightline\cache` on Windows, `$XDG_CACHE_HOME/sightline`
@@ -195,6 +196,7 @@ fn encode(w: &mut Writer, tl: &Timeline) {
         w.f32(s.yaw);
         w.f32(s.body_yaw);
         w.u16(s.agent);
+        w.u8(s.weapon);
         w.u8(u8::from(s.crouched) | u8::from(s.airborne) << 1);
         w.f32(s.eye_height);
     }
@@ -271,6 +273,7 @@ fn decode(r: &mut Reader) -> Result<Timeline> {
             yaw: r.f32()?,
             body_yaw: r.f32()?,
             agent: r.u16()?,
+            weapon: r.u8()?,
             crouched: false,
             airborne: false,
             eye_height: 0.0,
@@ -522,6 +525,7 @@ mod tests {
             yaw: 170.25,
             body_yaw: 150.5,
             agent: 5036,
+            weapon: 1,
             crouched: true,
             airborne: player == 1,
             eye_height: 50.25,

@@ -25,7 +25,7 @@ pub mod visuals;
 pub use crosshair::Crosshair;
 pub use grade::ColourGrade;
 pub use path::{CamPose, CameraKey, CameraPath, PathEvaluator};
-pub use pov::PovShot;
+pub use pov::{AimSmoother, FollowCamera, FollowLook, FollowView, PovShot};
 pub use quat::{QEulerAngles, Quaternion};
 pub use time::{Tick, TickRate};
 pub use visuals::{CrosshairChoice, VisualPreset, VisualSettings, Visuals};

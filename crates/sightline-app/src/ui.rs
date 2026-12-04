@@ -16,14 +16,21 @@ use sightline_core::grade::{
     BRIGHTNESS_RANGE, CONTRAST_RANGE, ColourGrade, LUT_EXTENSIONS, SATURATION_RANGE, lut_extension,
 };
 use sightline_core::interp::{DoubleInterp, QuatInterp};
+use sightline_core::pov::FRAMINGS;
 use sightline_core::visuals::{
     BLACK_SKY, DEFAULT_FIXED_EXPOSURE, EXPOSURE_RANGE, Exposure, Hand, MAX_VIEWMODEL_FOV, Radar,
     Sky, VisualPreset, VisualSettings, Visuals, sky_name,
 };
-use sightline_core::{CameraKey, CameraPath, Crosshair, CrosshairChoice, PovShot, Tick, TickRate};
+use sightline_core::{
+    CameraKey, CameraPath, Crosshair, CrosshairChoice, FollowCamera, FollowLook, PovShot, Tick,
+    TickRate,
+};
 use sightline_demo::{LoadSource, PlayerPose, RoundSpan, Team, Timeline};
 use sightline_hlae::cmdline::{MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH};
-use sightline_hlae::output::{FramesVideo, RenderFormat, batch_frames, estimate_bytes};
+use sightline_hlae::output::{
+    FramesVideo, MP4_CRF_RANGE, MP4_QUALITY_LEVELS, RenderFormat, batch_frames, estimate_bytes,
+    mp4_quality_label,
+};
 use sightline_hlae::render::{
     BatchReport, Commands, HudMode, RenderSettings, RenderState, ShotResult, look,
 };
@@ -37,6 +44,7 @@ use crate::key_gizmo::{GizmoMode, KeyGizmo};
 use crate::map_import::{MEMORY_CAP, MapImport, gib};
 use crate::map_textures::{MapTextures, TextureState};
 use crate::menu::{Chip, MenuCtx, SettingsPage, Shell, Windows, Workspace};
+use crate::onboarding;
 use crate::overlay::DebugOverlay;
 use crate::playback::{Playback, SPEEDS, round_live_start};
 use crate::player_models::{ModelsState, PlayerModels};
@@ -189,6 +197,22 @@ pub fn fmt_time(seconds: f64) -> String {
     let s = seconds.abs();
     let m = (s / 60.0).floor();
     format!("{sign}{m}:{:05.2}", s - m * 60.0)
+}
+
+/// A rough time left, rounded up: "about 40 s left", "about 3 min left",
+/// "about 1 h 5 min left".
+pub fn fmt_left(seconds: f64) -> String {
+    let s = seconds.max(0.0).ceil() as u64;
+    if s < 60 {
+        // To 5 s, so it doesn't tick like a clock.
+        return format!("about {} s left", s.div_ceil(5).max(1) * 5);
+    }
+    let m = s.div_ceil(60);
+    if m < 60 {
+        format!("about {m} min left")
+    } else {
+        format!("about {} h {} min left", m / 60, m % 60)
+    }
 }
 
 /// What the path camera toggle says, and whether it's good news.
@@ -416,6 +440,25 @@ fn ui(
     }
 
     let rest = root.available_rect_before_wrap();
+    if let Some(tl) = tl
+        && scene_view.hud
+        && let Some(shown) = crate::hud_preview::shown(&ed.doc, &ed.sel, &ed.view, tl)
+    {
+        let (min, size) = crate::camera::letterbox(
+            Vec2::new(rest.min.x, rest.min.y),
+            Vec2::new(rest.width(), rest.height()),
+            ed.view.frame_aspect(),
+        );
+        let frame = egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.x, size.y));
+        crate::hud_preview::paint(
+            &ctx.layer_painter(egui::LayerId::background()),
+            frame,
+            shown,
+            tl,
+            playback.tick.0,
+            true,
+        );
+    }
     if let Some(_tl) = tl
         && rendering
     {
@@ -442,6 +485,7 @@ fn ui(
             &ed.sel,
             &ed.view,
             &mut ed.key_preview,
+            scene_view.hud,
         );
     }
     // The empty-viewport card is an area like the windows, so it could sit
@@ -504,7 +548,7 @@ fn pulse(ui: &egui::Ui, rect: Rect) {
         egui::StrokeKind::Outside,
     );
     if theme::motion(ui.ctx()) {
-        ui.ctx().request_repaint();
+        crate::redraw::animate_slowly(ui.ctx());
     }
 }
 
@@ -541,11 +585,13 @@ fn toolbar(
             ),
             ("Save", "Save the project", Action::Save, AppCommand::Save),
         ] {
-            if ui
+            let r = ui
                 .add_enabled(free, button(text))
-                .on_hover_text(tip(what, action))
-                .clicked()
-            {
+                .on_hover_text(tip(what, action));
+            if action == Action::OpenDemo {
+                onboarding::anchor(ui.ctx(), onboarding::Anchor::OpenDemo, r.rect);
+            }
+            if r.clicked() {
                 commands.write(command);
             }
         }
@@ -603,6 +649,7 @@ fn toolbar(
                 if busy {
                     pulse(ui, r.rect);
                 }
+                onboarding::anchor(ui.ctx(), onboarding::Anchor::RenderButton, r.rect);
                 if r.clicked() {
                     windows.open_render();
                 }
@@ -770,6 +817,7 @@ fn viewport_toolbar(
     (scene_view, cam): (&mut SceneView, &mut FlyCam),
     ed: &mut Editor,
 ) {
+    onboarding::anchor(ctx, onboarding::Anchor::Viewport, rest);
     let chord = |a: Action| bindings.chords_label(a);
     let toggle = chord(Action::ToggleCamera);
     let add_key = chord(Action::AddKeyframe);
@@ -806,15 +854,19 @@ fn viewport_toolbar(
                 .show(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         let mut mode = ed.view.mode();
-                        if widgets::segmented(
-                            ui,
-                            &mut mode,
-                            &[
-                                (ViewMode::Free, "Free", &free_tip),
-                                (ViewMode::Path, "Path", &path_tip),
-                                (ViewMode::Player, "Player", &player_tip),
-                            ],
-                        ) {
+                        let picked = ui.scope(|ui| {
+                            widgets::segmented(
+                                ui,
+                                &mut mode,
+                                &[
+                                    (ViewMode::Free, "Free", &free_tip),
+                                    (ViewMode::Path, "Path", &path_tip),
+                                    (ViewMode::Player, "Player", &player_tip),
+                                ],
+                            )
+                        });
+                        onboarding::anchor(ui.ctx(), onboarding::Anchor::ViewMode, picked.response.rect);
+                        if picked.inner {
                             match mode {
                                 ViewMode::Free => ed.view.set_path(false),
                                 ViewMode::Path => ed.view.set_path(true),
@@ -837,13 +889,12 @@ fn viewport_toolbar(
                             player_controls(ui, tl, playback, *player, name, *steamid, &players, invoke, ed);
                             ui.separator();
                         }
-                        if theme::primary_button(ui, "Add key")
-                            .on_hover_text(with_chord(
-                                "Add a keyframe at the playhead from this view",
-                                &add_key,
-                            ))
-                            .clicked()
-                        {
+                        let add = theme::primary_button(ui, "Add key").on_hover_text(with_chord(
+                            "Add a keyframe at the playhead from this view",
+                            &add_key,
+                        ));
+                        onboarding::anchor(ui.ctx(), onboarding::Anchor::AddKey, add.rect);
+                        if add.clicked() {
                             invoke.write(Invoke(Action::AddKeyframe));
                         }
                         if watched.is_none() {
@@ -878,7 +929,15 @@ fn viewport_toolbar(
                 });
             let (text, colour) = match preview_text(&ed.preview, &add_key) {
                 Some((_, ok)) if let Some((_, name, _)) = &watched => {
-                    if ok {
+                    if ok && ed.view.follow {
+                        (
+                            format!(
+                                "Following {name}: {}. Change it in the shot's Camera card;                                  {players} change player.",
+                                follow_framing(ed)
+                            ),
+                            theme::egui_rgb(theme::ACCENT),
+                        )
+                    } else if ok {
                         (
                             format!(
                                 "Looking through {name}'s eyes. {players} change player; \
@@ -980,6 +1039,20 @@ fn player_controls(
     if r.clicked()
         && let Some(id) = steamid
         && let Err(e) = editor::shot_from_here(&mut ed.doc, &mut ed.sel, tl, id, playback.tick)
+    {
+        ed.project.error(e);
+    }
+    let r = ui.add_enabled(why_not.is_none(), egui::Button::new("Follow shot"));
+    let r = match why_not {
+        Some(w) => r.on_disabled_hover_text(w),
+        None => r.on_hover_text(format!(
+            "A third-person camera that follows this player from the playhead, {} s or until they die. It starts over the shoulder; pick another framing in the shot's Camera card.",
+            editor::SHOT_SECONDS
+        )),
+    };
+    if r.clicked()
+        && let Some(id) = steamid
+        && let Err(e) = editor::follow_from_here(&mut ed.doc, &mut ed.sel, tl, id, playback.tick)
     {
         ed.project.error(e);
     }
@@ -1191,8 +1264,16 @@ fn shots_tab(
             runs(ui, &[(&s.name, text), ("  ", text), (&player, muted)]),
             &seconds_label(rate.seconds(s.end - s.start.0)),
         );
+        let how = if let Some(f) = &s.follow {
+            format!(
+                "following {player} ({})",
+                f.framing().unwrap_or("custom framing").to_lowercase()
+            )
+        } else {
+            format!("through {player}'s eyes")
+        };
         let r = r.on_hover_text(format!(
-            "{} through {player}'s eyes: ticks {} to {}",
+            "{} {how}: ticks {} to {}",
             s.name,
             s.start.round(),
             s.end.round()
@@ -1212,34 +1293,48 @@ fn shots_tab(
     let mut picked = None;
     let mut poses = Vec::new();
     tl.players_at(playback.tick, &mut poses);
-    ui.menu_button("+ POV shot of…", |ui| {
-        let mut any = false;
-        for p in poses.iter().filter(|p| p.alive) {
-            let Some(pl) = tl.players.get(usize::from(p.player)) else {
-                continue;
-            };
-            let Some(id) = pl.steamid else {
-                continue;
-            };
-            any = true;
-            if ui
-                .button(egui::RichText::new(&pl.name).color(theme::team_egui(p.team)))
-                .on_hover_text(format!(
-                    "A shot through this player's eyes from the playhead, {} s or until they die.",
-                    editor::SHOT_SECONDS
-                ))
-                .clicked()
-            {
-                picked = Some(id);
-                ui.close();
+    for (follow, label, hover) in [
+        (false, "+ POV shot of…", "A shot through this player's eyes"),
+        (
+            true,
+            "+ Follow shot of…",
+            "A third-person camera that follows this player (over the shoulder, behind, in front, overhead…), from the playhead",
+        ),
+    ] {
+        ui.menu_button(label, |ui| {
+            let mut any = false;
+            for p in poses.iter().filter(|p| p.alive) {
+                let Some(pl) = tl.players.get(usize::from(p.player)) else {
+                    continue;
+                };
+                let Some(id) = pl.steamid else {
+                    continue;
+                };
+                any = true;
+                if ui
+                    .button(egui::RichText::new(&pl.name).color(theme::team_egui(p.team)))
+                    .on_hover_text(format!(
+                        "{hover} from the playhead, {} s or until they die.",
+                        editor::SHOT_SECONDS
+                    ))
+                    .clicked()
+                {
+                    picked = Some((id, follow));
+                    ui.close();
+                }
             }
-        }
-        if !any {
-            ui.weak("No player with a SteamID is alive at the playhead.");
-        }
-    });
-    if let Some(id) = picked {
-        match editor::shot_from_here(&mut ed.doc, &mut ed.sel, tl, id, playback.tick) {
+            if !any {
+                ui.weak("No player with a SteamID is alive at the playhead.");
+            }
+        });
+    }
+    if let Some((id, follow)) = picked {
+        let add = if follow {
+            editor::follow_from_here
+        } else {
+            editor::shot_from_here
+        };
+        match add(&mut ed.doc, &mut ed.sel, tl, id, playback.tick) {
             Ok(_) => playback.playing = false,
             Err(e) => ed.project.error(e),
         }
@@ -1348,13 +1443,30 @@ fn match_tab(
                     )),
                 };
                 if b.clicked() {
-                    pov = Some(k);
+                    pov = Some((k, false));
+                    ui.close();
+                }
+                let b = ui.add_enabled(why_not.is_none(), egui::Button::new("Follow this kill"));
+                let b = match why_not {
+                    Some(w) => b.on_disabled_hover_text(w),
+                    None => b.on_hover_text(format!(
+                        "{} s up to the kill, over the killer's shoulder",
+                        editor::SHOT_SECONDS
+                    )),
+                };
+                if b.clicked() {
+                    pov = Some((k, true));
                     ui.close();
                 }
             });
         }
-        if let Some(k) = pov {
-            match editor::shot_of_kill(&mut ed.doc, &mut ed.sel, tl, k) {
+        if let Some((k, follow)) = pov {
+            let add = if follow {
+                editor::follow_of_kill
+            } else {
+                editor::shot_of_kill
+            };
+            match add(&mut ed.doc, &mut ed.sel, tl, k) {
                 Ok(i) => {
                     playback.playing = false;
                     playback.tick = ed.doc.shots[i].start;
@@ -1491,19 +1603,22 @@ fn player_row(
             ed.view.watch_player(p.player);
             ui.close();
         }
-        pov_from_here_button(ui, tl, p, playback, ed);
+        pov_from_here_button(ui, tl, p, playback, ed, false);
+        pov_from_here_button(ui, tl, p, playback, ed, true);
     });
 }
 
 /// "POV from here" for a player: a shot through their eyes from the
-/// playhead, [`editor::SHOT_SECONDS`] long or until they die. Greyed out,
-/// with the reason, for bots and dead players.
+/// playhead, [`editor::SHOT_SECONDS`] long or until they die; with `follow`,
+/// "Follow from here", the same shot over their shoulder. Greyed out, with
+/// the reason, for bots and dead players.
 fn pov_from_here_button(
     ui: &mut egui::Ui,
     tl: &Timeline,
     p: &PlayerPose,
     playback: &mut Playback,
     ed: &mut Editor,
+    follow: bool,
 ) {
     let steamid = tl
         .players
@@ -1514,17 +1629,30 @@ fn pov_from_here_button(
         Some(_) if !p.alive => Some("Dead at the playhead."),
         Some(_) => None,
     };
-    let r = ui.add_enabled(why_not.is_none(), egui::Button::new("POV from here"));
+    let (label, how) = if follow {
+        (
+            "Follow from here",
+            "A third-person camera that follows this player",
+        )
+    } else {
+        ("POV from here", "A shot through this player's eyes")
+    };
+    let r = ui.add_enabled(why_not.is_none(), egui::Button::new(label));
     let r = match why_not {
         Some(w) => r.on_disabled_hover_text(w),
         None => r.on_hover_text(format!(
-            "A shot through this player's eyes from the playhead, {} s or until they die.",
+            "{how} from the playhead, {} s or until they die.",
             editor::SHOT_SECONDS
         )),
     };
     if r.clicked() {
         if let Some(id) = steamid {
-            match editor::shot_from_here(&mut ed.doc, &mut ed.sel, tl, id, playback.tick) {
+            let add = if follow {
+                editor::follow_from_here
+            } else {
+                editor::shot_from_here
+            };
+            match add(&mut ed.doc, &mut ed.sel, tl, id, playback.tick) {
                 Ok(_) => playback.playing = false,
                 Err(e) => ed.project.error(e),
             }
@@ -1633,7 +1761,7 @@ fn nothing_selected(ui: &mut egui::Ui, loaded: bool, bindings: &Bindings) {
         ui.add_space(4.0);
         ui.weak(if loaded {
             format!(
-                "Frame a shot and press {} to add a key, or pick a player in the Shots tab                  for a POV shot.",
+                "Frame a shot and press {} to add a key, or pick a player in the Shots tab for a POV shot.",
                 bindings.chords_label(Action::AddKeyframe)
             )
         } else {
@@ -1705,7 +1833,12 @@ fn shot_card(
     else {
         return;
     };
-    let title = format!("POV shot · {}", shot.name);
+    let kind = if shot.is_follow() {
+        "Follow shot"
+    } else {
+        "POV shot"
+    };
+    let title = format!("{kind} · {}", shot.name);
     widgets::card(ui, "shot", &title, None, true, true, |ui| {
         shot_inspector(ui, rate, tl, playback, ed, presets, i, shot);
     });
@@ -1803,7 +1936,11 @@ fn shot_inspector(
                 let mut own = new.fov.is_some();
                 if ui
                     .checkbox(&mut own, "")
-                    .on_hover_text("Unticked: the player's own field of view.")
+                    .on_hover_text(if shot.is_follow() {
+                        "Unticked: 90°."
+                    } else {
+                        "Unticked: the player's own field of view."
+                    })
                     .changed()
                 {
                     new.fov = own.then_some(90.0);
@@ -1811,6 +1948,9 @@ fn shot_inspector(
                 match &mut new.fov {
                     Some(fov) => {
                         ui.add(egui::DragValue::new(fov).range(1.0..=179.0).suffix("°"));
+                    }
+                    None if shot.is_follow() => {
+                        ui.weak("90°");
                     }
                     None => {
                         ui.weak("Player's");
@@ -1830,6 +1970,9 @@ fn shot_inspector(
             }
             ui.end_row();
         });
+    if let Some(f) = &mut new.follow {
+        follow_card(ui, i, f);
+    }
     // The Player view card offers the shot's player's own crosshair code.
     let player_code = tl
         .and_then(|tl| tl.players.iter().find(|p| p.steamid == Some(shot.player)))
@@ -1842,7 +1985,11 @@ fn shot_inspector(
         &ed.doc.render.visuals,
         presets,
         &id,
-        LookFor::Pov,
+        if shot.is_follow() {
+            LookFor::Follow
+        } else {
+            LookFor::Pov
+        },
     );
 
     match life {
@@ -1898,6 +2045,171 @@ fn shot_inspector(
         }
         editor::edit_shot(&mut ed.doc, i, new, life.map(|l| (l.start, l.end)), how);
     }
+}
+
+/// The selected follow shot's framing name, or "custom framing".
+fn follow_framing(ed: &Editor) -> String {
+    ed.sel
+        .shot
+        .and_then(|i| ed.doc.shots.get(i))
+        .and_then(|s| s.follow.as_ref())
+        .and_then(FollowCamera::framing)
+        .unwrap_or("custom framing")
+        .to_lowercase()
+}
+
+/// A follow shot's camera card: framing chips, then where the camera hangs
+/// off the player's eyes (back, right, up, in units, turned with their
+/// smoothed yaw), what it points at, how it is turned, tilted and rolled,
+/// and how much the aim is smoothed (`sightline_core::FollowCamera::view`).
+fn follow_card(ui: &mut egui::Ui, i: usize, f: &mut FollowCamera) {
+    let note = f.framing().unwrap_or("Custom");
+    widgets::card(
+        ui,
+        &format!("follow-{i}"),
+        "Camera",
+        Some(note),
+        false,
+        true,
+        |ui| {
+            ui.weak(
+                "Pick a framing, then fine-tune it. The viewport shows the camera at the playhead.",
+            );
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
+                for (name, about, framing) in FRAMINGS {
+                    let on = f.is_framed_as(&framing);
+                    if ui.selectable_label(on, name).on_hover_text(about).clicked() {
+                        *f = f.framed_as(&framing);
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            egui::Grid::new(("follow-grid", i))
+                .num_columns(2)
+                .spacing([8.0, 4.0])
+                .show(ui, |ui| follow_rows(ui, f));
+            if *f != FollowCamera::default() {
+                ui.add_space(2.0);
+                if ui
+                    .small_button("Reset to over the shoulder")
+                    .on_hover_text("45 back, 22 right, 4 up, along the aim, 0.1 s smoothing")
+                    .clicked()
+                {
+                    *f = FollowCamera::default();
+                }
+            }
+        },
+    );
+}
+
+/// The rows of a follow camera's grid.
+fn follow_rows(ui: &mut egui::Ui, f: &mut FollowCamera) {
+    let max = sightline_core::pov::MAX_OFFSET;
+    ui.weak("Position");
+    ui.end_row();
+    for (label, v, help) in [
+        (
+            "Back",
+            &mut f.back,
+            "Units behind the eyes, along where they face. Negative puts the camera in front of them.",
+        ),
+        (
+            "Right",
+            &mut f.right,
+            "Units to their right. Negative is to the left; 0 is straight behind the head.",
+        ),
+        (
+            "Up",
+            &mut f.up,
+            "Units above the eyes. About 15 clears the arms and gun; negative is below the eyes.",
+        ),
+    ] {
+        ui.label(label);
+        ui.add(
+            egui::DragValue::new(v)
+                .range(-max..=max)
+                .speed(0.5)
+                .suffix(" u"),
+        )
+        .on_hover_text(help);
+        ui.end_row();
+    }
+
+    ui.weak("Aim");
+    ui.end_row();
+    ui.label("Points at");
+    widgets::segmented(
+        ui,
+        &mut f.look,
+        &[
+            (
+                FollowLook::Aim,
+                "Their aim",
+                "The camera looks where the player looks",
+            ),
+            (
+                FollowLook::Player,
+                "The player",
+                "The camera looks at the player's head from wherever it sits",
+            ),
+        ],
+    );
+    ui.end_row();
+    for (label, v, help) in [
+        (
+            "Turn",
+            &mut f.turn,
+            "Degrees the camera turns right; negative turns left. 180 looks back the other way.",
+        ),
+        (
+            "Tilt",
+            &mut f.tilt,
+            "Degrees the camera tilts down; negative tilts up.",
+        ),
+        (
+            "Roll",
+            &mut f.roll,
+            "Degrees the picture leans (a Dutch angle), as a campath key's roll.",
+        ),
+    ] {
+        ui.label(label);
+        ui.add(
+            egui::DragValue::new(v)
+                .range(-180.0..=180.0)
+                .speed(0.5)
+                .suffix("°"),
+        )
+        .on_hover_text(help);
+        ui.end_row();
+    }
+    if f.look == FollowLook::Aim {
+        ui.label("Up and down");
+        let mut pct = f.follow_pitch * 100.0;
+        if ui
+            .add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%"))
+            .on_hover_text(
+                "How much the camera looks up and down with the player.                  100% follows their aim; 0% keeps the horizon level.",
+            )
+            .changed()
+        {
+            f.follow_pitch = pct / 100.0;
+        }
+        ui.end_row();
+    }
+
+    ui.label("Smoothing");
+    ui.add(
+        egui::DragValue::new(&mut f.smoothing)
+            .range(0.0..=sightline_core::pov::MAX_SMOOTHING)
+            .speed(0.01)
+            .suffix(" s"),
+    )
+    .on_hover_text(
+        "How slowly the camera turns after the aim (a time constant); 0 follows it exactly",
+    );
+    ui.end_row();
 }
 
 /// The active path: name, smoothing, hold and what it still needs.
@@ -2081,9 +2393,10 @@ fn status_chips(
     });
     if tl.is_some() || !matches!(map, MapStatus::NoDemo) {
         let (text, dot) = map_chip(map, tl);
-        widgets::chip_popover(ui, "map", &text, dot, open == Some(Chip::Map), |ui| {
+        let chip = widgets::chip_popover(ui, "map", &text, dot, open == Some(Chip::Map), |ui| {
             map_info(ui, map, cfg, import, windows, scene_view, textures)
         });
+        onboarding::anchor(ui.ctx(), onboarding::Anchor::MapChip, chip);
     }
     let hlae = scan.result.as_ref().map(|r| r.hlae.is_some());
     let dot = match hlae {
@@ -2249,8 +2562,14 @@ fn show_menu(ui: &mut egui::Ui, scene_view: &mut SceneView, cam: &mut FlyCam) {
             section(ui, "SCENE", "");
             ui.checkbox(&mut scene_view.round_grenades, "This round's grenades")
                 .on_hover_text("Every grenade of the playhead's round: whole flight and landing");
+            ui.checkbox(&mut scene_view.dead_players, "Dead players")
+                .on_hover_text("A dimmed cross where each player killed this round died");
             ui.checkbox(&mut scene_view.textures, "Map textures")
                 .on_hover_text("Colour textures read from CS2's game files (up to 1024 px)");
+            ui.checkbox(&mut scene_view.hud, "HUD mock-up")
+                .on_hover_text(
+                    "Over a shot's camera: the kill feed from the demo, the crosshair and                      where CS2's HUD sits. Approximate; the render is the real thing",
+                );
             ui.add_space(6.0);
             section(ui, "FREE CAMERA", "");
             free_camera(ui, cam);
@@ -2427,11 +2746,11 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
     }
     let own = |v: &'a Option<Visuals>| v.as_ref().map_or(c.visuals, |v| &v.settings);
     // POV shots whose crosshair Sightline draws after CS2 closes (research
-    // §23.12); camera paths have no crosshair.
+    // §23.12); camera paths and follow shots have no crosshair.
     let crosshairs: Vec<&Crosshair> = c
         .shots
         .iter()
-        .filter_map(|s| own(&s.visuals).drawn_crosshair(true))
+        .filter_map(|s| own(&s.visuals).drawn_crosshair(!s.is_follow()))
         .collect();
     // Colour grades FFmpeg puts on after CS2 closes (research §23.13).
     let grades: Vec<&ColourGrade> = c
@@ -2551,7 +2870,11 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
         .iter()
         .filter_map(|&i| c.paths.get(i))
         .map(|p| own(&p.visuals).untested(false))
-        .chain(c.shots.iter().map(|s| own(&s.visuals).untested(true)));
+        .chain(
+            c.shots
+                .iter()
+                .map(|s| own(&s.visuals).untested(!s.is_follow())),
+        );
     for what in looks.flatten() {
         if !untested.contains(&what) {
             untested.push(what);
@@ -2670,13 +2993,17 @@ pub fn progress_steps(
 }
 
 /// How far through the whole render it is, 0 to 1: each step an equal
-/// share, recording and FFmpeg filled shot by shot.
+/// share, recording filled frame by frame (shot by shot until the script
+/// reports frames) and FFmpeg shot by shot.
 pub fn render_progress_fraction(steps: &[(String, StepState)], stage: &RenderStage) -> f32 {
     if steps.is_empty() {
         return 0.0;
     }
     let done = steps.iter().filter(|s| s.1 == StepState::Done).count();
     let within = match stage {
+        RenderStage::Recording { frames, .. } if frames.total > 0 => {
+            (frames.done as f32 / frames.total as f32).min(1.0)
+        }
         RenderStage::Recording {
             shots, finished, ..
         } if *shots > 0 => *finished as f32 / *shots as f32,
@@ -2900,9 +3227,7 @@ fn render_queue(
             *report = Some(p.ended);
         }
     }
-    // "N min ago" moves on by itself.
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_secs(30));
+    // "N min ago" moves on by itself: `redraw::IDLE_WAKE` redraws it.
 }
 
 /// A past render's report in its own window: the results, or why it
@@ -3029,7 +3354,14 @@ fn render_view(
 fn render_view_label(ctx: &egui::Context, rest: Rect, ed: &Editor) {
     let (text, good) = if let Some(s) = ed.sel.active_shot(&ed.doc) {
         if ed.view.pose.is_some() {
-            (format!("{} · through the player's eyes", s.name), true)
+            let how = match &s.follow {
+                Some(f) => format!(
+                    "follow camera, {}",
+                    f.framing().unwrap_or("custom framing").to_lowercase()
+                ),
+                None => "through the player's eyes".to_owned(),
+            };
+            (format!("{} · {how}", s.name), true)
         } else {
             (format!("{} · not alive at the playhead", s.name), false)
         }
@@ -3306,6 +3638,7 @@ fn render_footer(
              and POV shots in tick order, each into its own folder, and checks each one"
         ))
         .on_disabled_hover_text("Fix the red lines above first");
+    onboarding::anchor(ui.ctx(), onboarding::Anchor::RenderFooter, start.rect);
     if start.clicked() {
         rec.request(RenderScope::Queued);
     }
@@ -3368,7 +3701,15 @@ fn render_progress(ui: &mut egui::Ui, ed: &Editor, rec: &Recording) {
             .animate(false),
     );
     if !elapsed.is_empty() {
-        ui.weak(format!("{elapsed} so far"));
+        ui.weak(match &stage {
+            RenderStage::Recording { left: Some(l), .. } => {
+                format!("{elapsed} so far · {}", fmt_left(*l))
+            }
+            RenderStage::Recording { frames, .. } if frames.total > 0 => {
+                format!("{elapsed} so far · estimating time left")
+            }
+            _ => format!("{elapsed} so far"),
+        });
     }
     ui.add_space(8.0);
     for (text, state) in &steps {
@@ -3421,8 +3762,8 @@ fn render_progress(ui: &mut egui::Ui, ed: &Editor, rec: &Recording) {
         }
         _ => {}
     }
-    ui.ctx()
-        .request_repaint_after(std::time::Duration::from_millis(250));
+    // The progress comes from a background thread: `redraw::IDLE_WAKE`
+    // picks it up.
 }
 
 /// The Output tab: format, size and frame rate, the folder, frames to
@@ -3482,6 +3823,11 @@ fn output_options(
                 }
                 ui.end_row();
             }
+            if format == RenderFormat::Mp4 {
+                ui.label("Quality");
+                mp4_quality(ui, "render-mp4-quality", &mut r.mp4_crf);
+                ui.end_row();
+            }
             ui.label("Size");
             ui.horizontal(|ui| {
                 ui.add(egui::DragValue::new(&mut r.width).range(MIN_WIDTH..=MAX_WIDTH));
@@ -3537,7 +3883,7 @@ fn output_options(
     }
     ui.checkbox(&mut r.path_audio, "Sound for camera paths")
         .on_hover_text(
-            "Record the game's sound for camera paths and add it to the video. POV                      shots have their own Audio setting (on by default).",
+            "Record the game's sound for camera paths and add it to the video. POV shots have their own Audio setting (on by default).",
         );
     let free_text = free.map_or_else(
         || "free space unknown".to_owned(),
@@ -3727,8 +4073,6 @@ fn import_row(ui: &mut egui::Ui, import: &mut MapImport, cfg: &AppConfig, map_na
         {
             import.cancel();
         }
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(250));
         return;
     }
     let failed = match &import.last {
@@ -3835,6 +4179,9 @@ enum LookFor {
     Project,
     Path,
     Pov,
+    /// A follow shot: the player's kill feed options, but no eyes, so no
+    /// gun or crosshair.
+    Follow,
 }
 
 /// The visual presets as a row of chips (the Look tab and the prompt
@@ -4085,6 +4432,7 @@ fn hidden_summary(s: &VisualSettings) -> String {
 /// (`preset_chips`).
 fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
     let pov_too = kind != LookFor::Path;
+    let eyes = matches!(kind, LookFor::Project | LookFor::Pov);
     let s = &mut v.settings;
     let note = "Set after your configs and commands, so it wins, and put back after the take";
     let summary = hud_summary(s);
@@ -4161,7 +4509,7 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
             });
         },
     );
-    if pov_too {
+    if eyes {
         let summary = player_view_summary(s);
         widgets::card(
             ui,
@@ -4223,13 +4571,19 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
         false,
         |ui| {
             ui.checkbox(&mut s.no_flash, "No flashbang white-out")
-                .on_hover_text("mirv_noflash 1, put back with mirv_noflash 0");
+                .on_hover_text(
+                    "mirv_noflash 1 before the shot's seek (HLAE dims a flash only as the \
+                     demo sends it), put back with mirv_noflash 0 after the take",
+                );
             sky_options(ui, s, id);
             ui.checkbox(&mut s.no_fog, "No fog")
                 .on_hover_text(format!("fog_override 1, fog_enable 0. {note}"));
             exposure_options(ui, s, id, note);
             ui.checkbox(&mut s.no_post_processing, "No post-processing")
-                .on_hover_text(format!("cl_disable_postprocessing 1. {note}"));
+                .on_hover_text(format!(
+                    "cl_disable_postprocessing 1. Normal frames look the same; a flash or \
+                     smoke haze turns dark brown instead of white. {note}"
+                ));
         },
     );
     let summary = hidden_summary(s);
@@ -4266,7 +4620,7 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
         },
     );
     grade_options(ui, &mut s.grade, id);
-    let untested = s.untested(kind != LookFor::Path);
+    let untested = s.untested(eyes);
     if !untested.is_empty() {
         ui.colored_label(
             WARN,
@@ -4767,7 +5121,7 @@ fn render_prompt(ctx: &egui::Context, ed: &mut Editor, rec: &mut Recording) {
             RenderScope::Selected => "Render in CS2".to_owned(),
         });
         ui.label(
-            "What the take shows besides the scene. Saved with the project; paths and \n             shots with their own visuals keep theirs.",
+            "What the take shows besides the scene. Saved with the project; paths and \n shots with their own visuals keep theirs.",
         );
         ui.add_space(4.0);
         let presets = rec.user.settings.all_visual_presets();
@@ -4977,6 +5331,28 @@ fn shot_result(
 /// Open a render folder in Explorer.
 /// "Also make a video" and "Delete frames afterwards", for image
 /// sequences.
+/// The MP4 quality: a named level and the CRF itself (research §15.1).
+fn mp4_quality(ui: &mut egui::Ui, id: &str, crf: &mut u8) {
+    const TIP: &str = "How hard x264 compresses the MP4 (its CRF): lower is sharper and bigger. Every 6 lower roughly doubles the file size. Standard (22) is                        HLAE's own; 18 looks close to lossless to most eyes. Also used when                        Sightline re-encodes for the colour grade or a drawn crosshair. For no loss at all, pick MP4 lossless.";
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(mp4_quality_label(*crf))
+            .show_ui(ui, |ui| {
+                for (label, c) in MP4_QUALITY_LEVELS {
+                    ui.selectable_value(crf, c, label);
+                }
+            })
+            .response
+            .on_hover_text(TIP);
+        ui.add(
+            egui::DragValue::new(crf)
+                .range(MP4_CRF_RANGE)
+                .prefix("CRF "),
+        )
+        .on_hover_text(TIP);
+    });
+}
+
 fn frames_video_row(ui: &mut egui::Ui, r: &mut RenderSettings) {
     if RenderFormat::of(r) == RenderFormat::Png {
         ui.checkbox(&mut r.keep_tga, "Keep the TGA frames")
@@ -5008,6 +5384,12 @@ fn frames_video_row(ui: &mut egui::Ui, r: &mut RenderSettings) {
                 });
         }
     });
+    if r.frames_video == Some(FramesVideo::Mp4) {
+        ui.horizontal(|ui| {
+            ui.label("Quality");
+            mp4_quality(ui, "frames-mp4-quality", &mut r.mp4_crf);
+        });
+    }
     ui.add_enabled(
         r.frames_video.is_some(),
         egui::Checkbox::new(&mut r.delete_frames, "Delete frames afterwards"),
@@ -5476,6 +5858,7 @@ fn key_cap(ui: &mut egui::Ui, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sightline_hlae::render::FrameProgress;
 
     #[test]
     fn controls_list_every_action_once() {
@@ -5692,20 +6075,20 @@ mod tests {
             !items.iter().any(|i| i.text.starts_with("Not checked")),
             "the Frag clip look was checked in CS2"
         );
-        let mut flash = frag.clone();
-        if let Some(v) = flash[0].visuals.as_mut() {
-            v.settings.no_flash = true;
+        let mut clouds = frag.clone();
+        if let Some(v) = clouds[0].visuals.as_mut() {
+            v.settings.sky_clouds = false;
         }
         let items = render_checklist(&CheckInput {
-            shots: &flash,
+            shots: &clouds,
             ..input(&[], &[])
         });
         let line = items
             .iter()
             .find(|i| i.text.starts_with("Not checked"))
-            .expect("no flash is untested");
+            .expect("clouds off is untested");
         assert_eq!(line.dot, widgets::Dot::Warn);
-        assert!(line.text.contains("no flash"), "{}", line.text);
+        assert!(line.text.contains("clouds off"), "{}", line.text);
         assert!(
             render_checklist(&input(&[], &[]))
                 .iter()
@@ -5806,20 +6189,40 @@ mod tests {
     }
 
     #[test]
+    fn time_left_is_rough_and_rounded_up() {
+        assert_eq!(fmt_left(0.0), "about 5 s left");
+        assert_eq!(fmt_left(31.0), "about 35 s left");
+        assert_eq!(fmt_left(59.5), "about 1 min left");
+        assert_eq!(fmt_left(61.0), "about 2 min left");
+        assert_eq!(fmt_left(3600.0), "about 1 h 0 min left");
+        assert_eq!(fmt_left(3901.0), "about 1 h 6 min left");
+    }
+
+    #[test]
     fn progress_steps_follow_the_render() {
         use StepState::{Done, Now, Todo};
         let dir = PathBuf::from("r");
         let steps = progress_steps(&RenderStage::Preparing, false, false);
         assert_eq!(states(&steps), [Now, Todo, Todo, Todo]);
-        let rec = RenderStage::Recording {
+        let mut rec = RenderStage::Recording {
             dir: dir.clone(),
             shots: 2,
             finished: 1,
+            frames: FrameProgress::default(),
+            left: None,
         };
         let steps = progress_steps(&rec, true, true);
         assert_eq!(states(&steps), [Done, Done, Now, Todo, Todo]);
         assert_eq!(steps[2].0, "Record, shot 2 of 2");
         assert_eq!(render_progress_fraction(&steps, &rec), 2.5 / 5.0);
+        // Once the script reports frames, recording fills frame by frame.
+        if let RenderStage::Recording { frames, .. } = &mut rec {
+            *frames = FrameProgress {
+                done: 300,
+                total: 400,
+            };
+        }
+        assert_eq!(render_progress_fraction(&steps, &rec), 2.75 / 5.0);
 
         let making = RenderStage::MakingVideo {
             dir: dir.clone(),

@@ -8,7 +8,9 @@
 //! 1. reads `scripts/items/items_game.txt` from CS2's `pak01_dir.vpk` and
 //!    finds the agents in it ([`sightline_source2::items`], research §19.6);
 //! 2. resolves every agent item number the timeline holds, plus each team's
-//!    default agent (the fallback for a player whose agent isn't known);
+//!    default agent (the fallback for a player whose agent isn't known),
+//!    and every weapon the players hold (`weapon_<name>`'s `model_player`;
+//!    every knife is its team's default knife, research §19.10);
 //! 3. exports each model the models folder doesn't have yet:
 //!
 //! ```text
@@ -17,9 +19,18 @@
 //!     --gltf_animation_list idle_rifle,idle_crouch_rifle,run_n_rifle,…
 //! ```
 //!
-//!   The clips are the rifle idles and the run, walk and crouch-walk clips
-//!   in eight directions ([`locomotion::clip_list`]); [`locomotion`] picks
-//!   one per player per frame from the demo.
+//!   The clips are, for each way of holding a weapon (rifle, pistol,
+//!   knife), the idles and the run, walk and crouch-walk clips in eight
+//!   directions ([`locomotion::clip_list`]); [`locomotion`] picks one per
+//!   player per frame from the demo and the weapon held. Weapons are
+//!   exported without `--gltf_animation_list`.
+//!
+//! - **Weapons.** Only the meshes in the weapon model's default mesh groups
+//!   are drawn (the AK's `body_hd`, not `body_legacy`; read from the
+//!   `.vmdl_c`, research §19.10). The weapon glb's `weapon` node is put on
+//!   the player model's `wpn` bone: the weapon's root is a child of that
+//!   bone, offset by the inverse of the `weapon` node's transform, so it
+//!   follows the clip with no lag. No aim, shots, reloads, throws or skins.
 //!
 //! - **Layout.** `<models>\<build>-<CLIP_SET>\<model path>.glb`, where
 //!   `<build>` is the game's patch number from `steam.inf` and the model
@@ -47,28 +58,29 @@ use bevy::asset::LoadState;
 use bevy::gltf::{Gltf, GltfMeshName};
 use bevy::prelude::{
     AnimationClip, AnimationGraph, AnimationGraphHandle, AnimationNodeIndex, AnimationPlayer, App,
-    AssetServer, Assets, Children, Commands, Component, Entity, Handle, IntoScheduleConfigs, Local,
-    Mesh3d, MeshMaterial3d, On, Plugin, Quat, Query, Res, ResMut, Resource, StandardMaterial,
-    Transform, Update, Visibility, With, Without, WorldAssetRoot, info, resource_exists,
-    resource_exists_and_changed, warn,
+    AssetServer, Assets, ChildOf, Children, Commands, Component, Entity, Handle,
+    IntoScheduleConfigs, Local, Mesh3d, MeshMaterial3d, Name, On, Plugin, Quat, Query, Res, ResMut,
+    Resource, StandardMaterial, Transform, Update, Visibility, With, Without, WorldAssetRoot, info,
+    resource_exists, resource_exists_and_changed, warn,
 };
 use bevy::world_serialization::WorldInstanceReady;
 use sightline_core::coords;
 use sightline_core::quat::{QEulerAngles, Quaternion};
 use sightline_demo::{PlayerPose, Team};
 use sightline_hlae::launch::Installs;
-use sightline_source2::items::{Agents, Side};
+use sightline_source2::items::{self, Agents, KNIFE_CT, KNIFE_T, Side, Weapons};
+use sightline_source2::model::{MeshKind, Model};
 use sightline_source2::vpk::Vpk;
 
 use crate::demo::{AppConfig, DemoTimeline};
-use crate::locomotion::{self, Motion};
+use crate::locomotion::{self, Clip, Motion};
 use crate::map_import::{self, Shared};
 use crate::playback::Playback;
 use crate::scene::{Assets3d, PlayerBody, team_material, world_pos};
 
 /// Names the clip list ([`locomotion::clip_list`], research §19) in the
 /// build folder's name: changing the list means a new one.
-pub const CLIP_SET: &str = "move1";
+pub const CLIP_SET: &str = "move2";
 
 /// Where the item list is inside `pak01_dir.vpk`.
 pub const ITEMS_GAME: &str = "scripts/items/items_game.txt";
@@ -83,12 +95,17 @@ impl Plugin for PlayerModelsPlugin {
         app.init_resource::<PlayerModels>()
             .init_resource::<ModelCache>()
             .add_observer(rig_model)
+            .add_observer(rig_weapon)
             .add_systems(
                 Update,
                 (
                     start_for_demo.run_if(resource_exists_and_changed::<DemoTimeline>),
                     poll_export,
-                    (sync_models, pose_models.after(crate::scene::update_players))
+                    (
+                        sync_models,
+                        pose_models.after(crate::scene::update_players),
+                        sync_weapons,
+                    )
                         .chain()
                         .run_if(resource_exists::<DemoTimeline>),
                 )
@@ -107,9 +124,55 @@ pub struct AgentModels {
     pub failed: Vec<(String, String)>,
     /// How many were exported this time (the rest were already there).
     pub exported: usize,
+    /// The models folder the asset paths are in.
+    pub models_dir: PathBuf,
+    /// The `pak01_dir.vpk` they came from (their materials and textures).
+    pub pak: PathBuf,
+    /// Weapon item (`weapon_ak47`, [`KNIFE_T`], [`KNIFE_CT`]) → model.
+    pub weapons: BTreeMap<String, String>,
+    /// Weapon glb mesh names in their model's default mesh groups
+    /// (`weapon_rif_ak47.body_hd`): the only weapon meshes drawn.
+    pub drawn: BTreeSet<String>,
+    /// Weapon model stems whose mesh groups couldn't be read: every mesh
+    /// of theirs is drawn.
+    pub draw_all: BTreeSet<String>,
 }
 
 impl AgentModels {
+    /// Every model in use, as `models://` asset paths.
+    pub fn files(&self) -> BTreeSet<String> {
+        self.by_agent
+            .values()
+            .chain(self.team_default.values())
+            .chain(self.weapons.values())
+            .cloned()
+            .collect()
+    }
+
+    /// The weapon model for a player on `team` holding weapon number
+    /// `code` ([`sightline_demo::weapon`]): every knife is the team's
+    /// default knife.
+    pub fn weapon_for(&self, code: u8, team: Team) -> Option<&str> {
+        let item = weapon_item(code, team)?;
+        self.weapons.get(&item).map(String::as_str)
+    }
+
+    /// Whether a model glb mesh is drawn: an agent's body or gloves, or a
+    /// weapon mesh in its default mesh groups.
+    pub fn draws(&self, mesh: &str) -> bool {
+        keep_mesh(mesh)
+            || self.drawn.contains(mesh)
+            || mesh
+                .split_once('.')
+                .is_some_and(|(stem, _)| self.draw_all.contains(stem))
+    }
+
+    /// The file behind a `models://` asset path.
+    pub fn file_of(&self, asset: &str) -> Option<PathBuf> {
+        let rel = asset.strip_prefix(&format!("{ASSET_SOURCE}://"))?;
+        Some(self.models_dir.join(rel))
+    }
+
     /// The model for a player wearing `agent` on `team`: their own agent,
     /// else the team's default, else none (capsule).
     pub fn for_player(&self, agent: u16, team: Team) -> Option<&str> {
@@ -118,6 +181,30 @@ impl AgentModels {
             .or_else(|| side_of(team).and_then(|s| self.team_default.get(&s)))
             .map(String::as_str)
     }
+}
+
+/// The item of weapon number `code` held on `team` (`weapon_ak47`); a
+/// knife is [`KNIFE_T`] for T and [`KNIFE_CT`] otherwise. awpy names the
+/// incendiary grenade by its class (`incendiary`); its item is
+/// `weapon_incgrenade`.
+pub fn weapon_item(code: u8, team: Team) -> Option<String> {
+    let name = sightline_demo::weapon::weapon_name(code)?;
+    if name == sightline_demo::weapon::KNIFE {
+        return Some(if team == Team::T { KNIFE_T } else { KNIFE_CT }.to_string());
+    }
+    let name = if name == "incendiary" {
+        "incgrenade"
+    } else {
+        name
+    };
+    Some(format!("weapon_{name}"))
+}
+
+/// The file stem of a model path (`weapons/models/ak47/weapon_rif_ak47.vmdl`
+/// → `weapon_rif_ak47`), which Source2Viewer puts before each mesh name.
+fn model_stem(model: &str) -> &str {
+    let file = model.rsplit('/').next().unwrap_or(model);
+    file.strip_suffix(".vmdl").unwrap_or(file)
 }
 
 pub fn side_of(team: Team) -> Option<Side> {
@@ -168,6 +255,8 @@ pub struct ExportJob {
     pub cli: Option<PathBuf>,
     /// Agent item numbers worn in the demo.
     pub agents: BTreeSet<u16>,
+    /// Weapon numbers held in the demo ([`sightline_demo::weapon`]).
+    pub weapons: BTreeSet<u8>,
 }
 
 impl ExportJob {
@@ -184,9 +273,10 @@ impl ExportJob {
         self.models_dir.join(self.build_dir()).join(".export")
     }
 
-    /// The CLI's arguments for one model (module docs).
-    pub fn args(&self, model: &str, out: &Path) -> Vec<OsString> {
-        vec![
+    /// The CLI's arguments for one model (module docs); `clips` for an
+    /// agent, not for a weapon.
+    pub fn args(&self, model: &str, out: &Path, clips: bool) -> Vec<OsString> {
+        let mut args: Vec<OsString> = vec![
             "-i".into(),
             self.pak().into(),
             "-f".into(),
@@ -195,9 +285,12 @@ impl ExportJob {
             out.into(),
             "--gltf_export_format".into(),
             "glb".into(),
-            "--gltf_animation_list".into(),
-            locomotion::clip_list().into(),
-        ]
+        ];
+        if clips {
+            args.push("--gltf_animation_list".into());
+            args.push(locomotion::clip_list().into());
+        }
+        args
     }
 
     /// Resolve the agents and export what's missing. Blocks.
@@ -209,7 +302,9 @@ impl ExportJob {
             .with_context(|| format!("reading {ITEMS_GAME}"))?
             .with_context(|| format!("{ITEMS_GAME} is not in pak01_dir.vpk"))?;
         let text = String::from_utf8(bytes).context("the item list is not UTF-8")?;
-        let list = Agents::from_items_game(&text).context("reading the item list")?;
+        let roots = items::parse(&text).context("reading the item list")?;
+        let list = Agents::from_roots(&roots).context("reading the item list")?;
+        let weapon_list = Weapons::from_roots(&roots);
 
         // Model path -> where its glb goes, relative to the models folder.
         let mut wanted: BTreeMap<String, Option<PathBuf>> = BTreeMap::new();
@@ -219,7 +314,11 @@ impl ExportJob {
                 .or_insert_with(|| model_rel_path(model).map(|r| self.build_dir().join(r)))
                 .clone()
         };
-        let mut out = AgentModels::default();
+        let mut out = AgentModels {
+            models_dir: self.models_dir.clone(),
+            pak: self.pak(),
+            ..AgentModels::default()
+        };
         for &index in &self.agents {
             match list.get(index) {
                 Some(agent) => match rel_of(&agent.model) {
@@ -236,6 +335,40 @@ impl ExportJob {
                 && let Some(rel) = rel_of(&agent.model)
             {
                 out.team_default.insert(side, asset_path(&rel));
+            }
+        }
+        let mut weapon_models = BTreeSet::new();
+        for &code in &self.weapons {
+            let items: Vec<String> = [Team::T, Team::Ct]
+                .into_iter()
+                .filter_map(|team| weapon_item(code, team))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            for item in items {
+                let Some(model) = weapon_list.model(&item) else {
+                    info!("player models: no model for {item}");
+                    continue;
+                };
+                let Some(rel) = rel_of(model) else {
+                    warn!("player models: odd model path {model:?}");
+                    continue;
+                };
+                out.weapons.insert(item, asset_path(&rel));
+                weapon_models.insert(model.to_string());
+            }
+        }
+        for model in &weapon_models {
+            match weapon_meshes(&vpk, model) {
+                Ok(names) if !names.is_empty() => out.drawn.extend(names),
+                Ok(_) => {
+                    warn!("player models: {model}: no embedded default meshes; drawing all");
+                    out.draw_all.insert(model_stem(model).to_string());
+                }
+                Err(e) => {
+                    warn!("player models: {model}: {e:#}; drawing all its meshes");
+                    out.draw_all.insert(model_stem(model).to_string());
+                }
             }
         }
 
@@ -270,7 +403,8 @@ impl ExportJob {
                 if shared.cancel.load(Ordering::Relaxed) {
                     bail!("cancelled");
                 }
-                match self.export_one(&cli, model, rel, &work, shared) {
+                let clips = !weapon_models.contains(model);
+                match self.export_one(&cli, model, rel, &work, shared, clips) {
                     Ok(()) => out.exported += 1,
                     Err(e) => {
                         warn!("player models: {model}: {e:#}");
@@ -285,6 +419,7 @@ impl ExportJob {
         }
         out.by_agent.retain(|_, p| !failed.contains(p));
         out.team_default.retain(|_, p| !failed.contains(p));
+        out.weapons.retain(|_, p| !failed.contains(p));
         Ok(out)
     }
 
@@ -295,6 +430,7 @@ impl ExportJob {
         rel: &Path,
         work: &Path,
         shared: &Arc<Shared>,
+        clips: bool,
     ) -> Result<()> {
         if work.exists() {
             std::fs::remove_dir_all(work)
@@ -303,7 +439,7 @@ impl ExportJob {
         std::fs::create_dir_all(work).with_context(|| format!("creating {}", work.display()))?;
         let name = rel.file_name().context("a model has a file name")?;
         let made = work.join(name);
-        map_import::run_cli(cli, self.args(model, &made), work, shared)?;
+        map_import::run_cli(cli, self.args(model, &made, clips), work, shared)?;
         if !made.is_file() {
             bail!(
                 "Source2Viewer-CLI finished but wrote no {}",
@@ -368,7 +504,31 @@ impl PlayerModels {
     }
 }
 
-fn prepare(cfg: &crate::config::Config, agents: BTreeSet<u16>) -> Result<ExportJob> {
+/// The glb mesh names (`<stem>.<mesh>`) of a weapon model's embedded
+/// meshes that Source2Viewer exports and that are in the default mesh
+/// groups.
+fn weapon_meshes(vpk: &Vpk, model: &str) -> Result<Vec<String>> {
+    let bytes = vpk
+        .read(&format!("{model}_c"))
+        .with_context(|| format!("reading {model}_c"))?
+        .with_context(|| format!("{model}_c is not in pak01_dir.vpk"))?;
+    let parsed = Model::parse(&bytes).with_context(|| format!("reading {model}_c"))?;
+    let stem = model_stem(model);
+    Ok(parsed
+        .exported_meshes()
+        .filter(|m| parsed.is_mesh_in_default_groups(m.index))
+        .filter_map(|m| match &m.kind {
+            MeshKind::Embedded { name, .. } => Some(format!("{stem}.{name}")),
+            MeshKind::Reference(_) => None,
+        })
+        .collect())
+}
+
+fn prepare(
+    cfg: &crate::config::Config,
+    agents: BTreeSet<u16>,
+    weapons: BTreeSet<u8>,
+) -> Result<ExportJob> {
     let models_dir = cfg
         .models_dir
         .clone()
@@ -383,6 +543,7 @@ fn prepare(cfg: &crate::config::Config, agents: BTreeSet<u16>) -> Result<ExportJ
         build,
         cli: cfg.source2viewer_cli.clone(),
         agents,
+        weapons,
     };
     if !job.pak().is_file() {
         bail!("{} not found", job.pak().display());
@@ -399,8 +560,7 @@ fn start_for_demo(
 ) {
     models.cancel();
     models.running = None;
-    let agents = timeline.0.agents();
-    let job = match prepare(&cfg.0, agents) {
+    let job = match prepare(&cfg.0, timeline.0.agents(), timeline.0.weapons()) {
         Ok(job) => job,
         Err(e) => {
             info!("player models: none ({e:#})");
@@ -462,7 +622,8 @@ fn poll_export(mut models: ResMut<PlayerModels>) {
 // the glb's scene, placed at the feet and turned by body yaw through
 // `coords`, posed with the clip `locomotion` picks, held at the time it
 // gives (playback never advances the animation itself). Until it has
-// spawned, or if it can't load, the capsule stays.
+// spawned, or if it can't load, the capsule stays. The weapon held is a
+// second scene, a child of the model's `wpn` bone ([`WeaponModel`]).
 
 /// A mesh from an agent model that is drawn: the third-person body and
 /// gloves. The first-person arms and sleeves, the weapon placeholder and the
@@ -496,7 +657,7 @@ struct ModelCache {
 #[derive(Clone)]
 struct Clips {
     graph: Handle<AnimationGraph>,
-    /// Per [`Motion::slot`]: the clip's node and asset, if the model has it.
+    /// Per [`Clip::slot`]: the clip's node and asset, if the model has it.
     nodes: Vec<Option<(AnimationNodeIndex, Handle<AnimationClip>)>>,
 }
 
@@ -504,16 +665,18 @@ impl Clips {
     fn new(gltf: &Gltf, graphs: &mut Assets<AnimationGraph>) -> Self {
         let mut graph = AnimationGraph::new();
         let root = graph.root;
-        let nodes: Vec<_> = Motion::all()
-            .map(|m| {
-                let name = clip_name(gltf.named_animations.keys().map(|k| &**k), &m.clip())?;
+        let nodes: Vec<_> = Clip::all()
+            .map(|c| {
+                let name = clip_name(gltf.named_animations.keys().map(|k| &**k), &c.name())?;
                 let handle = gltf.named_animations.get(name)?.clone();
                 Some((graph.add_clip(handle.clone(), 1.0, root), handle))
             })
             .collect();
         let missing = nodes.iter().filter(|n| n.is_none()).count();
         if missing > 0 {
-            warn!("player models: a model lacks {missing} of its clips; those fall back to idle");
+            warn!(
+                "player models: a model lacks {missing} of its clips; those fall back to idle or rifle"
+            );
         }
         Self {
             graph: graphs.add(graph),
@@ -521,25 +684,40 @@ impl Clips {
         }
     }
 
-    /// The clip for `motion`, else the idle (standing or crouched), else
-    /// none (unposed).
-    fn get(&self, motion: Motion) -> Option<(usize, &(AnimationNodeIndex, Handle<AnimationClip>))> {
-        let crouched = matches!(
-            motion,
-            Motion::Idle { crouched: true }
-                | Motion::Move {
-                    gait: locomotion::Gait::Crouch,
-                    ..
-                }
-        );
-        [
-            motion,
-            Motion::Idle { crouched },
-            Motion::Idle { crouched: false },
-        ]
-        .into_iter()
-        .find_map(|m| Some((m.slot(), self.nodes.get(m.slot())?.as_ref()?)))
+    /// The clip, else its hold's idle (standing or crouched), else the
+    /// same with the rifle clips, else none (unposed).
+    fn get(&self, clip: Clip) -> Option<(usize, &(AnimationNodeIndex, Handle<AnimationClip>))> {
+        fallbacks(clip)
+            .into_iter()
+            .find_map(|c| Some((c.slot(), self.nodes.get(c.slot())?.as_ref()?)))
     }
+}
+
+/// The clips tried, in order, for `clip` ([`Clips::get`]).
+fn fallbacks(clip: Clip) -> [Clip; 5] {
+    let idle = Motion::Idle {
+        crouched: clip.motion.crouched(),
+    };
+    let rifle = locomotion::Hold::Rifle;
+    [
+        clip,
+        Clip {
+            motion: idle,
+            ..clip
+        },
+        Clip {
+            hold: rifle,
+            ..clip
+        },
+        Clip {
+            hold: rifle,
+            motion: idle,
+        },
+        Clip {
+            hold: rifle,
+            motion: Motion::Idle { crouched: false },
+        },
+    ]
 }
 
 #[derive(Component)]
@@ -549,8 +727,10 @@ struct PlayerModel {
     team: Team,
     gltf: Handle<Gltf>,
     rig: Rig,
-    /// Which clip ([`Motion::slot`]) is playing, once one is.
+    /// Which clip ([`Clip::slot`]) is playing, once one is.
     playing: Option<usize>,
+    /// The weapon's model path and its [`WeaponModel`] entity.
+    weapon: Option<(String, Entity)>,
 }
 
 enum Rig {
@@ -558,8 +738,13 @@ enum Rig {
     Loading,
     /// The scene is spawning.
     Spawning(Clips),
-    /// Spawned: the entities with an `AnimationPlayer`.
-    Ready { clips: Clips, players: Vec<Entity> },
+    /// Spawned: the entities with an `AnimationPlayer`, and the `wpn`
+    /// bone the weapon hangs from.
+    Ready {
+        clips: Clips,
+        players: Vec<Entity>,
+        wpn: Option<Entity>,
+    },
 }
 
 /// Spawn, swap and drop model entities to match who is alive at the
@@ -616,6 +801,7 @@ fn sync_models(
                 gltf,
                 rig: Rig::Loading,
                 playing: None,
+                weapon: None,
             },
             Transform::default(),
             Visibility::Hidden,
@@ -670,20 +856,26 @@ fn sync_models(
 /// What `rig_model` changes on each mesh of a spawned model.
 type MeshParts = (
     Option<&'static GltfMeshName>,
+    Option<&'static crate::model_textures::ModelPrimitive>,
     &'static mut Visibility,
     &'static mut MeshMaterial3d<StandardMaterial>,
 );
 
 /// A model's scene has spawned: hide all but the body and gloves, paint
-/// them in team colours and hand the clips to its animation players.
+/// them (their textures, else team colours) and hand the clips to its
+/// animation players.
+#[allow(clippy::too_many_arguments)]
 fn rig_model(
     ready: On<WorldInstanceReady>,
     mut commands: Commands,
     assets: Res<Assets3d>,
+    textures: Res<crate::model_textures::ModelTextures>,
+    view: Res<crate::scene::SceneView>,
     mut models: Query<&mut PlayerModel>,
     children: Query<&Children>,
     mut meshes: Query<MeshParts, With<Mesh3d>>,
     animated: Query<(), With<AnimationPlayer>>,
+    names: Query<&Name>,
 ) {
     let root = ready.entity;
     let Ok(mut model) = models.get_mut(root) else {
@@ -695,10 +887,24 @@ fn rig_model(
     let clips = clips.clone();
     let paint = team_material(&assets, model.team);
     let mut players = Vec::new();
+    let mut wpn = None;
     for e in children.iter_descendants(root) {
-        if let Ok((name, mut vis, mut mat)) = meshes.get_mut(e) {
-            if name.is_some_and(|n| keep_mesh(&n.0)) {
-                mat.0 = paint.clone();
+        if wpn.is_none() && names.get(e).is_ok_and(|n| n.as_str() == WPN_BONE) {
+            wpn = Some(e);
+        }
+        if let Ok((name, prim, mut vis, mut mat)) = meshes.get_mut(e) {
+            if let Some(name) = name.filter(|n| keep_mesh(&n.0)) {
+                mat.0 = crate::model_textures::chosen(
+                    view.textures,
+                    &textures,
+                    &name.0,
+                    prim.map(|p| p.primitive),
+                    &paint,
+                )
+                .clone();
+                commands
+                    .entity(e)
+                    .insert(crate::model_textures::TeamPaint(paint.clone()));
             } else {
                 *vis = Visibility::Hidden;
             }
@@ -710,7 +916,213 @@ fn rig_model(
             players.push(e);
         }
     }
-    model.rig = Rig::Ready { clips, players };
+    if wpn.is_none() {
+        warn!(
+            "player models: {} has no {WPN_BONE} bone; no weapon",
+            model.path
+        );
+    }
+    model.rig = Rig::Ready {
+        clips,
+        players,
+        wpn,
+    };
+}
+
+/// The player model's bone the weapon is held by, and the weapon model's
+/// node that goes on it (research §19.10).
+const WPN_BONE: &str = "wpn";
+const WEAPON_NODE: &str = "weapon";
+
+/// A weapon in a player's hand: a child of the player model's `wpn` bone.
+/// Hidden until [`rig_weapon`] has placed it.
+#[derive(Component)]
+struct WeaponModel {
+    path: String,
+    team: Team,
+    gltf: Handle<Gltf>,
+    /// The scene has been asked for.
+    spawning: bool,
+}
+
+/// Give each ready model the weapon its player holds at the playhead:
+/// swap it when the weapon changes, start its scene once the glb loads.
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
+fn sync_weapons(
+    mut commands: Commands,
+    demo: Res<DemoTimeline>,
+    playback: Res<Playback>,
+    mut models: ResMut<PlayerModels>,
+    mut cache: ResMut<ModelCache>,
+    asset_server: Res<AssetServer>,
+    gltfs: Res<Assets<Gltf>>,
+    mut poses: Local<Vec<PlayerPose>>,
+    mut players: Query<&mut PlayerModel>,
+    mut weapons: Query<(Entity, &mut WeaponModel)>,
+) {
+    let ModelsState::Ready(agents) = &models.state else {
+        return;
+    };
+    let agents = Arc::clone(agents);
+    demo.0.players_at(playback.tick, &mut poses);
+    for mut model in &mut players {
+        let Rig::Ready {
+            wpn: Some(bone), ..
+        } = model.rig
+        else {
+            continue;
+        };
+        let Some(pose) = poses.iter().find(|p| p.player == model.player && p.alive) else {
+            continue;
+        };
+        let want = agents
+            .weapon_for(pose.weapon, model.team)
+            .filter(|p| !cache.broken.contains(*p));
+        if want == model.weapon.as_ref().map(|(p, _)| p.as_str()) {
+            continue;
+        }
+        if let Some((_, e)) = model.weapon.take() {
+            commands.entity(e).try_despawn();
+        }
+        let Some(path) = want else {
+            continue;
+        };
+        let gltf = cache
+            .gltf
+            .entry(path.to_string())
+            .or_insert_with(|| asset_server.load::<Gltf>(path.to_string()))
+            .clone();
+        let e = commands
+            .spawn((
+                WeaponModel {
+                    path: path.to_string(),
+                    team: model.team,
+                    gltf,
+                    spawning: false,
+                },
+                Transform::default(),
+                Visibility::Hidden,
+                ChildOf(bone),
+            ))
+            .id();
+        model.weapon = Some((path.to_string(), e));
+    }
+
+    let mut pending = 0;
+    for (e, mut w) in &mut weapons {
+        if w.spawning {
+            continue;
+        }
+        let Some(gltf) = gltfs.get(&w.gltf) else {
+            if let LoadState::Failed(err) = asset_server.load_state(&w.gltf) {
+                // Its player drops it next frame (`want` is then none).
+                warn!("player models: {} did not load: {err}", w.path);
+                cache.broken.insert(w.path.clone());
+                w.spawning = true;
+            } else {
+                pending += 1;
+            }
+            continue;
+        };
+        let Some(scene) = gltf
+            .default_scene
+            .clone()
+            .or_else(|| gltf.scenes.first().cloned())
+        else {
+            warn!("player models: {} has no scene", w.path);
+            cache.broken.insert(w.path.clone());
+            w.spawning = true;
+            continue;
+        };
+        w.spawning = true;
+        commands.entity(e).insert(WorldAssetRoot(scene));
+        pending += 1;
+    }
+    models.pending += pending;
+}
+
+/// What `rig_weapon` changes on each mesh of a spawned weapon.
+type WeaponParts = (
+    Option<&'static GltfMeshName>,
+    Option<&'static crate::model_textures::ModelPrimitive>,
+    &'static mut Visibility,
+    &'static mut MeshMaterial3d<StandardMaterial>,
+);
+
+/// A weapon's scene has spawned: hide the meshes outside its default mesh
+/// groups, paint the rest, and offset its root so that its `weapon` node
+/// sits on the bone: root = inverse(`weapon` node relative to the root).
+#[allow(clippy::too_many_arguments)]
+fn rig_weapon(
+    ready: On<WorldInstanceReady>,
+    mut commands: Commands,
+    assets: Res<Assets3d>,
+    models: Res<PlayerModels>,
+    textures: Res<crate::model_textures::ModelTextures>,
+    view: Res<crate::scene::SceneView>,
+    mut weapons: Query<(&WeaponModel, &mut Transform, &mut Visibility)>,
+    children: Query<&Children>,
+    mut meshes: Query<WeaponParts, (With<Mesh3d>, Without<WeaponModel>)>,
+    nodes: Query<(&Transform, &ChildOf, Option<&Name>), Without<WeaponModel>>,
+) {
+    let root = ready.entity;
+    let Ok((weapon, mut root_transform, mut root_vis)) = weapons.get_mut(root) else {
+        return;
+    };
+    let ModelsState::Ready(agents) = &models.state else {
+        return;
+    };
+    let paint = team_material(&assets, weapon.team);
+    let mut node = None;
+    for e in children.iter_descendants(root) {
+        if node.is_none()
+            && nodes
+                .get(e)
+                .is_ok_and(|(_, _, n)| n.is_some_and(|n| n.as_str() == WEAPON_NODE))
+        {
+            node = Some(e);
+        }
+        let Ok((name, prim, mut vis, mut mat)) = meshes.get_mut(e) else {
+            continue;
+        };
+        match name.filter(|n| agents.draws(&n.0)) {
+            Some(name) => {
+                mat.0 = crate::model_textures::chosen(
+                    view.textures,
+                    &textures,
+                    &name.0,
+                    prim.map(|p| p.primitive),
+                    &paint,
+                )
+                .clone();
+                commands
+                    .entity(e)
+                    .insert(crate::model_textures::TeamPaint(paint.clone()));
+            }
+            None => *vis = Visibility::Hidden,
+        }
+    }
+    let Some(node) = node else {
+        warn!(
+            "player models: {} has no {WEAPON_NODE} node; not drawn",
+            weapon.path
+        );
+        return;
+    };
+    // The `weapon` node relative to the root: its transform and its
+    // parents', up to (not including) the root.
+    let mut relative = Transform::IDENTITY;
+    let mut at = node;
+    while at != root {
+        let Ok((t, parent, _)) = nodes.get(at) else {
+            warn!("player models: {} has an odd node tree", weapon.path);
+            return;
+        };
+        relative = t.mul_transform(relative);
+        at = parent.parent();
+    }
+    *root_transform = Transform::from_matrix(relative.to_matrix().inverse());
+    *root_vis = Visibility::Inherited;
 }
 
 /// Place, turn and pose each ready model at the playhead, and hide the
@@ -740,7 +1152,7 @@ fn pose_models(
         let pose = poses
             .iter()
             .find(|p| p.player == *who && p.alive && Some(p.player) != hidden);
-        let (Some(pose), Rig::Ready { clips, players }) = (pose, &*rig) else {
+        let (Some(pose), Rig::Ready { clips, players, .. }) = (pose, &*rig) else {
             *vis = Visibility::Hidden;
             continue;
         };
@@ -753,12 +1165,16 @@ fn pose_models(
         )));
         transform.rotation =
             Quat::from_xyzw(r.x as f32, r.y as f32, r.z as f32, r.w as f32).normalize();
-        let motion = locomotion::choose(pose.velocity, pose.body_yaw, pose.crouched);
-        let clip = clips.get(motion).map(|(slot, (node, handle))| {
+        let wanted = Clip {
+            hold: sightline_demo::weapon::hold(pose.weapon),
+            motion: locomotion::choose(pose.velocity, pose.body_yaw, pose.crouched),
+        };
+        let clip = clips.get(wanted).map(|(slot, (node, handle))| {
             let duration = anim_clips
                 .get(handle)
                 .map_or(0.0, |c| f64::from(c.duration()));
-            let time = locomotion::clip_time(motion, pose.travelled, seconds, duration);
+            let shown = Clip::all().nth(slot).unwrap_or(wanted);
+            let time = locomotion::clip_time(shown, pose.travelled, seconds, duration);
             (slot, *node, time as f32)
         });
         for &e in players {
@@ -836,6 +1252,7 @@ mod tests {
             build: 14_123,
             cli: None,
             agents: BTreeSet::new(),
+            weapons: BTreeSet::new(),
         };
         assert_eq!(job.build_dir(), PathBuf::from(format!("14123-{CLIP_SET}")));
         assert_eq!(
@@ -846,7 +1263,7 @@ mod tests {
         );
         let out = Path::new("W").join("x.glb");
         let args: Vec<String> = job
-            .args("agents/models/x/x.vmdl", &out)
+            .args("agents/models/x/x.vmdl", &out, true)
             .into_iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
@@ -865,6 +1282,74 @@ mod tests {
                 &locomotion::clip_list(),
             ]
         );
+        // Weapons have no clips of their own.
+        let args: Vec<String> = job
+            .args("weapons/models/ak47/weapon_rif_ak47.vmdl", &out, false)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(!args.iter().any(|a| a == "--gltf_animation_list"));
+        assert_eq!(args[3], "weapons/models/ak47/weapon_rif_ak47.vmdl_c");
+    }
+
+    #[test]
+    fn knives_are_the_teams_default() {
+        use sightline_demo::weapon::{NO_WEAPON, weapon_code};
+        let knife = weapon_code(Some("knife_karambit"));
+        assert_eq!(weapon_item(knife, Team::T).as_deref(), Some(KNIFE_T));
+        assert_eq!(weapon_item(knife, Team::Ct).as_deref(), Some(KNIFE_CT));
+        assert_eq!(
+            weapon_item(weapon_code(Some("ak47")), Team::Ct).as_deref(),
+            Some("weapon_ak47")
+        );
+        assert_eq!(
+            weapon_item(weapon_code(Some("incendiary")), Team::Ct).as_deref(),
+            Some("weapon_incgrenade")
+        );
+        assert_eq!(weapon_item(NO_WEAPON, Team::T), None);
+
+        let mut agents = AgentModels::default();
+        agents
+            .weapons
+            .insert(KNIFE_T.into(), "models://t_knife.glb".into());
+        assert_eq!(
+            agents.weapon_for(knife, Team::T),
+            Some("models://t_knife.glb")
+        );
+        assert_eq!(agents.weapon_for(knife, Team::Ct), None);
+    }
+
+    #[test]
+    fn weapons_draw_their_default_mesh_groups() {
+        let mut agents = AgentModels::default();
+        agents.drawn.insert("weapon_rif_ak47.body_hd".into());
+        agents.draw_all.insert("weapon_pist_glock18".into());
+        assert!(agents.draws("weapon_rif_ak47.body_hd"));
+        assert!(!agents.draws("weapon_rif_ak47.body_legacy"));
+        assert!(agents.draws("weapon_pist_glock18.anything"));
+        assert!(agents.draws("ctm_sas.thirdperson_body"));
+        assert!(!agents.draws("ctm_sas.firstperson_sleeves"));
+        assert_eq!(
+            model_stem("weapons/models/ak47/weapon_rif_ak47.vmdl"),
+            "weapon_rif_ak47"
+        );
+    }
+
+    #[test]
+    fn clips_fall_back_to_idle_then_rifle() {
+        let walk = Motion::all()
+            .find(|m| !matches!(m, Motion::Idle { .. }) && !m.crouched())
+            .expect("a standing move");
+        let clip = Clip {
+            hold: locomotion::Hold::Pistol,
+            motion: walk,
+        };
+        let f = fallbacks(clip);
+        assert_eq!(f[0], clip);
+        assert_eq!(f[1].hold, locomotion::Hold::Pistol);
+        assert_eq!(f[1].motion, Motion::Idle { crouched: false });
+        assert_eq!(f[2].hold, locomotion::Hold::Rifle);
+        assert_eq!(f[2].motion, walk);
     }
 
     #[test]

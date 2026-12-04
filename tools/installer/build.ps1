@@ -7,7 +7,8 @@
 #      (a Windows GUI program: no console window behind the app).
 #      The exe carries the icon and a version block (crates\sightline-app\build.rs).
 #   2. The icon, assets\branding\sightline.ico (from make-icon.ps1).
-#   3. notice.rtf, the text the installer's second page shows.
+#   3. notice.rtf, the text the installer's second page shows, and the banner
+#      and dialog bitmaps (make-bitmaps.ps1, from the logo).
 #   4. candle + light with WixUIExtension and WixUtilExtension.
 # Sources for the WiX parts: docs/research.md §20.5.
 
@@ -64,6 +65,11 @@ $rtf = "{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fswiss Segoe UI;}}\viewkind4\
 $notice = Join-Path $out "notice.rtf"
 [System.IO.File]::WriteAllText($notice, $rtf, [System.Text.Encoding]::ASCII)
 
+# The branded bitmaps for the installer's pages.
+& (Join-Path $PSScriptRoot "make-bitmaps.ps1") -Out $out
+$banner = Join-Path $out "banner.bmp"
+$dialog = Join-Path $out "dialog.bmp"
+
 # 4. candle + light.
 $candle = Join-Path $WixDir "candle.exe"
 $light = Join-Path $WixDir "light.exe"
@@ -74,6 +80,7 @@ $msi = Join-Path $out "Sightline-$version-x64.msi"
 
 & $candle -nologo -arch x64 -ext WixUIExtension -ext WixUtilExtension `
     "-dVersion=$version" "-dExe=$exe" "-dIcon=$ico" "-dNotice=$notice" `
+    "-dBanner=$banner" "-dDialog=$dialog" `
     -out $obj $wxs
 if ($LASTEXITCODE -ne 0) { throw "candle failed ($LASTEXITCODE)" }
 

@@ -152,6 +152,9 @@ pub struct PathView {
     /// How the viewport gets to the next view; [`apply_transform`] resets it
     /// to [`CameraMove::Auto`].
     pub next: CameraMove,
+    /// Player view shows the selected follow shot's camera (behind the
+    /// player), not their eyes, so their body stays drawn.
+    pub follow: bool,
 }
 
 /// How the viewport camera moves to a changed view.
@@ -200,9 +203,10 @@ impl PathView {
     }
 
     /// The player the viewport is looking out of, whose own body and view
-    /// arrow are hidden so they don't block the view.
+    /// arrow are hidden so they don't block the view (not a follow camera,
+    /// which looks at them).
     pub fn inside_player(&self) -> Option<u16> {
-        self.watch.filter(|_| self.pose.is_some())
+        self.watch.filter(|_| self.pose.is_some() && !self.follow)
     }
 
     /// The player whose body the scene hides: the one the viewport looks
@@ -490,6 +494,13 @@ pub struct Glide {
     /// `PathView::wanted` and `watch` last frame.
     wanted: bool,
     watch: Option<u16>,
+}
+
+impl Glide {
+    /// Whether a glide is under way (it needs a frame each refresh).
+    pub fn active(&self) -> bool {
+        self.from.is_some()
+    }
 }
 
 /// Cubic ease in and out, `t` in 0..=1.

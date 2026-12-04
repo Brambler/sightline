@@ -114,12 +114,13 @@ impl RenderFormat {
 
     /// FFmpeg's encoder arguments of a video preset, copied from HLAE's
     /// (research §15), for re-encoding its video with the crosshair drawn
-    /// on (research §23.12). `None` for image sequences and `Custom`.
-    pub fn encoder_args(self) -> Option<&'static [&'static str]> {
-        Some(match self {
-            Self::Mp4 => FramesVideo::Mp4.encoder_args(),
+    /// on (research §23.12). MP4 is at `mp4_crf` ([`mp4_encoder_args`]).
+    /// `None` for image sequences and `Custom`.
+    pub fn encoder_args(self, mp4_crf: u8) -> Option<Vec<String>> {
+        let args: &[&str] = match self {
+            Self::Mp4 => return Some(mp4_encoder_args(mp4_crf)),
             Self::Mp4Lossless => &["-c:v", "libx264rgb", "-preset", "ultrafast", "-crf", "0"],
-            Self::AviLossless => FramesVideo::Avi.encoder_args(),
+            Self::AviLossless => return Some(FramesVideo::Avi.encoder_args(mp4_crf)),
             Self::ProRes422Hq => &[
                 "-c:v",
                 "prores_ks",
@@ -129,8 +130,62 @@ impl RenderFormat {
                 "yuv422p10le",
             ],
             _ => return None,
-        })
+        };
+        Some(args.iter().map(|a| a.to_string()).collect())
     }
+}
+
+/// The CRF of HLAE's `afxFfmpegYuv420p`, and so the MP4 quality Sightline
+/// records at unless told otherwise (research §15.1).
+pub const HLAE_MP4_CRF: u8 = 22;
+/// The CRFs the MP4 quality takes. libx264's 8-bit scale is 0-51; 0 would
+/// be lossless only in the High 4:4:4 Predictive profile, which yuv420p
+/// doesn't give, so lossless stays the "MP4 lossless" format (research
+/// §15.1).
+pub const MP4_CRF_RANGE: std::ops::RangeInclusive<u8> = 1..=51;
+/// The MP4 quality choices the Output tab offers, best last. Any other CRF
+/// in [`MP4_CRF_RANGE`] shows as Custom.
+pub const MP4_QUALITY_LEVELS: [(&str, u8); 3] =
+    [("Standard", HLAE_MP4_CRF), ("High", 18), ("Very high", 14)];
+
+/// The MP4 quality's name in the Output tab: one of
+/// [`MP4_QUALITY_LEVELS`], else "Custom".
+pub fn mp4_quality_label(crf: u8) -> &'static str {
+    MP4_QUALITY_LEVELS
+        .iter()
+        .find(|(_, c)| *c == crf)
+        .map_or("Custom", |(l, _)| l)
+}
+
+/// FFmpeg's encoder arguments for an MP4 at `crf`: HLAE's
+/// `afxFfmpegYuv420p` with its `-crf 22` replaced.
+pub fn mp4_encoder_args(crf: u8) -> Vec<String> {
+    let crf = crf.to_string();
+    [
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "slow", "-crf", &crf,
+    ]
+    .iter()
+    .map(|a| a.to_string())
+    .collect()
+}
+
+/// The HLAE recording setting for an MP4 at `crf`, when it isn't HLAE's
+/// own CRF: its name and the command that adds it
+/// (`mirv_streams settings add ffmpeg <name> "<options>"`, research
+/// §15.1). HLAE refuses names starting with `afx` and a second setting of
+/// the same name; the name carries the CRF, so one already there from an
+/// earlier batch in the same game is the same setting. Like HLAE's own, it
+/// writes `video.mp4` in the take folder (`ADVANCEDFX_FFMPEG_DEFAULT_PATH`).
+pub fn mp4_setting(crf: u8) -> Option<(String, String)> {
+    if crf == HLAE_MP4_CRF {
+        return None;
+    }
+    let name = format!("sightlineMp4Crf{crf}");
+    let command = format!(
+        "mirv_streams settings add ffmpeg {name} \"{} {{QUOTE}}{{AFX_OUTPUT_FILE}}{{QUOTE}}\"",
+        mp4_encoder_args(crf).join(" ")
+    );
+    Some((name, command))
 }
 
 /// The image type of an image sequence.
@@ -201,13 +256,12 @@ impl FramesVideo {
         }
     }
 
-    /// FFmpeg's encoder arguments, copied from HLAE's preset.
-    pub fn encoder_args(self) -> &'static [&'static str] {
+    /// FFmpeg's encoder arguments, copied from HLAE's preset; MP4 at
+    /// `mp4_crf`.
+    pub fn encoder_args(self, mp4_crf: u8) -> Vec<String> {
         match self {
-            Self::Mp4 => &[
-                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "slow", "-crf", "22",
-            ],
-            Self::Avi => &["-c:v", "huffyuv"],
+            Self::Mp4 => mp4_encoder_args(mp4_crf),
+            Self::Avi => vec!["-c:v".to_string(), "huffyuv".to_string()],
         }
     }
 }
@@ -445,6 +499,44 @@ mod tests {
             RenderFormat::Mp4.preset(),
             Some(crate::render::DEFAULT_PRESET)
         );
+    }
+
+    #[test]
+    fn mp4_quality_follows_hlaes_preset() {
+        // HLAE's afxFfmpegYuv420p options (research §15.1), CRF swapped.
+        assert_eq!(
+            mp4_encoder_args(HLAE_MP4_CRF).join(" "),
+            "-c:v libx264 -pix_fmt yuv420p -preset slow -crf 22"
+        );
+        assert_eq!(mp4_encoder_args(14)[7], "14");
+        assert_eq!(
+            RenderFormat::Mp4.encoder_args(18),
+            Some(mp4_encoder_args(18))
+        );
+        assert_eq!(FramesVideo::Mp4.encoder_args(18), mp4_encoder_args(18));
+        // Lossless formats ignore it.
+        assert_eq!(
+            RenderFormat::AviLossless.encoder_args(18),
+            RenderFormat::AviLossless.encoder_args(30)
+        );
+        // HLAE's own CRF needs no setting; any other adds one, never
+        // named afx… (HLAE refuses those).
+        assert_eq!(mp4_setting(HLAE_MP4_CRF), None);
+        let (name, add) = mp4_setting(18).unwrap();
+        assert_eq!(name, "sightlineMp4Crf18");
+        assert_eq!(
+            add,
+            "mirv_streams settings add ffmpeg sightlineMp4Crf18 \
+             \"-c:v libx264 -pix_fmt yuv420p -preset slow -crf 18 \
+             {QUOTE}{AFX_OUTPUT_FILE}{QUOTE}\""
+        );
+        // Labels.
+        assert_eq!(mp4_quality_label(22), "Standard");
+        assert_eq!(mp4_quality_label(14), "Very high");
+        assert_eq!(mp4_quality_label(20), "Custom");
+        for (_, crf) in MP4_QUALITY_LEVELS {
+            assert!(MP4_CRF_RANGE.contains(&crf));
+        }
     }
 
     #[test]

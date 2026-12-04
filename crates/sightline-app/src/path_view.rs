@@ -322,6 +322,7 @@ pub fn draw_paths(
     camera: Query<&GlobalTransform, With<ViewportCamera>>,
     mut state: Local<RingState>,
     mut gizmos: Gizmos<PathGizmos>,
+    redraw: Option<bevy::prelude::ResMut<crate::redraw::Redraw>>,
 ) {
     let now = time.elapsed_secs_f64();
     let aspect = f64::from(view.frame_aspect());
@@ -334,6 +335,12 @@ pub fn draw_paths(
             state.ring = key.map(|k| (ring_centre(k, aspect), now));
         }
         state.paths.clone_from(&doc.paths);
+    }
+    // The ring spreads over the next frames: ask for them.
+    if state.ring.is_some()
+        && let Some(mut redraw) = redraw
+    {
+        redraw.keep();
     }
     let cam = camera.single().ok();
     // Looking through the path camera: the gizmos would sit in the lens.

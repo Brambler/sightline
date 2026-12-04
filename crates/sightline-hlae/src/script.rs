@@ -34,6 +34,9 @@
 //!   view after the campath was applied).
 //! - `receipt_clock.campath.xml`: one key per rendered frame, at campath
 //!   time, with `x` = demo time, `y` = demo tick, `z` = client curtime.
+//! - `progress.campath.xml`: while recording, rewritten every second of
+//!   footage with one key whose time is the frames recorded so far (the
+//!   time left in Sightline's progress view).
 //! - `done.campath.xml`: an empty campath written after the receipts, so
 //!   Sightline never reads a half-written receipt.
 //! - `failed-<why>.campath.xml`: why the shot was skipped.
@@ -76,7 +79,9 @@
 //! **Visual settings** ([`ShotLook`], research §16-17, §22.13). Each shot
 //! has its own look: cvars (the HUD, radar, X-ray, the build number, names
 //! over players, the FPS/ping readouts, sky, fog, ...), HLAE commands with
-//! the commands that undo them (kill feed, viewmodel, noflash), whether the
+//! the commands that undo them (kill feed, viewmodel), commands run before
+//! the shot's seek with theirs (noflash: HLAE scales the flash only as the
+//! demo sends it, and the seek resends it; research §22.13), whether the
 //! demo panels are hidden, and whether names are replaced.
 //! [`ScriptConfig::options`] is every cvar any shot sets. The script finds
 //! each by index like `host_framerate` (so a hidden cvar is found too),
@@ -122,6 +127,27 @@
 //! target, the rendered view within [`POV_EYE_TOLERANCE`] units of the
 //! target's `getRenderEyeOrigin()`, and health above 0. A frame that fails
 //! ends the take and marks the shot `failed-pov-<mode|target|view|dead>`.
+//!
+//! **Follow shots** ([`PovConfig::follow`], research §24) are POV shots whose
+//! camera hangs behind the player instead of in their eyes. Once the seek
+//! lands the script turns the director and observer smoothing off as for a
+//! POV shot and sets `spec_mode 4` (roaming: the player's body is drawn and
+//! the first-person weapon isn't), re-sent every 25 frames until the
+//! observer mode reads 4 (a `roam-frames<n>-…` marker records the wait). It
+//! never arms in another mode: right after the first seek the spectator stays
+//! in-eye while the demo loads, and a stray read of no pawn there armed the
+//! first real run in-eye. It fails the shot (`failed-follow-roam`) on the POV
+//! deadline. From arming on, every
+//! `cViewRenderSetupView` returns the camera: the pawn's
+//! `getRenderEyeOrigin()` plus the offset in the frame of the smoothed aim's
+//! yaw, looking along the smoothed `getRenderEyeAngles()` (or at the eyes),
+//! then turned, tilted and rolled (`followPose`), at the shot's FOV or
+//! [`FOLLOW_FOV`] (`sightline_core::FollowCamera::view` and `AimSmoother`
+//! are the same sums; the smoothing restarts from the raw aim
+//! on every frame before the shot's start, as the app's preview does). The
+//! view receipt holds the returned view. Once the player is dead the last
+//! view is held. A recorded frame fails the shot (`failed-follow-<mode|target>`)
+//! if the spectator is in-eye, or if the player has no pawn before any view.
 
 use serde::{Deserialize, Serialize};
 
@@ -138,6 +164,11 @@ pub struct ScriptConfig {
     pub lead_in: f64,
     /// `mirv_streams record screen settings <preset>`, if any.
     pub preset: Option<String>,
+    /// HLAE commands Sightline itself runs once, before the user's
+    /// commands: adding the MP4 setting [`preset`](Self::preset) names when
+    /// it isn't HLAE's own (`crate::output::mp4_setting`, research §15.1).
+    #[serde(default)]
+    pub setup: Vec<String>,
     /// `mirv_streams record format <tga|bmp>`, sent only for an image
     /// sequence (research §15).
     #[serde(default)]
@@ -203,6 +234,12 @@ pub struct ShotLook {
     pub commands: Vec<String>,
     /// What undoes them, run after the shot (last first).
     pub undo: Vec<String>,
+    /// HLAE commands that must run before the shot's seek: `mirv_noflash`
+    /// changes a value only as the demo sends it, and a seek resends it
+    /// (research §22.13).
+    pub seek_commands: Vec<String>,
+    /// What undoes them, run before the next shot's seek (last first).
+    pub seek_undo: Vec<String>,
     /// Show players as "Player 1", "Player 2", ...
     pub replace_names: bool,
     /// The crosshair Sightline draws on the frames after CS2 closes (POV
@@ -220,9 +257,14 @@ pub struct ShotLook {
 pub struct PovConfig {
     /// SteamID64 in decimal, compared with `BigInt(steamid)` in the script.
     pub steamid: String,
-    /// `mirv_fov <fov>` for the shot, else the game's.
+    /// `mirv_fov <fov>` for the shot, else the game's. A follow shot
+    /// returns it with its view instead, else [`FOLLOW_FOV`].
     #[serde(default)]
     pub fov: Option<f64>,
+    /// A follow shot: the camera hangs off the player's eyes, the spectator
+    /// roams (see the module docs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow: Option<sightline_core::FollowCamera>,
 }
 
 /// A cvar a recording option sets for the length of a batch.
@@ -263,6 +305,9 @@ pub const POV_ACQUIRE_MS: u32 = 60_000;
 /// death tick (research §22.11).
 pub const POV_EYE_TOLERANCE: f64 = 1.0;
 
+/// A follow shot's FOV when it has none: the app's Player view's.
+pub const FOLLOW_FOV: f64 = 90.0;
+
 const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and POV shots through HLAE and saves
 // receipts of what the game rendered. Safe to load twice: every callback is
 // registered under one name and replaced.
@@ -291,6 +336,8 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 	var options = [];
 	// The previous shot's undo commands, run before the next shot's.
 	var undo = [];
+	// The same for the commands run before a shot's seek.
+	var seekUndo = [];
 	var anyPanels = false;
 	for (var si = 0; si < cfg.shots.length; si++) if (cfg.shots[si].look.hide_panels) anyPanels = true;
 	var POV = __SIGHTLINE_POV__;
@@ -299,6 +346,10 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 	// The demo tick when the spectator was sent to the player.
 	var povTick;
 	var fovSet = false;
+	// A follow shot's smoothed aim [pitch, yaw], and the last view it returned
+	// (held once the player is dead).
+	var aim = null;
+	var held = null;
 
 	function log(m) { mirv.message('[sightline] ' + m + '\n'); }
 
@@ -469,6 +520,20 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		log('replaced ' + k + ' names');
 	}
 
+	// Before a shot's seek: the previous shot's seek commands undone, then
+	// this shot's (mirv_noflash acts only on values the seek resends).
+	function seekLook() {
+		unSeekLook();
+		var l = shot.look;
+		for (var i = 0; i < l.seek_commands.length; i++) mirv.exec(l.seek_commands[i]);
+		seekUndo = l.seek_undo.slice();
+	}
+
+	function unSeekLook() {
+		for (var i = seekUndo.length - 1; i >= 0; i--) mirv.exec(seekUndo[i]);
+		seekUndo = [];
+	}
+
 	function doLook() {
 		unLook();
 		var l = shot.look;
@@ -478,6 +543,15 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 	}
 
 	function shotFps() { return shot && shot.fps > 0 ? shot.fps : cfg.fps; }
+	// Every second of footage, the frames this shot has recorded so far, as
+	// the time of the one key in progress.campath.xml (Sightline's time left).
+	function progress() {
+		if (view.size % Math.max(1, Math.round(shotFps())) !== 0) return;
+		var p = new AdvancedfxCampath();
+		p.add(view.size, new AdvancedfxCampathValue(new AdvancedfxMathVector3(0, 0, 0),
+			new AdvancedfxMathQuaternion(1, 0, 0, 0), 90, false));
+		p.save(shot.dir + '\\progress.campath.xml');
+	}
 
 	function leadIn() { return shot && shot.lead_in > 0 ? shot.lead_in : cfg.lead_in; }
 
@@ -537,6 +611,53 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		return null;
 	}
 
+	function wrap(d) { return ((d + 180) % 360 + 360) % 360 - 180; }
+
+	// A follow shot's camera this frame (research §24), or the held view.
+	function followView(demoTime) {
+		var f = shot.pov.follow;
+		var c = mirv.getEntityFromIndex(pov);
+		var pi = c ? pawnIndex(c) : undefined;
+		var p = pi === undefined ? null : mirv.getEntityFromIndex(pi);
+		if (!p || p.getHealth() <= 0) return held;
+		var eye = p.getRenderEyeOrigin(), ang = p.getRenderEyeAngles();
+		if (aim === null || demoTime < shot.start_time) {
+			aim = [ang[0], wrap(ang[1])];
+		} else {
+			var a = f.smoothing > 0 ? 1 - Math.exp(-1 / shotFps() / f.smoothing) : 1;
+			aim = [aim[0] + a * (ang[0] - aim[0]), wrap(aim[1] + a * wrap(ang[1] - aim[1]))];
+		}
+		var v = followPose(f, eye, aim);
+		held = { x: v[0], y: v[1], z: v[2], rX: v[3], rY: v[4], rZ: v[5], fov: shot.pov.fov || POV.follow_fov };
+		return held;
+	}
+
+	// sightline_core::FollowCamera::view: [x, y, z, pitch, yaw, roll] for
+	// eyes at eye and the smoothed aim [pitch, yaw].
+	function followPose(f, eye, aim) {
+		var yaw = aim[1] * Math.PI / 180, s = Math.sin(yaw), co = Math.cos(yaw);
+		var x = eye[0] - co * f.back + s * f.right;
+		var y = eye[1] - s * f.back - co * f.right;
+		var z = eye[2] + f.up;
+		var rX = aim[0] * f.follow_pitch, rY = aim[1];
+		if (f.look === 'Player') {
+			var dx = eye[0] - x, dy = eye[1] - y, dz = eye[2] - z;
+			var flat = Math.sqrt(dx * dx + dy * dy);
+			if (flat > 1) rY = Math.atan2(dy, dx) * 180 / Math.PI;
+			rX = Math.sqrt(flat * flat + dz * dz) > 1 ? -Math.atan2(dz, flat) * 180 / Math.PI : aim[0];
+		}
+		rX = Math.max(-POV.max_pitch, Math.min(POV.max_pitch, rX + f.tilt));
+		return [x, y, z, rX, wrap(rY - f.turn), f.roll];
+	}
+
+	// What is wrong with this recorded frame of a follow shot, or null.
+	function followCheck(fv) {
+		if (!fv) return ['target', 'the player has no pawn'];
+		var o = observer();
+		if (o.mode === 2) return ['mode', 'the spectator is in-eye, not roaming'];
+		return null;
+	}
+
 	function unFov() {
 		if (!fovSet) return;
 		fovSet = false;
@@ -547,6 +668,7 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		saveCvars();
 		saveFrameRate();
 		saveOptions();
+		for (var i = 0; i < cfg.setup.length; i++) mirv.exec(cfg.setup[i]);
 		for (var i = 0; i < cfg.commands.length; i++) mirv.exec(cfg.commands[i]);
 		log('ran ' + cfg.commands.length + ' commands');
 		baseOptions();
@@ -561,6 +683,7 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		cp.enabled = false;
 		unFov();
 		unLook();
+		unSeekLook();
 		mirv.exec('mirv_streams record startMovieWav 1');
 		panels(1);
 		restoreCvars();
@@ -585,6 +708,7 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		n++;
 		if (n >= cfg.shots.length) {
 			unLook();
+			unSeekLook();
 			mirv.exec('mirv_streams record startMovieWav 1');
 			panels(1);
 			restoreCvars();
@@ -596,6 +720,7 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		}
 		shot = cfg.shots[n];
 		log('shot ' + (n + 1) + ' of ' + cfg.shots.length + ': seeking to tick ' + shot.preroll_tick);
+		seekLook();
 		mirv.exec('demo_gototick ' + shot.preroll_tick);
 		go('seek');
 	}
@@ -628,6 +753,17 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		endSent = false;
 		maxDriftTicks = 0;
 		lastLogTick = -1e9;
+		if (shot.pov && shot.pov.follow) {
+			aim = null;
+			held = null;
+			mirv.exec('spec_autodirector 0');
+			mirv.exec('cl_obs_interp_enable 0');
+			mirv.exec('spec_mode 4');
+			log('follow: roaming for entity ' + pov + ' at tick ' + mirv.getDemoTick());
+			povTick = mirv.getDemoTick();
+			go('roam');
+			return;
+		}
 		if (shot.pov) {
 			if (shot.pov.fov) { mirv.exec('mirv_fov ' + shot.pov.fov); fovSet = true; }
 			mirv.exec('spec_autodirector 0');
@@ -703,6 +839,24 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 			}
 			if (frames % 25 === 0) { mirv.exec('spec_mode 2'); mirv.exec('spec_player ' + pov); }
 			return;
+		case 'roam':
+			if (mirv.isDemoPaused()) mirv.exec('demo_resume');
+			var mode = -1;
+			try { mode = observer().mode; } catch (err) {}
+			if (mode === 4) {
+				log('follow: roaming after ' + frames + ' frames; armed at tick ' + mirv.getDemoTick());
+				mark(shot.dir, 'roam-frames' + frames + '-tick' + povTick + 'to' + mirv.getDemoTick());
+				go('armed');
+				return;
+			}
+			var rt = mirv.getDemoTime();
+			if (waited > POV.acquire_ms || rt !== undefined && rt >= shot.start_time - leadIn()) {
+				mark(shot.dir, 'seen-mode' + mode + '-frames' + frames);
+				failShot('follow-roam', 'the spectator did not start roaming before the shot');
+				return;
+			}
+			if (frames % 25 === 0) mirv.exec('spec_mode 4');
+			return;
 		case 'armed':
 		case 'recording':
 			if (mirv.isDemoPaused()) mirv.exec('demo_resume');
@@ -726,6 +880,11 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		var demoTick = mirv.getDemoTick();
 		if (demoTime === undefined || demoTick === undefined) return undefined;
 		var t = e.curTime - cp.offset;
+		var follow = pov !== null && shot.pov && shot.pov.follow;
+		var fv = null;
+		if (follow) {
+			try { fv = followView(demoTime); } catch (err) { fv = null; }
+		}
 		if (state === 'armed') {
 			// Keep campath time on the demo clock until recording starts.
 			cp.offset = e.curTime - demoTime;
@@ -733,9 +892,10 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 				startSent = true;
 				mirv.exec('mirv_streams record start');
 			}
-			return undefined;
+			return fv || undefined;
 		}
-		var v = e.currentView;
+		// A follow shot's receipt is the view it returns.
+		var v = fv || e.currentView;
 		var rot = AdvancedfxMathQuaternion.fromQREulerAngles(
 			AdvancedfxMathQREulerAngles.fromQEulerAngles(
 				new AdvancedfxMathQEulerAngles(v.rX, v.rY, v.rZ)));
@@ -743,6 +903,7 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		clock.add(t, new AdvancedfxCampathValue(
 			new AdvancedfxMathVector3(demoTime, demoTick, e.curTime),
 			new AdvancedfxMathQuaternion(1, 0, 0, 0), 90, false));
+		progress();
 		var drift = Math.abs(t - demoTime) * cfg.tick_rate;
 		if (drift > maxDriftTicks) maxDriftTicks = drift;
 		if (demoTick - lastLogTick >= cfg.tick_rate) {
@@ -754,14 +915,14 @@ const TEMPLATE: &str = r#"// Generated by Sightline. Records camera paths and PO
 		// Frames after record end is sent may reach the death tick.
 		if (pov !== null && !endSent) {
 			var bad;
-			try { bad = povCheck(v); } catch (err) { bad = ['check', 'could not read the player']; }
-			if (bad) { failShot('pov-' + bad[0], bad[1] + ' at tick ' + demoTick); return undefined; }
+			try { bad = follow ? followCheck(fv) : povCheck(v); } catch (err) { bad = ['check', 'could not read the player']; }
+			if (bad) { failShot((follow ? 'follow-' : 'pov-') + bad[0], bad[1] + ' at tick ' + demoTick); return undefined; }
 		}
 		if (t >= shot.end_time && !endSent) {
 			endSent = true;
 			mirv.exec('mirv_streams record end');
 		}
-		return undefined;
+		return fv || undefined;
 	});
 
 	ev.recordStart.on(ID, function (e) {
@@ -797,6 +958,8 @@ pub fn render_script(cfg: &ScriptConfig) -> String {
     let pov = serde_json::json!({
         "acquire_ms": POV_ACQUIRE_MS,
         "tolerance": POV_EYE_TOLERANCE,
+        "follow_fov": FOLLOW_FOV,
+        "max_pitch": sightline_core::pov::MAX_PITCH,
     })
     .to_string();
     TEMPLATE
@@ -842,9 +1005,19 @@ mod tests {
             pov: Some(PovConfig {
                 steamid: "76561197960265733".into(),
                 fov: Some(100.0),
+                follow: None,
             }),
             ..shot(n, start)
         }
+    }
+
+    fn follow_shot(n: u32, start: f64) -> ShotConfig {
+        let mut s = pov_shot(n, start);
+        if let Some(p) = &mut s.pov {
+            p.fov = None;
+            p.follow = Some(sightline_core::FollowCamera::default());
+        }
+        s
     }
 
     fn cfg() -> ScriptConfig {
@@ -855,6 +1028,7 @@ mod tests {
             fps: 60.0,
             lead_in: LEAD_IN_FRAMES / 60.0,
             preset: Some("afxFfmpegYuv420p".into()),
+            setup: Vec::new(),
             image_format: None,
             commands: vec!["cl_drawhud 0".into()],
             cvars: vec!["cl_drawhud".into()],
@@ -879,6 +1053,17 @@ mod tests {
         assert!(js.contains(r#""start_time": 31.25"#));
         assert!(js.contains(r#""preset": "afxFfmpegYuv420p""#));
         assert_eq!(js.matches(r#""record_dir": "#).count(), 2);
+    }
+
+    #[test]
+    fn reports_frames_for_the_time_left() {
+        let js = render_script(&cfg());
+        // The file name matches what `RenderJob::recorded_frames` reads.
+        assert!(js.contains(&format!(
+            r"p.save(shot.dir + '\\{}');",
+            crate::render::PROGRESS
+        )));
+        assert!(js.contains("p.add(view.size, "));
     }
 
     #[test]
@@ -972,12 +1157,26 @@ mod tests {
     #[test]
     fn runs_each_shots_commands_and_undoes_them() {
         let mut c = cfg();
-        c.shots[0].look.commands = vec!["mirv_noflash 1".into()];
-        c.shots[0].look.undo = vec!["mirv_noflash 0".into()];
+        c.shots[0].look.commands = vec!["mirv_viewmodel enabled 1".into()];
+        c.shots[0].look.undo = vec!["mirv_viewmodel enabled 0".into()];
+        c.shots[0].look.seek_commands = vec!["mirv_noflash 1".into()];
+        c.shots[0].look.seek_undo = vec!["mirv_noflash 0".into()];
         c.shots[1].look.replace_names = true;
         let js = render_script(&c);
+        assert!(js.contains(r#""mirv_viewmodel enabled 1""#));
         assert!(js.contains(r#""mirv_noflash 1""#));
         assert!(js.contains(r#""replace_names": true"#));
+        // Seek commands: the previous shot's undone, this shot's run, then
+        // the seek; undone too when the batch ends or fails.
+        let next = js.find("function nextShot()").unwrap();
+        let seek = next + js[next..].find("seekLook();").unwrap();
+        let goto = next + js[next..].find("demo_gototick").unwrap();
+        assert!(seek < goto);
+        let sl = js.find("function seekLook()").unwrap();
+        let un = sl + js[sl..].find("unSeekLook();").unwrap();
+        let run = sl + js[sl..].find("mirv.exec(l.seek_commands[i])").unwrap();
+        assert!(un < run);
+        assert_eq!(js.matches("unSeekLook();").count(), 3);
         // The previous shot's undo runs before this shot's commands.
         let look = js.find("function doLook()").unwrap();
         let un = look + js[look..].find("unLook();").unwrap();
@@ -1046,7 +1245,11 @@ mod tests {
         c.shots = vec![pov_shot(1, 31.25)];
         let js = render_script(&c);
         assert!(js.contains(r#""steamid": "76561197960265733""#));
-        assert!(js.contains(r#"var POV = {"acquire_ms":60000,"tolerance":1.0};"#));
+        assert!(js.contains(
+            r#"var POV = {"acquire_ms":60000,"follow_fov":90.0,"max_pitch":89.0,"tolerance":1.0};"#
+        ));
+        // A plain POV shot has no follow camera in its config.
+        assert!(!js.contains(r#""follow""#));
         // Found by SteamID64 at run time; spec_lock_to_accountid doesn't
         // move a demo spectator (research §22.11).
         assert!(js.contains("var want = BigInt(steamid);"));
@@ -1084,7 +1287,7 @@ mod tests {
         ] {
             assert!(js.contains(f), "{f}");
         }
-        assert!(js.contains("failShot('pov-' + bad[0]"));
+        assert!(js.contains("failShot((follow ? 'follow-' : 'pov-') + bad[0]"));
         // Not after record end is sent: those frames may reach the death tick.
         assert!(js.contains("if (pov !== null && !endSent) {"));
     }
@@ -1096,6 +1299,145 @@ mod tests {
         assert!(js.contains("mirv.exec('mirv_fov default');"));
         // After a take, a failed shot and a failed batch.
         assert_eq!(js.matches("unFov();").count(), 3);
+    }
+
+    #[test]
+    fn a_follow_shot_roams_and_places_the_camera() {
+        let mut c = cfg();
+        c.shots = vec![follow_shot(1, 31.25)];
+        let js = render_script(&c);
+        assert!(js.contains(r#""follow": {"#));
+        assert!(js.contains(r#""back": 45.0"#));
+        assert!(js.contains(r#""look": "Aim""#));
+        assert!(js.contains(r#""follow_pitch": 1.0"#));
+        // Roaming, not in-eye, and no mirv_fov: the FOV comes with the view.
+        let arm = js.find("function arm()").unwrap();
+        let order = [
+            "if (shot.pov && shot.pov.follow) {",
+            "mirv.exec('spec_autodirector 0');",
+            "mirv.exec('cl_obs_interp_enable 0');",
+            "mirv.exec('spec_mode 4');",
+            "go('roam');",
+            "if (shot.pov.fov) { mirv.exec('mirv_fov '",
+        ];
+        let mut at = arm;
+        for o in order {
+            at += js[at..].find(o).unwrap_or_else(|| panic!("{o}"));
+        }
+        let roam = js.find("case 'roam':").unwrap();
+        let armed = roam + js[roam..].find("go('armed');").unwrap();
+        let wait = roam + js[roam..].find("if (mode === 4) {").unwrap();
+        assert!(wait < armed);
+        assert!(js.contains("failShot('follow-roam'"));
+        assert!(js[roam..].contains("if (frames % 25 === 0) mirv.exec('spec_mode 4');"));
+        // The same sums as sightline_core::FollowCamera::place and AimSmoother.
+        for f in [
+            "var x = eye[0] - co * f.back + s * f.right;",
+            "var y = eye[1] - s * f.back - co * f.right;",
+            "var z = eye[2] + f.up;",
+            "var rX = aim[0] * f.follow_pitch, rY = aim[1];",
+            "if (f.look === 'Player') {",
+            "if (flat > 1) rY = Math.atan2(dy, dx) * 180 / Math.PI;",
+            "rX = Math.sqrt(flat * flat + dz * dz) > 1 ? -Math.atan2(dz, flat) * 180 / Math.PI : aim[0];",
+            "rX = Math.max(-POV.max_pitch, Math.min(POV.max_pitch, rX + f.tilt));",
+            "return [x, y, z, rX, wrap(rY - f.turn), f.roll];",
+            "var v = followPose(f, eye, aim);",
+            "rX: v[3], rY: v[4], rZ: v[5]",
+            "var a = f.smoothing > 0 ? 1 - Math.exp(-1 / shotFps() / f.smoothing) : 1;",
+            "aim = [aim[0] + a * (ang[0] - aim[0]), wrap(aim[1] + a * wrap(ang[1] - aim[1]))];",
+            "if (aim === null || demoTime < shot.start_time) {",
+            "fov: shot.pov.fov || POV.follow_fov",
+        ] {
+            assert!(js.contains(f), "{f}");
+        }
+        // Returned while armed and recording; the receipt is what was returned.
+        assert_eq!(js.matches("return fv || undefined;").count(), 2);
+        assert!(js.contains("var v = fv || e.currentView;"));
+        // Held once the player is dead; checked every recorded frame.
+        assert!(js.contains("if (!p || p.getHealth() <= 0) return held;"));
+        assert!(js.contains("bad = follow ? followCheck(fv) : povCheck(v);"));
+        assert!(js.contains("failShot((follow ? 'follow-' : 'pov-') + bad[0]"));
+    }
+
+    #[test]
+    fn follow_camera_sums_match_core() {
+        // The script's followPose, done in Rust, against sightline_core's
+        // FollowCamera::view, for every framing and a turned, tilted,
+        // rolled, half-level camera.
+        use sightline_core::pov::{FRAMINGS, MAX_PITCH};
+        use sightline_core::{FollowCamera, FollowLook};
+        let wrap = |d: f64| ((d + 180.0) % 360.0 + 360.0) % 360.0 - 180.0;
+        let script_pose = |f: &FollowCamera, eye: [f64; 3], aim: (f64, f64)| {
+            let (s, co) = aim.1.to_radians().sin_cos();
+            let x = eye[0] - co * f.back + s * f.right;
+            let y = eye[1] - s * f.back - co * f.right;
+            let z = eye[2] + f.up;
+            let (mut rx, mut ry) = (aim.0 * f.follow_pitch, aim.1);
+            if f.look == FollowLook::Player {
+                let (dx, dy, dz) = (eye[0] - x, eye[1] - y, eye[2] - z);
+                let flat = (dx * dx + dy * dy).sqrt();
+                if flat > 1.0 {
+                    ry = dy.atan2(dx) * 180.0 / std::f64::consts::PI;
+                }
+                rx = if (flat * flat + dz * dz).sqrt() > 1.0 {
+                    -dz.atan2(flat) * 180.0 / std::f64::consts::PI
+                } else {
+                    aim.0
+                };
+            }
+            rx = (-MAX_PITCH).max(MAX_PITCH.min(rx + f.tilt));
+            [x, y, z, rx, wrap(ry - f.turn), f.roll]
+        };
+        let mut cams: Vec<FollowCamera> = FRAMINGS.iter().map(|(_, _, f)| *f).collect();
+        cams.push(FollowCamera {
+            turn: 135.0,
+            tilt: -20.0,
+            roll: 7.0,
+            follow_pitch: 0.5,
+            ..FollowCamera::default()
+        });
+        cams.push(FollowCamera {
+            back: 60.0,
+            right: -30.0,
+            up: 40.0,
+            look: FollowLook::Player,
+            turn: -15.0,
+            tilt: 5.0,
+            ..FollowCamera::default()
+        });
+        let eye = [100.0, -50.0, 64.0];
+        for f in &cams {
+            for aim in [
+                (0.0f64, 0.0f64),
+                (12.0, 37.0),
+                (-30.0, 90.0),
+                (45.0, -135.0),
+                (5.0, 179.0),
+            ] {
+                let script = script_pose(f, eye, aim);
+                let v = f.view(eye, aim);
+                let core = [v.pos[0], v.pos[1], v.pos[2], v.pitch, v.yaw, v.roll];
+                for i in 0..6 {
+                    // Yaw may land either side of the seam.
+                    let d = if i == 4 {
+                        wrap(script[i] - core[i])
+                    } else {
+                        script[i] - core[i]
+                    };
+                    assert!(d.abs() < 1e-9, "{f:?} {aim:?}: {script:?} {core:?}");
+                }
+            }
+        }
+        let f = FollowCamera::default();
+        let mut core = sightline_core::AimSmoother::default();
+        let dt = 1.0 / 30.0;
+        let mut aim = core.step(5.0, 170.0, dt, f.smoothing);
+        for (p, y) in [(6.0, -170.0), (8.0, -160.0), (2.0, 175.0)] {
+            let a = 1.0 - (-dt / f.smoothing).exp();
+            let script = (aim.0 + a * (p - aim.0), wrap(aim.1 + a * wrap(y - aim.1)));
+            aim = core.step(p, y, dt, f.smoothing);
+            assert!((script.0 - aim.0).abs() < 1e-9 && (script.1 - aim.1).abs() < 1e-9);
+        }
     }
 
     #[test]

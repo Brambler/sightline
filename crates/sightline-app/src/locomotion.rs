@@ -2,8 +2,9 @@
 //! demo alone (Phase 8). Deterministic: the same tick always gives the same
 //! clip and time, so scrubbing and rendering agree.
 //!
-//! CS2 itself blends these clips in its rifle locomotion graph
-//! (`worldmodel_locomotion.vnmgraph+rifle.vnmgraph_c`, research §19.8): a
+//! CS2 itself blends these clips in its locomotion graphs, one per way of
+//! holding the weapon (`worldmodel_locomotion.vnmgraph+rifle.vnmgraph_c`,
+//! `+pistol`, `+knife`; research §19.8, §19.10): a
 //! 2D blend over `move_speed_x` (forward) and `move_speed_y` (left) whose
 //! samples put each clip at the speed it was authored for — run 225, walk
 //! 136, crouch-walk 96 Source units a second, diagonals at the same speed
@@ -21,12 +22,18 @@
 //!   walked: normalised time is `travelled / (speed × duration)` modulo 1,
 //!   with `travelled` the distance the timeline measured since the player
 //!   spawned or teleported.
-//! - **Idle** plays at 0.167 of real time, the idle clip nodes' speed multiplier
-//!   in the same graph.
+//! - **Idle** plays at the idle clip nodes' speed multiplier: 0.167 of real
+//!   time in the rifle graph, 1.0 in the pistol and knife graphs.
+//! - **Hold.** The held weapon picks the clip set ([`Hold`]): rifle,
+//!   pistol or knife clips, with the same names and speeds
+//!   (`idle_pistol`, `run_ne_knife`, …). Grenades, the bomb, the Zeus and
+//!   empty hands use the knife clips.
 //!
 //! Not modelled: blending between clips (so the stride jumps when the clip
 //! changes), the graph's sync tracks (feet phase between clips), jumps,
-//! turning in place, aiming and the weapon.
+//! turning in place, aiming, shooting, reloading and throwing.
+
+pub use sightline_demo::weapon::Hold;
 
 /// The direction suffixes, clockwise from forward.
 pub const DIRS: [&str; 8] = ["n", "ne", "e", "se", "s", "sw", "w", "nw"];
@@ -44,8 +51,29 @@ pub const RUN_FROM: f64 = (WALK_SPEED + RUN_SPEED) / 2.0;
 /// walk still walks (slowly) rather than gliding in the idle pose.
 pub const IDLE_BELOW: f64 = 10.0;
 
-/// The idle clip nodes' `m_flSpeedMultiplier` in the locomotion graph.
+/// The idle clip nodes' `m_flSpeedMultiplier` in the rifle locomotion
+/// graph. The pistol and knife graphs' are 1.0 ([`idle_rate`]).
 pub const IDLE_RATE: f64 = 0.167;
+
+/// Every clip set, in [`Clip::slot`] order.
+pub const HOLDS: [Hold; 3] = [Hold::Rifle, Hold::Pistol, Hold::Knife];
+
+/// The clip names' suffix for a hold.
+pub fn hold_name(hold: Hold) -> &'static str {
+    match hold {
+        Hold::Rifle => "rifle",
+        Hold::Pistol => "pistol",
+        Hold::Knife => "knife",
+    }
+}
+
+/// How fast a hold's idle clips play against demo time.
+pub fn idle_rate(hold: Hold) -> f64 {
+    match hold {
+        Hold::Rifle => IDLE_RATE,
+        Hold::Pistol | Hold::Knife => 1.0,
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Gait {
@@ -88,6 +116,9 @@ pub enum Motion {
 }
 
 impl Motion {
+    /// How many motions there are per hold.
+    pub const COUNT: usize = 2 + 3 * DIRS.len();
+
     /// Every motion, in [`Motion::slot`] order.
     pub fn all() -> impl Iterator<Item = Motion> {
         [false, true]
@@ -111,12 +142,48 @@ impl Motion {
         }
     }
 
-    /// The clip's name in CS2 (`animation/anims/world/rifle/_default_rifle/<name>`).
-    pub fn clip(self) -> String {
-        match self {
-            Motion::Idle { crouched: false } => "idle_rifle".into(),
-            Motion::Idle { crouched: true } => "idle_crouch_rifle".into(),
-            Motion::Move { gait, dir } => format!("{}_{}_rifle", gait.name(), DIRS[dir]),
+    pub fn crouched(self) -> bool {
+        matches!(
+            self,
+            Motion::Idle { crouched: true }
+                | Motion::Move {
+                    gait: Gait::Crouch,
+                    ..
+                }
+        )
+    }
+}
+
+/// One clip: a motion with a way of holding the weapon.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Clip {
+    pub hold: Hold,
+    pub motion: Motion,
+}
+
+impl Clip {
+    /// Every clip, in [`Clip::slot`] order: the rifle's motions, then the
+    /// pistol's, then the knife's.
+    pub fn all() -> impl Iterator<Item = Clip> {
+        HOLDS
+            .into_iter()
+            .flat_map(|hold| Motion::all().map(move |motion| Clip { hold, motion }))
+    }
+
+    /// Index into [`Clip::all`].
+    pub fn slot(self) -> usize {
+        let h = HOLDS.iter().position(|&x| x == self.hold).unwrap_or(0);
+        h * Motion::COUNT + self.motion.slot()
+    }
+
+    /// The clip's name in CS2
+    /// (`animation/anims/world/<hold>/_default_<hold>/<name>`).
+    pub fn name(self) -> String {
+        let hold = hold_name(self.hold);
+        match self.motion {
+            Motion::Idle { crouched: false } => format!("idle_{hold}"),
+            Motion::Idle { crouched: true } => format!("idle_crouch_{hold}"),
+            Motion::Move { gait, dir } => format!("{}_{}_{hold}", gait.name(), DIRS[dir]),
         }
     }
 }
@@ -124,10 +191,7 @@ impl Motion {
 /// Every clip name, comma-separated, for Source2Viewer-CLI's
 /// `--gltf_animation_list`.
 pub fn clip_list() -> String {
-    Motion::all()
-        .map(Motion::clip)
-        .collect::<Vec<_>>()
-        .join(",")
+    Clip::all().map(Clip::name).collect::<Vec<_>>().join(",")
 }
 
 /// Pick the clip for a horizontal `velocity` (Source X, Y, units per
@@ -155,14 +219,14 @@ pub fn choose(velocity: [f64; 2], body_yaw: f64, crouched: bool) -> Motion {
 }
 
 /// Seconds into the clip: for movement, the share of a stride walked
-/// (`travelled` in Source units); for idle, `seconds` of demo time at
-/// [`IDLE_RATE`]. `duration` is the clip's length in seconds.
-pub fn clip_time(motion: Motion, travelled: f64, seconds: f64, duration: f64) -> f64 {
+/// (`travelled` in Source units); for idle, `seconds` of demo time at the
+/// hold's [`idle_rate`]. `duration` is the clip's length in seconds.
+pub fn clip_time(clip: Clip, travelled: f64, seconds: f64, duration: f64) -> f64 {
     if duration.is_nan() || duration <= 0.0 {
         return 0.0;
     }
-    let phase = match motion {
-        Motion::Idle { .. } => seconds * IDLE_RATE / duration,
+    let phase = match clip.motion {
+        Motion::Idle { .. } => seconds * idle_rate(clip.hold) / duration,
         Motion::Move { gait, .. } => travelled / (gait.speed() * duration),
     };
     let phase = phase.rem_euclid(1.0);
@@ -187,13 +251,21 @@ mod tests {
     #[test]
     fn slots_follow_the_list() {
         let all: Vec<Motion> = Motion::all().collect();
-        assert_eq!(all.len(), 26);
+        assert_eq!(all.len(), Motion::COUNT);
+        assert_eq!(Motion::COUNT, 26);
         for (i, m) in all.iter().enumerate() {
             assert_eq!(m.slot(), i, "{m:?}");
         }
+        let clips: Vec<Clip> = Clip::all().collect();
+        assert_eq!(clips.len(), 3 * Motion::COUNT);
+        for (i, c) in clips.iter().enumerate() {
+            assert_eq!(c.slot(), i, "{c:?}");
+        }
         let list = clip_list();
         assert!(list.starts_with("idle_rifle,idle_crouch_rifle,run_n_rifle,run_ne_rifle,"));
-        assert!(list.ends_with(",crouch_w_rifle,crouch_nw_rifle"));
+        assert!(list.contains(",crouch_nw_rifle,idle_pistol,idle_crouch_pistol,run_n_pistol,"));
+        assert!(list.contains(",crouch_nw_pistol,idle_knife,"));
+        assert!(list.ends_with(",crouch_w_knife,crouch_nw_knife"));
         assert!(list.contains(",walk_se_rifle,"));
     }
 
@@ -257,30 +329,45 @@ mod tests {
                 dir: 0
             }
         );
-        assert_eq!(
-            Motion::Move {
-                gait: Gait::Crouch,
-                dir: 7
-            }
-            .clip(),
-            "crouch_nw_rifle"
-        );
+        let crouch_nw = Motion::Move {
+            gait: Gait::Crouch,
+            dir: 7,
+        };
+        assert!(crouch_nw.crouched());
+        let clip = |hold| Clip {
+            hold,
+            motion: crouch_nw,
+        };
+        assert_eq!(clip(Hold::Rifle).name(), "crouch_nw_rifle");
+        assert_eq!(clip(Hold::Pistol).name(), "crouch_nw_pistol");
+        assert_eq!(clip(Hold::Knife).name(), "crouch_nw_knife");
     }
 
     #[test]
     fn stride_follows_distance() {
-        let run = Motion::Move {
-            gait: Gait::Run,
-            dir: 0,
+        let run = Clip {
+            hold: Hold::Rifle,
+            motion: Motion::Move {
+                gait: Gait::Run,
+                dir: 0,
+            },
         };
         let d = 0.7333;
         let stride = RUN_SPEED * d;
         assert!((clip_time(run, 0.0, 99.0, d) - 0.0).abs() < 1e-9);
         assert!((clip_time(run, stride / 2.0, 0.0, d) - d / 2.0).abs() < 1e-9);
         assert!((clip_time(run, stride * 3.25, 0.0, d) - d / 4.0).abs() < 1e-9);
-        // Idle runs on demo time, slowed.
-        let idle = Motion::Idle { crouched: false };
+        // Idle runs on demo time, slowed with a rifle.
+        let idle = Clip {
+            hold: Hold::Rifle,
+            motion: Motion::Idle { crouched: false },
+        };
         assert!((clip_time(idle, 500.0, 1.0, 2.0) - IDLE_RATE).abs() < 1e-9);
+        let knife = Clip {
+            hold: Hold::Knife,
+            ..idle
+        };
+        assert!((clip_time(knife, 500.0, 1.5, 2.0) - 1.5).abs() < 1e-9);
         assert_eq!(clip_time(idle, 0.0, 1.0, 0.0), 0.0);
         assert_eq!(clip_time(run, f64::INFINITY, 0.0, d), 0.0);
     }

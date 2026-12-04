@@ -80,13 +80,21 @@ pub struct FramesToVideo {
     pub sequence: Sequence,
     pub fps: f64,
     pub kind: FramesVideo,
+    /// The CRF of an MP4 (`RenderSettings::mp4_crf`).
+    pub mp4_crf: u8,
     pub output: PathBuf,
 }
 
 impl FramesToVideo {
     /// The run for the image sequence in `take` (`take\takeNNNN`); the
     /// video goes in the same folder.
-    pub fn for_take(ffmpeg: &Path, take: &Path, fps: f64, kind: FramesVideo) -> Result<Self> {
+    pub fn for_take(
+        ffmpeg: &Path,
+        take: &Path,
+        fps: f64,
+        kind: FramesVideo,
+        mp4_crf: u8,
+    ) -> Result<Self> {
         let sequence =
             Sequence::find(take).with_context(|| format!("no frames in {}", take.display()))?;
         Ok(Self {
@@ -94,6 +102,7 @@ impl FramesToVideo {
             sequence,
             fps,
             kind,
+            mp4_crf,
             output: take.join(format!("video.{}", kind.ext())),
         })
     }
@@ -112,7 +121,12 @@ impl FramesToVideo {
                 .join(format!("%05d.{}", self.sequence.ext))
                 .into_os_string(),
         );
-        a.extend(self.kind.encoder_args().iter().map(OsString::from));
+        a.extend(
+            self.kind
+                .encoder_args(self.mp4_crf)
+                .iter()
+                .map(OsString::from),
+        );
         a.push(self.output.clone().into_os_string());
         a
     }
@@ -269,7 +283,8 @@ pub fn delete_frames(dir: &Path, ext: &str) -> Result<usize> {
 }
 
 /// After a checked render: make `kind` of video from the shot's image
-/// sequence, and with `delete` remove the frames once the video exists.
+/// sequence (an MP4 at `mp4_crf`), and with `delete` remove the frames
+/// once the video exists.
 /// Does nothing when the shot has no sequence or already has a video.
 /// The outcome goes into the report (`video`, `video_error`,
 /// `frames_deleted`).
@@ -278,6 +293,7 @@ pub fn make_video(
     ffmpeg: Option<&Path>,
     fps: f64,
     kind: FramesVideo,
+    mp4_crf: u8,
     delete: bool,
 ) {
     let (Some(take), Some(seq)) = (report.take.clone(), report.sequence.clone()) else {
@@ -296,6 +312,7 @@ pub fn make_video(
         sequence: seq,
         fps,
         kind,
+        mp4_crf,
     };
     match run.run() {
         Ok(video) => {
@@ -331,7 +348,7 @@ pub enum RetouchTarget {
     /// A video, re-encoded with its HLAE preset's arguments.
     Video {
         video: PathBuf,
-        encoder: &'static [&'static str],
+        encoder: Vec<String>,
     },
 }
 
@@ -501,8 +518,8 @@ impl Retouch {
 /// After a checked shot that asked for a colour grade or (POV shots) a
 /// drawn crosshair: put them on every frame of its image sequence (before
 /// PNGs or a video are made from it), or else re-encode its video with
-/// them. `format` is what the shot recorded in and `frame_height` its
-/// height in pixels. Does nothing when neither is asked for or both are
+/// them. `format` is what the shot recorded in (an MP4 is re-encoded at
+/// `mp4_crf`) and `frame_height` its height in pixels. Does nothing when neither is asked for or both are
 /// done. The outcome goes into the report (`graded`, `grade_error`,
 /// `crosshair_drawn`, `crosshair_error`); on failure the frames or video
 /// stay as CS2 recorded them.
@@ -510,6 +527,7 @@ pub fn retouch(
     report: &mut RenderReport,
     ffmpeg: Option<&Path>,
     format: RenderFormat,
+    mp4_crf: u8,
     frame_height: u32,
 ) {
     let mut crosshair = report.crosshair.clone().filter(|_| !report.crosshair_drawn);
@@ -538,7 +556,7 @@ pub fn retouch(
     let target = if let Some(seq) = report.sequence.clone() {
         RetouchTarget::Frames(seq)
     } else if let Some(video) = report.video.clone() {
-        let Some(encoder) = format.encoder_args() else {
+        let Some(encoder) = format.encoder_args(mp4_crf) else {
             return fail(
                 report,
                 crosshair.is_some(),
@@ -808,6 +826,7 @@ mod tests {
             },
             fps: 60.0,
             kind: FramesVideo::Mp4,
+            mp4_crf: 22,
             output: "R:\\01-a\\take\\take0000\\video.mp4".into(),
         };
         let args: Vec<String> = run
@@ -984,12 +1003,12 @@ mod tests {
             }),
             ..Default::default()
         };
-        make_video(&mut r, None, 60.0, FramesVideo::Mp4, true);
+        make_video(&mut r, None, 60.0, FramesVideo::Mp4, 22, true);
         assert_eq!(r.video_error.as_deref(), Some("HLAE's FFmpeg wasn't found"));
         assert_eq!(r.frames_deleted, None);
         assert!(!r.passed());
         let mut plain = RenderReport::default();
-        make_video(&mut plain, None, 60.0, FramesVideo::Mp4, true);
+        make_video(&mut plain, None, 60.0, FramesVideo::Mp4, 22, true);
         assert_eq!(plain.video_error, None);
     }
 
@@ -1103,7 +1122,7 @@ mod tests {
         let run = Retouch {
             target: RetouchTarget::Video {
                 video: PathBuf::from("take0000").join("video.mp4"),
-                encoder: RenderFormat::Mp4.encoder_args().unwrap(),
+                encoder: RenderFormat::Mp4.encoder_args(22).unwrap(),
             },
             ..run
         };
@@ -1127,8 +1146,8 @@ mod tests {
                 "take0000/video.retouch.mp4",
             ]
         );
-        assert_eq!(RenderFormat::Custom.encoder_args(), None);
-        assert_eq!(RenderFormat::Tga.encoder_args(), None);
+        assert_eq!(RenderFormat::Custom.encoder_args(22), None);
+        assert_eq!(RenderFormat::Tga.encoder_args(22), None);
     }
 
     #[test]
@@ -1171,7 +1190,7 @@ mod tests {
             video: Some(PathBuf::from("video.mp4")),
             ..RenderReport::default()
         };
-        retouch(&mut r, None, RenderFormat::Custom, 1080);
+        retouch(&mut r, None, RenderFormat::Custom, 22, 1080);
         assert!(
             r.grade_error
                 .as_deref()
@@ -1180,7 +1199,7 @@ mod tests {
         );
         assert_eq!(r.crosshair_error, None);
         r.grade_error = None;
-        retouch(&mut r, None, RenderFormat::Mp4, 1080);
+        retouch(&mut r, None, RenderFormat::Mp4, 22, 1080);
         assert_eq!(r.grade_error.as_deref(), Some("HLAE's FFmpeg wasn't found"));
         assert!(!r.graded && !r.passed());
 
@@ -1202,6 +1221,7 @@ mod tests {
             &mut r,
             Some(Path::new("ffmpeg-not-run")),
             RenderFormat::Mp4,
+            22,
             1080,
         );
         assert!(r.grade_error.as_deref().unwrap().contains("isn't a LUT"));
@@ -1216,7 +1236,7 @@ mod tests {
             video: Some(PathBuf::from("video.mp4")),
             ..RenderReport::default()
         };
-        retouch(&mut r, None, RenderFormat::Custom, 1080);
+        retouch(&mut r, None, RenderFormat::Custom, 22, 1080);
         assert!(
             r.crosshair_error
                 .as_deref()
@@ -1224,7 +1244,7 @@ mod tests {
                 .contains("custom HLAE preset")
         );
         r.crosshair_error = None;
-        retouch(&mut r, None, RenderFormat::Mp4, 1080);
+        retouch(&mut r, None, RenderFormat::Mp4, 22, 1080);
         assert_eq!(
             r.crosshair_error.as_deref(),
             Some("HLAE's FFmpeg wasn't found")
@@ -1232,7 +1252,7 @@ mod tests {
         assert!(!r.crosshair_drawn && !r.passed());
         // No crosshair asked for: nothing happens.
         let mut r = RenderReport::default();
-        retouch(&mut r, None, RenderFormat::Mp4, 1080);
+        retouch(&mut r, None, RenderFormat::Mp4, 22, 1080);
         assert_eq!(r.crosshair_error, None);
     }
 
@@ -1321,7 +1341,7 @@ mod tests {
             sequence: Sequence::find(&dir),
             ..RenderReport::default()
         };
-        retouch(&mut r, Some(&ffmpeg), RenderFormat::Tga, u32::from(h));
+        retouch(&mut r, Some(&ffmpeg), RenderFormat::Tga, 22, u32::from(h));
         assert_eq!(r.crosshair_error, None);
         assert!(r.crosshair_drawn);
         assert_eq!(frame_files_of(&dir, "tga").len(), 3);
@@ -1338,7 +1358,7 @@ mod tests {
         for i in 0..3 {
             fs::write(plain.join(format!("{i:05}.tga")), grey_tga(w, h, bg)).unwrap();
         }
-        let video = FramesToVideo::for_take(&ffmpeg, &plain, 30.0, FramesVideo::Avi)
+        let video = FramesToVideo::for_take(&ffmpeg, &plain, 30.0, FramesVideo::Avi, 22)
             .unwrap()
             .run()
             .unwrap();
@@ -1351,6 +1371,7 @@ mod tests {
             &mut r,
             Some(&ffmpeg),
             RenderFormat::AviLossless,
+            22,
             u32::from(h),
         );
         assert_eq!(r.crosshair_error, None);
@@ -1421,7 +1442,7 @@ mod tests {
             sequence: Sequence::find(&take),
             ..RenderReport::default()
         };
-        retouch(&mut r, Some(&ffmpeg), RenderFormat::Tga, u32::from(h));
+        retouch(&mut r, Some(&ffmpeg), RenderFormat::Tga, 22, u32::from(h));
         assert_eq!(r.grade_error, None);
         assert!(r.graded);
         assert_eq!(frame_files_of(&take, "tga").len(), 2);
@@ -1469,7 +1490,7 @@ mod tests {
             sequence: Sequence::find(&both),
             ..RenderReport::default()
         };
-        retouch(&mut r, Some(&ffmpeg), RenderFormat::Tga, u32::from(h));
+        retouch(&mut r, Some(&ffmpeg), RenderFormat::Tga, 22, u32::from(h));
         assert_eq!(
             (r.grade_error.as_deref(), r.crosshair_error.as_deref()),
             (None, None)

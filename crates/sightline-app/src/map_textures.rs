@@ -132,10 +132,109 @@ pub struct Untextured(Handle<StandardMaterial>);
 
 /// What the background thread hands back.
 struct Read_ {
-    textures: Vec<TextureData>,
-    materials: Vec<(usize, Surface)>,
+    set: MaterialSet,
     primitives: Vec<(MapPrimitive, usize)>,
     coverage: Coverage,
+}
+
+/// Materials and their colour textures, read on a background thread, each
+/// once. Shared with `model_textures`.
+#[derive(Default)]
+pub struct MaterialSet {
+    textures: Vec<TextureData>,
+    /// Texture index and surface of each material.
+    materials: Vec<(usize, Surface)>,
+    /// Material path → index in `materials` (None: nothing to draw).
+    material_at: HashMap<String, Option<usize>>,
+    /// Texture path → index in `textures` (None: skipped).
+    texture_at: HashMap<String, Option<usize>>,
+}
+
+impl MaterialSet {
+    /// Material `path` and its colour texture, read once; `None` when there
+    /// is nothing Sightline can draw for it.
+    pub fn add(
+        &mut self,
+        r: &mut Resolver,
+        lib: &Library,
+        path: &str,
+        formats: CompressedImageFormats,
+    ) -> Option<usize> {
+        if let Some(&at) = self.material_at.get(path) {
+            return at;
+        }
+        let at = self.read_material(r, lib, path, formats);
+        self.material_at.insert(path.to_string(), at);
+        at
+    }
+
+    fn read_material(
+        &mut self,
+        r: &mut Resolver,
+        lib: &Library,
+        path: &str,
+        formats: CompressedImageFormats,
+    ) -> Option<usize> {
+        let m = r.material(path)?;
+        let texture = m.color_texture()?.to_string();
+        let surface = m.surface();
+        let t = match self.texture_at.get(&texture) {
+            Some(&t) => t,
+            None => {
+                let t = match read_texture(lib, &texture, formats) {
+                    Ok(Some(data)) => {
+                        self.textures.push(data);
+                        Some(self.textures.len() - 1)
+                    }
+                    Ok(None) => None,
+                    Err(e) => {
+                        warn!("texture {texture}: {e:#}");
+                        None
+                    }
+                };
+                self.texture_at.insert(texture, t);
+                t
+            }
+        }?;
+        self.materials.push((t, surface));
+        Some(self.materials.len() - 1)
+    }
+
+    pub fn materials(&self) -> usize {
+        self.materials.len()
+    }
+
+    pub fn textures(&self) -> usize {
+        self.textures.len()
+    }
+
+    /// Textures skipped (format, size, or read error).
+    pub fn skipped(&self) -> usize {
+        self.texture_at.values().filter(|t| t.is_none()).count()
+    }
+
+    /// Texture bytes to upload.
+    pub fn bytes(&self) -> usize {
+        self.textures.iter().map(|t| t.data.len()).sum()
+    }
+
+    /// Main thread: one `Image` per texture and one `StandardMaterial` per
+    /// material, in the order [`MaterialSet::add`] numbered them.
+    pub fn upload(
+        self,
+        images: &mut Assets<Image>,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Vec<Handle<StandardMaterial>> {
+        let image_handles: Vec<Handle<Image>> = self
+            .textures
+            .into_iter()
+            .map(|t| images.add(make_image(t)))
+            .collect();
+        self.materials
+            .iter()
+            .map(|(t, s)| materials.add(make_material(image_handles[*t].clone(), s)))
+            .collect()
+    }
 }
 
 struct TextureData {
@@ -248,16 +347,7 @@ fn finish_reading(
             return;
         }
     };
-    let image_handles: Vec<Handle<Image>> = read
-        .textures
-        .drain(..)
-        .map(|t| images.add(make_image(t)))
-        .collect();
-    let material_handles: Vec<Handle<StandardMaterial>> = read
-        .materials
-        .iter()
-        .map(|(t, s)| materials.add(make_material(image_handles[*t].clone(), s)))
-        .collect();
+    let material_handles = std::mem::take(&mut read.set).upload(&mut images, &mut materials);
     tex.by_primitive = read
         .primitives
         .iter()
@@ -383,8 +473,7 @@ fn read_textures(
     let lib = Library::open(&[&vpks[0], &vpks[1]]).context("opening CS2's VPKs")?;
     let mut r = Resolver::new(&lib);
     let mut out = Read_ {
-        textures: Vec::new(),
-        materials: Vec::new(),
+        set: MaterialSet::default(),
         primitives: Vec::new(),
         coverage: Coverage::default(),
     };
@@ -393,10 +482,6 @@ fn read_textures(
         Ok(n) => out.coverage.aggregates = n,
         Err(e) => warn!("map textures: reading the world of {map}: {e}"),
     }
-    // Material path → index in `out.materials` (None: nothing to draw).
-    let mut material_at: HashMap<String, Option<usize>> = HashMap::new();
-    // Texture path → index in `out.textures` (None: skipped).
-    let mut texture_at: HashMap<String, Option<usize>> = HashMap::new();
     for mesh in doc.meshes() {
         let count = mesh.primitives().len();
         let c = &mut out.coverage;
@@ -414,15 +499,7 @@ fn read_textures(
             }
         };
         for (i, path) in paths.iter().enumerate() {
-            let at = match material_at.get(path) {
-                Some(&at) => at,
-                None => {
-                    let at = add_material(&mut r, &lib, path, formats, &mut out, &mut texture_at);
-                    material_at.insert(path.clone(), at);
-                    at
-                }
-            };
-            match at {
+            match out.set.add(&mut r, &lib, path, formats) {
                 Some(at) => {
                     out.primitives.push((
                         MapPrimitive {
@@ -449,16 +526,16 @@ fn read_textures(
             r.errors.len()
         );
     }
-    out.coverage.materials = out.materials.len();
-    out.coverage.textures = out.textures.len();
-    out.coverage.skipped = texture_at.values().filter(|t| t.is_none()).count();
-    out.coverage.bytes = out.textures.iter().map(|t| t.data.len()).sum();
+    out.coverage.materials = out.set.materials();
+    out.coverage.textures = out.set.textures();
+    out.coverage.skipped = out.set.skipped();
+    out.coverage.bytes = out.set.bytes();
     Ok(out)
 }
 
 /// The glTF JSON: a `.glb`'s first chunk (glTF 2.0 §4.4), or a whole
 /// `.gltf`. The binary chunk is never read.
-fn gltf_json(path: &Path) -> Result<Vec<u8>> {
+pub fn gltf_json(path: &Path) -> Result<Vec<u8>> {
     let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
     let mut head = [0u8; 20];
     let n = f.read(&mut head)?;
@@ -480,41 +557,6 @@ fn glb_json_len(head: &[u8; 20]) -> Option<usize> {
     let u32_at = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().expect("4 bytes"));
     (&head[..4] == b"glTF" && u32_at(4) == 2 && &head[16..20] == b"JSON")
         .then(|| u32_at(12) as usize)
-}
-
-/// Adds material `path` and its colour texture; `None` when there is
-/// nothing Sightline can draw for it.
-fn add_material(
-    r: &mut Resolver,
-    lib: &Library,
-    path: &str,
-    formats: CompressedImageFormats,
-    out: &mut Read_,
-    texture_at: &mut HashMap<String, Option<usize>>,
-) -> Option<usize> {
-    let m = r.material(path)?;
-    let texture = m.color_texture()?.to_string();
-    let surface = m.surface();
-    let t = match texture_at.get(&texture) {
-        Some(&t) => t,
-        None => {
-            let t = match read_texture(lib, &texture, formats) {
-                Ok(Some(data)) => {
-                    out.textures.push(data);
-                    Some(out.textures.len() - 1)
-                }
-                Ok(None) => None,
-                Err(e) => {
-                    warn!("map texture {texture}: {e:#}");
-                    None
-                }
-            };
-            texture_at.insert(texture, t);
-            t
-        }
-    }?;
-    out.materials.push((t, surface));
-    Some(out.materials.len() - 1)
 }
 
 /// The GPU format for a Source 2 texture format, as sRGB colour.

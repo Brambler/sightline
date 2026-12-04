@@ -513,9 +513,19 @@ fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
         )
         .changed();
     save |= ui
+        .add_enabled(
+            !user.settings.reduce_motion,
+            egui::Checkbox::new(
+                &mut user.settings.startup_animation,
+                "Play the logo animation at launch",
+            ),
+        )
+        .on_disabled_hover_text("Reduce motion is on, so it doesn't play.")
+        .changed();
+    save |= ui
         .checkbox(&mut user.settings.reduce_motion, "Reduce motion")
         .on_hover_text(
-            "Turn off camera glides, slides, pulses and other animations.              Playback and renders are never animated either way.",
+            "Turn off camera glides, slides, pulses, the startup animation and other animations. Playback and renders are never animated either way.",
         )
         .changed();
     ui.horizontal(|ui| {

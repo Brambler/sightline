@@ -7,10 +7,14 @@
 //! checked-in `assets/branding/sightline.ico` (made by
 //! `tools/installer/make-icon.ps1`); the version is this crate's. On other
 //! targets `embed-resource` does nothing. Sources: docs/research.md §20.6.
+//!
+//! Also lists the startup animation's frames (`assets/branding/splash/*.png`,
+//! made by `tools/branding/make-splash.ps1`) in `OUT_DIR/splash_frames.rs`,
+//! one `include_bytes!` each in name order, for `src/splash.rs`.
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -25,6 +29,11 @@ fn main() {
         .join("sightline.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed={}", icon.display());
+    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    splash_frames(
+        &icon.with_file_name("splash"),
+        &out.join("splash_frames.rs"),
+    );
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
@@ -32,7 +41,6 @@ fn main() {
 
     assert!(icon.is_file(), "missing {}", icon.display());
     let version = Version::from_env();
-    let out = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let rc = out.join("sightline.rc");
     fs::write(&rc, resource_script(&icon.display().to_string(), &version))
         .unwrap_or_else(|e| panic!("{}: {e}", rc.display()));
@@ -40,6 +48,36 @@ fn main() {
     embed_resource::compile(&rc, embed_resource::NONE)
         .manifest_optional()
         .unwrap_or_else(|e| panic!("resource script {}: {e}", rc.display()));
+}
+
+/// Writes `pub const FRAMES: &[&[u8]]` with every PNG in `dir`, sorted by
+/// name. Cargo reruns this when a file in the folder is added, removed or
+/// changed (`rerun-if-changed` on a folder watches its contents).
+fn splash_frames(dir: &Path, rs: &Path) {
+    println!("cargo:rerun-if-changed={}", dir.display());
+    let mut frames: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+        .collect();
+    frames.sort();
+    assert!(!frames.is_empty(), "no frames in {}", dir.display());
+    let mut code = String::from(
+        "pub const FRAMES: &[&[u8]] = &[
+",
+    );
+    for f in &frames {
+        code.push_str(&format!(
+            "    include_bytes!({:?}),
+",
+            f.display().to_string()
+        ));
+    }
+    code.push_str(
+        "];
+",
+    );
+    fs::write(rs, code).unwrap_or_else(|e| panic!("{}: {e}", rs.display()));
 }
 
 /// The crate's version as VERSIONINFO wants it: four 16-bit numbers.

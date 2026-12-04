@@ -30,17 +30,24 @@ impl Plugin for CapturePlugin {
             frames: 0,
             taken: false,
         })
-        .init_resource::<PipelinesReady>()
         .add_systems(Last, capture);
-        // The pipeline cache lives in the render world; copy its status out
-        // during extraction (the pattern from Bevy's loading_screen example).
-        app.sub_app_mut(RenderApp)
-            .add_systems(ExtractSchedule, update_pipelines_ready);
+        track_pipelines(app);
     }
 }
 
+/// Whether every render pipeline has compiled (false until the first
+/// extraction). Kept by [`track_pipelines`].
 #[derive(Resource, Default)]
-struct PipelinesReady(bool);
+pub struct PipelinesReady(pub bool);
+
+/// Keep [`PipelinesReady`] up to date. The pipeline cache lives in the
+/// render world; its status is copied out during extraction (the pattern
+/// from Bevy's loading_screen example).
+pub fn track_pipelines(app: &mut App) {
+    app.init_resource::<PipelinesReady>();
+    app.sub_app_mut(RenderApp)
+        .add_systems(ExtractSchedule, update_pipelines_ready);
+}
 
 fn update_pipelines_ready(mut main_world: ResMut<MainWorld>, pipelines: Res<PipelineCache>) {
     if let Some(mut ready) = main_world.get_resource_mut::<PipelinesReady>() {
@@ -61,7 +68,11 @@ fn capture(
     status: Res<DemoStatus>,
     map: Res<MapStatus>,
     (import, models): (Res<MapImport>, Res<PlayerModels>),
-    (textures, hlae): (Res<MapTextures>, Res<HlaeSetup>),
+    (textures, hlae, model_textures): (
+        Res<MapTextures>,
+        Res<HlaeSetup>,
+        Res<crate::model_textures::ModelTextures>,
+    ),
     pipelines: Res<PipelinesReady>,
 ) {
     if cap.taken {
@@ -73,6 +84,7 @@ fn capture(
         && !models.is_working()
         && !matches!(*map, MapStatus::Loading { .. })
         && textures.state != TextureState::Reading
+        && !model_textures.is_reading()
         && !hlae.is_working();
     if !settled {
         cap.frames = 0;

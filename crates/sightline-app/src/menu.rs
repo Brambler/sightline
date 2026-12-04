@@ -70,6 +70,8 @@ pub struct Windows {
     pub open_chip: Option<Chip>,
     /// A LUT picked in a dialog, for the Look card with this id.
     pub picked_lut: Option<(String, std::path::PathBuf)>,
+    /// Start the getting-started tour on the next frame (`onboarding`).
+    pub start_tour: bool,
 }
 
 impl Default for Windows {
@@ -88,6 +90,7 @@ impl Default for Windows {
             workspace: Workspace::Edit,
             open_chip: None,
             picked_lut: None,
+            start_tour: false,
         }
     }
 }
@@ -256,6 +259,9 @@ pub fn menu_bar(ui: &mut egui::Ui, m: &mut MenuCtx) {
         ui.menu_button("Help", |ui| {
             if ui.button("Controls").clicked() {
                 m.shell.windows.controls = true;
+            }
+            if ui.button("Getting started tour").clicked() {
+                m.shell.windows.start_tour = true;
             }
             if ui.button("Install or update HLAE...").clicked() {
                 m.shell.windows.open_hlae();
@@ -452,6 +458,7 @@ fn view_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
     }
     ui.separator();
     ui.checkbox(&mut m.scene_view.round_grenades, "Round grenades");
+    ui.checkbox(&mut m.scene_view.dead_players, "Dead players");
     ui.checkbox(&mut m.scene_view.textures, "Map textures");
     let overlay = &mut m.rec.overlay.shown;
     if ui
@@ -587,12 +594,16 @@ pub fn status_bar(
                 ui.label("Starting CS2");
             }
             RenderStage::Recording {
-                shots, finished, ..
+                shots,
+                finished,
+                left,
+                ..
             } => {
                 ui.separator();
                 ui.spinner();
+                let left = left.map_or(String::new(), |l| format!(" · {}", crate::ui::fmt_left(l)));
                 ui.label(format!(
-                    "Recording in CS2 · shot {} of {shots}",
+                    "Recording in CS2 · shot {} of {shots}{left}",
                     (finished + 1).min(*shots)
                 ));
             }
@@ -667,10 +678,9 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &mut Toasts, area: egui::Rect) {
     if let Some(i) = closed {
         toasts.0.remove(i);
     }
+    // A toast that is still is timed out by `redraw::IDLE_WAKE`'s frames.
     if moving {
         ctx.request_repaint();
-    } else if !toasts.0.is_empty() {
-        ctx.request_repaint_after(Duration::from_millis(250));
     }
 }
 

@@ -49,7 +49,9 @@ use crate::Cs2CommandLine;
 use crate::campath::{self, CampathFile};
 use crate::cfg::{self, Verdict};
 use crate::cmdline::{WINDOW_HEIGHT, WINDOW_WIDTH, window_size_problem};
-use crate::output::{FramesVideo, ImageType, RenderFormat, Sequence};
+use crate::output::{
+    FramesVideo, HLAE_MP4_CRF, ImageType, MP4_CRF_RANGE, RenderFormat, Sequence, mp4_setting,
+};
 use crate::script::{
     self, CvarSet, LEAD_IN_FRAMES, POV_CVARS, PovConfig, ScriptConfig, ShotConfig, ShotLook,
     XRAY_CVAR,
@@ -63,6 +65,8 @@ pub const ROUNDTRIP: &str = "roundtrip.campath.xml";
 pub const RECEIPT_VIEW: &str = "receipt_view.campath.xml";
 pub const RECEIPT_CLOCK: &str = "receipt_clock.campath.xml";
 pub const DONE: &str = "done.campath.xml";
+/// The script's frame count while a shot records (`crate::script`).
+pub const PROGRESS: &str = "progress.campath.xml";
 pub const RESTORED: &str = "restored.campath.xml";
 pub const TAKE: &str = "take";
 /// HLAE's sound file in a take folder (`startMovieWav 1`, research §22.6).
@@ -122,6 +126,12 @@ pub struct RenderSettings {
     pub delete_frames: bool,
     /// For PNG: keep the TGA frames HLAE recorded once they are converted.
     pub keep_tga: bool,
+    /// The MP4 quality, as libx264's CRF (lower is sharper and bigger):
+    /// for the MP4 format, the video made from frames, and every re-encode
+    /// (colour grade, drawn crosshair). [`HLAE_MP4_CRF`] is HLAE's own
+    /// `afxFfmpegYuv420p`; any other records through a setting Sightline
+    /// adds (`output::mp4_setting`, research §15.1).
+    pub mp4_crf: u8,
     /// What the shots show besides the scene (HUD, kill feed, ...), unless
     /// a camera path or POV shot has its own (research §17, §22.13).
     pub visuals: Visuals,
@@ -168,12 +178,20 @@ pub const NOBODY_XUID: u64 = 1;
 /// carried in [`ShotLook::crosshair`] for after recording, and so is a
 /// colour grade that changes anything ([`ShotLook::grade`], §23.13).
 pub fn look(v: &VisualSettings, pov: Option<u64>) -> ShotLook {
+    look_for(v, pov, pov.is_some())
+}
+
+/// [`look`] for a shot of player `pov` seen through their eyes (`eyes`) or
+/// not (a follow shot, research §24): without the eyes the viewmodel and
+/// crosshair choices don't apply, as for a camera path, while the kill
+/// feed's player options still do.
+pub fn look_for(v: &VisualSettings, pov: Option<u64>, eyes: bool) -> ShotLook {
     let set = |name: &str, value: i32, what: &str| CvarSet {
         name: name.into(),
         value: f64::from(value),
         what: what.into(),
     };
-    let is_pov = pov.is_some();
+    let is_pov = pov.is_some() && eyes;
     let hud = v.recorded_hud(is_pov);
     let mut l = ShotLook {
         hide_panels: v.hide_demo_panels,
@@ -227,7 +245,7 @@ pub fn look(v: &VisualSettings, pov: Option<u64>) -> ShotLook {
         o.push(set(FRAMETIME_CVAR, 0, "the FPS readout"));
         o.push(set(PING_CVAR, 0, "the ping readout"));
     }
-    if pov.is_some() && !v.viewmodel.shown {
+    if is_pov && !v.viewmodel.shown {
         o.push(set(VIEWMODEL_CVAR, 0, "the gun"));
     }
     if v.no_fog {
@@ -252,6 +270,14 @@ pub fn look(v: &VisualSettings, pov: Option<u64>) -> ShotLook {
         }
     }
     o.push(set(VOICE_CVAR, 0, "voice chat"));
+
+    // Before the seek: HLAE scales a flash only when the demo sends the
+    // pawn's flash alpha, which it does on a seek, so `mirv_noflash` run
+    // when the shot is armed changes nothing (research §22.13).
+    if v.no_flash {
+        l.seek_commands.push("mirv_noflash 1".into());
+        l.seek_undo.push("mirv_noflash 0".into());
+    }
 
     // HLAE commands, each with the one that undoes it (research §22.13).
     let mut cmd = |run: String, undo: &str| {
@@ -292,7 +318,7 @@ pub fn look(v: &VisualSettings, pov: Option<u64>) -> ShotLook {
             );
         }
     }
-    if pov.is_some() && v.viewmodel.shown && v.viewmodel.custom {
+    if is_pov && v.viewmodel.shown && v.viewmodel.custom {
         let m = &v.viewmodel;
         let hand = match m.hand {
             Hand::Game => "*",
@@ -311,9 +337,6 @@ pub fn look(v: &VisualSettings, pov: Option<u64>) -> ShotLook {
             "mirv_viewmodel enabled 1".into(),
             "mirv_viewmodel enabled 0",
         );
-    }
-    if v.no_flash {
-        cmd("mirv_noflash 1".into(), "mirv_noflash 0");
     }
     // The sky (research §23.9). A swap survives a seek, so each shot puts
     // the map's back after it.
@@ -360,6 +383,7 @@ struct RenderSettingsRaw {
     frames_video: Option<FramesVideo>,
     delete_frames: bool,
     keep_tga: bool,
+    mp4_crf: u8,
     path_audio: bool,
     visuals: MaybeVisuals,
     // Before visuals (read only when `visuals` is missing).
@@ -400,6 +424,7 @@ impl Default for RenderSettingsRaw {
             frames_video: s.frames_video,
             delete_frames: s.delete_frames,
             keep_tga: s.keep_tga,
+            mp4_crf: s.mp4_crf,
             path_audio: s.path_audio,
             visuals: MaybeVisuals(None),
             hud: v.hud,
@@ -443,6 +468,7 @@ impl From<RenderSettingsRaw> for RenderSettings {
             frames_video: r.frames_video,
             delete_frames: r.delete_frames,
             keep_tga: r.keep_tga,
+            mp4_crf: r.mp4_crf,
             visuals,
             path_audio: r.path_audio,
         }
@@ -465,6 +491,7 @@ impl Default for RenderSettings {
             frames_video: None,
             delete_frames: false,
             keep_tga: false,
+            mp4_crf: HLAE_MP4_CRF,
             visuals: Visuals::default(),
             path_audio: false,
         }
@@ -486,6 +513,14 @@ impl RenderSettings {
         }
         if let Some(p) = window_size_problem(self.width, self.height) {
             bail!("{p}");
+        }
+        if !MP4_CRF_RANGE.contains(&self.mp4_crf) {
+            bail!(
+                "MP4 quality (CRF) must be between {} and {}, not {}",
+                MP4_CRF_RANGE.start(),
+                MP4_CRF_RANGE.end(),
+                self.mp4_crf
+            );
         }
         Ok(())
     }
@@ -716,8 +751,13 @@ impl RenderJob {
             pov: Some(PovConfig {
                 steamid: pov.player.to_string(),
                 fov: pov.fov,
+                follow: pov.follow,
             }),
-            look: look(settings.visuals_of(pov.visuals.as_ref()), Some(pov.player)),
+            look: look_for(
+                settings.visuals_of(pov.visuals.as_ref()),
+                Some(pov.player),
+                !pov.is_follow(),
+            ),
         };
         let job = Self {
             dir,
@@ -746,6 +786,26 @@ impl RenderJob {
         let mut job: Self = read_json(&dir.join(JOB))?;
         job.kind.normalize();
         Ok(job)
+    }
+
+    /// Frames this shot records, lead-in included: what the receipt check
+    /// expects.
+    pub fn expected_frames(&self) -> usize {
+        expected_frames(
+            self.shot.start_time - self.shot.lead_in,
+            self.shot.end_time,
+            self.fps,
+        )
+    }
+
+    /// Frames recorded so far, from the script's `progress.campath.xml`
+    /// (rewritten every second of footage): the time of its one key. 0
+    /// before the first, or while the file is being rewritten.
+    pub fn recorded_frames(&self) -> usize {
+        self.read(PROGRESS)
+            .ok()
+            .and_then(|c| c.points.first().map(|p| p.t))
+            .map_or(0, |t| t.max(0.0).round() as usize)
     }
 
     /// Where this shot is. A shot with no marker is still to come.
@@ -941,13 +1001,22 @@ impl RenderBatch {
                 }
             }
         }
+        // An MP4 at another CRF than HLAE's records through a setting the
+        // script adds first (research §15.1).
+        let (preset, setup) = match mp4_setting(settings.mp4_crf) {
+            Some((name, add)) if RenderFormat::of(settings) == RenderFormat::Mp4 => {
+                (Some(name), vec![add])
+            }
+            _ => (settings.preset.clone(), Vec::new()),
+        };
         let script = ScriptConfig {
             dir: dir.to_string_lossy().into_owned(),
             demo: demo.to_string_lossy().into_owned(),
             tick_rate: rate.hz(),
             fps: settings.fps,
             lead_in: LEAD_IN_FRAMES / settings.fps,
-            preset: settings.preset.clone(),
+            preset,
+            setup,
             image_format: RenderFormat::of(settings)
                 .is_sequence()
                 .then(|| settings.image_type.recorded().ext().to_string()),
@@ -1010,6 +1079,23 @@ impl RenderBatch {
         BatchState::Running { finished }
     }
 
+    /// Frames recorded so far against the frames the batch records. A shot
+    /// that ended (done or failed) counts in full: nothing more is recorded
+    /// for it.
+    pub fn frame_progress(&self) -> FrameProgress {
+        let mut p = FrameProgress::default();
+        for s in &self.shots {
+            let n = s.expected_frames();
+            p.total += n;
+            p.done += if s.dir.join(DONE).is_file() || failure(&s.dir).is_some() {
+                n
+            } else {
+                s.recorded_frames().min(n)
+            };
+        }
+        p
+    }
+
     /// Did the script put the cvars back?
     pub fn restored(&self) -> bool {
         self.dir.join(RESTORED).is_file()
@@ -1066,6 +1152,14 @@ impl RenderBatch {
             restored: self.restored(),
         }
     }
+}
+
+/// Frames recorded so far (`done`) of the frames a batch records
+/// (`total`), lead-ins included.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FrameProgress {
+    pub done: usize,
+    pub total: usize,
 }
 
 /// Where a batch stands.
@@ -1483,6 +1577,10 @@ fn failure_text(code: &str) -> String {
         "pov-view" => "the view left the player's eyes during the POV shot".into(),
         "pov-dead" => "the POV shot's player died during the shot".into(),
         "pov-check" => "the POV shot's per-frame check failed".into(),
+        "follow-roam" => "the spectator did not start roaming before the follow shot".into(),
+        "follow-mode" => "CS2 went into the player's eyes during the follow shot".into(),
+        "follow-target" => "the follow shot's player had no body to follow".into(),
+        "follow-check" => "the follow shot's per-frame check failed".into(),
         other => format!("the render script stopped ({other})"),
     }
 }
@@ -1589,7 +1687,6 @@ mod tests {
                 "mirv_deathmsg lifetimeMod 1",
                 "mirv_viewmodel set 2 2.5 -2 68 1",
                 "mirv_viewmodel enabled 1",
-                "mirv_noflash 1",
             ]
         );
         assert_eq!(
@@ -1600,9 +1697,11 @@ mod tests {
                 "mirv_deathmsg lifetime default",
                 "mirv_deathmsg lifetimeMod default",
                 "mirv_viewmodel enabled 0",
-                "mirv_noflash 0",
             ]
         );
+        // No flash runs before the seek, which resends the flash alpha.
+        assert_eq!(l.seek_commands, ["mirv_noflash 1"]);
+        assert_eq!(l.seek_undo, ["mirv_noflash 0"]);
         // A camera path has no player: nobody highlighted, no filter or gun.
         let l = look(&frag, None);
         assert_eq!(
@@ -1611,7 +1710,6 @@ mod tests {
                 "mirv_deathmsg localPlayer x1",
                 "mirv_deathmsg lifetime 4.5",
                 "mirv_deathmsg lifetimeMod 1",
-                "mirv_noflash 1"
             ]
         );
         // Highlight off on a POV shot also points it at nobody, since
@@ -1627,7 +1725,8 @@ mod tests {
         game.hud = HudMode::Hidden;
         game.viewmodel.shown = false;
         let l = look(&game, Some(7));
-        assert_eq!(l.commands, ["mirv_noflash 1"]);
+        assert!(l.commands.is_empty());
+        assert_eq!(l.seek_commands, ["mirv_noflash 1"]);
         assert!(names(&l).contains(&(VIEWMODEL_CVAR.into(), 0)));
         // The game's HUD sets no HUD cvars.
         let hud = VisualSettings {
@@ -1662,6 +1761,42 @@ mod tests {
     }
 
     #[test]
+    fn mp4_quality_picks_the_recording_setting() {
+        let root = temp_root("mp4-quality");
+        // HLAE's own CRF records with HLAE's own setting, nothing added.
+        let s = RenderSettings::default();
+        assert_eq!(s.mp4_crf, HLAE_MP4_CRF);
+        let b = one(&root, &s);
+        assert_eq!(b.script.preset.as_deref(), Some(DEFAULT_PRESET));
+        assert!(b.script.setup.is_empty());
+        // Another CRF adds Sightline's setting first and records with it.
+        let high = RenderSettings {
+            mp4_crf: 18,
+            ..s.clone()
+        };
+        let b = one(&root, &high);
+        assert_eq!(b.script.preset.as_deref(), Some("sightlineMp4Crf18"));
+        assert_eq!(b.script.setup, [mp4_setting(18).unwrap().1]);
+        let js = fs::read_to_string(b.dir.join(SCRIPT)).unwrap();
+        assert!(js.contains("sightlineMp4Crf18"));
+        // Other formats keep their preset whatever the CRF.
+        let mut tga = high.clone();
+        RenderFormat::Tga.apply(&mut tga);
+        let b = one(&root, &tga);
+        assert_eq!(b.script.preset, tga.preset);
+        assert!(b.script.setup.is_empty());
+        // Out of range is refused.
+        for crf in [0, 52] {
+            let bad = RenderSettings {
+                mp4_crf: crf,
+                ..s.clone()
+            };
+            assert!(bad.validate().is_err(), "{crf}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn old_render_settings_migrate() {
         // Before visual settings: the hide options sat in RenderSettings.
         let old: RenderSettings = serde_json::from_str(
@@ -1684,6 +1819,62 @@ mod tests {
         let back: RenderSettings =
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn a_follow_shot_sees_no_first_person_settings() {
+        use sightline_core::visuals::{CrosshairChoice, HudMode};
+        let mut v = VisualSettings {
+            hud: HudMode::CrosshairKillFeed,
+            crosshair: CrosshairChoice::Drawn(sightline_core::Crosshair::default()),
+            ..VisualSettings::default()
+        };
+        v.viewmodel.shown = false;
+        v.kill_feed.highlight_pov = true;
+        let l = look_for(&v, Some(7), false);
+        assert_eq!(l.crosshair, None, "nothing drawn behind the player");
+        assert!(l.options.iter().all(|o| o.name != VIEWMODEL_CVAR));
+        assert!(l.options.iter().all(|o| o.name != CROSSHAIR_CVAR));
+        // The kill feed still knows the player.
+        assert!(
+            l.commands
+                .contains(&"mirv_deathmsg localPlayer x7".to_string())
+        );
+        assert_eq!(look_for(&v, Some(7), true), look(&v, Some(7)));
+    }
+
+    #[test]
+    fn prepares_a_follow_shot() {
+        let root = temp_root("follow");
+        let mut s = pov("Behind", 1500, 1800);
+        s.follow = Some(sightline_core::FollowCamera {
+            back: f64::NAN,
+            right: -30.0,
+            up: 9000.0,
+            smoothing: 0.2,
+            ..Default::default()
+        });
+        let batch = RenderBatch::prepare(
+            &[],
+            &[s],
+            TickRate::CS2_DEMO,
+            Path::new("demo.dem"),
+            &RenderSettings::default(),
+            &root,
+        )
+        .unwrap();
+        let job = &batch.shots[0];
+        let f = job.shot.pov.as_ref().unwrap().follow.unwrap();
+        // Normalised: a bad number is the shoulder's, a big one clamped.
+        assert_eq!(f.back, sightline_core::pov::SHOULDER.back);
+        assert_eq!((f.right, f.up, f.smoothing), (-30.0, 500.0, 0.2));
+        let json = fs::read_to_string(job.dir.join(JOB)).unwrap();
+        assert!(json.contains("\"follow\": {"), "{json}");
+        assert_eq!(&RenderJob::open(&job.dir).unwrap(), job);
+        for c in POV_CVARS {
+            assert!(batch.script.cvars.iter().any(|n| n == c), "{c} is put back");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1924,8 +2115,38 @@ mod tests {
         assert_eq!(RenderJob::open(&first.dir).unwrap().shot, first.shot);
 
         assert_eq!(batch.poll(), BatchState::Running { finished: 0 });
+        let sizes: Vec<usize> = batch.shots.iter().map(RenderJob::expected_frames).collect();
+        // 3 lead-in frames, then 192 ticks at 64 tick/s and 60 fps.
+        assert_eq!(sizes[0], 3 + 181);
+        let total = sizes.iter().sum();
+        assert_eq!(batch.frame_progress(), FrameProgress { done: 0, total });
+        // The script's progress file: one key, at the frames recorded.
+        let progress = |n: usize| {
+            format!(
+                "<?xml version=\"1.0\" encoding=\"utf-8\"?>
+<campath>
+	<points>
+		<p t=\"{n}.000000\" x=\"0\" y=\"0\" z=\"0\" fov=\"90\" rx=\"0\" ry=\"0\" rz=\"0\" qw=\"1\" qx=\"0\" qy=\"0\" qz=\"0\"/>
+	</points>
+</campath>
+"
+            )
+        };
+        fs::write(first.dir.join(PROGRESS), progress(60)).unwrap();
+        assert_eq!(first.recorded_frames(), 60);
+        assert_eq!(batch.frame_progress().done, 60);
+        // A half-written file reads as nothing, never as more.
+        fs::write(first.dir.join(PROGRESS), "<?xml").unwrap();
+        assert_eq!(batch.frame_progress().done, 0);
+        fs::write(first.dir.join(PROGRESS), progress(9999)).unwrap();
+        assert_eq!(batch.frame_progress().done, sizes[0], "capped at the shot");
         fs::write(first.dir.join("failed-seek.campath.xml"), "").unwrap();
         assert_eq!(batch.poll(), BatchState::Running { finished: 1 });
+        assert_eq!(
+            batch.frame_progress().done,
+            sizes[0],
+            "a failed shot counts in full"
+        );
         assert!(matches!(first.poll(), RenderState::Failed(m) if m.contains("seek")));
         fs::write(batch.dir.join(DONE), "").unwrap();
         let BatchState::Finished(r) = batch.poll() else {

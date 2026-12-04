@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Sightline's Windows installer (WiX Toolset v3.14). Build it with build.ps1,
-  which passes the version, the release exe, the icon and the notice:
+  which passes the version, the release exe, the icon, the notice and the
+  bitmaps:
 
     candle -ext WixUIExtension -ext WixUtilExtension -arch x64
-           -dVersion=0.1.0 -dExe=... -dIcon=... -dNotice=... sightline.wxs
+           -dVersion=0.1.0 -dExe=... -dIcon=... -dNotice=... -dBanner=... -dDialog=...
+           sightline.wxs
     light  -ext WixUIExtension -ext WixUtilExtension sightline.wixobj
 
   Per machine (Program Files, needs elevation). Installs sightline.exe and
@@ -73,6 +75,9 @@
     <!-- Dialogs: welcome, notice, folder, ready, progress, finish. -->
     <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.Notice)" />
+    <!-- Branded page art from make-bitmaps.ps1: 493x58 banner, 493x312 dialog. -->
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.Banner)" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.Dialog)" />
     <UIRef Id="WixUI_InstallDir" />
     <UIRef Id="WixUI_ErrorProgressText" />
 

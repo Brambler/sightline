@@ -38,9 +38,9 @@ use sightline_hlae::output::{
     ImageType, RenderFormat, existing_ancestor, free_space_for, in_game_folder,
 };
 use sightline_hlae::render::{
-    BatchReport, BatchState, MAX_ANGLE_ERROR_DEG, MAX_CLOCK_DRIFT_TICKS, MAX_FOV_ERROR,
-    MAX_POS_ERROR, MAX_STEP_ERROR_FRAMES, RenderBatch, RenderReport, RenderSettings, RenderState,
-    ShotResult,
+    BatchReport, BatchState, FrameProgress, MAX_ANGLE_ERROR_DEG, MAX_CLOCK_DRIFT_TICKS,
+    MAX_FOV_ERROR, MAX_POS_ERROR, MAX_STEP_ERROR_FRAMES, RenderBatch, RenderReport, RenderSettings,
+    RenderState, ShotResult,
 };
 use sysinfo::Disks;
 
@@ -132,11 +132,15 @@ pub enum RenderStage {
     Launching {
         dir: PathBuf,
     },
-    /// CS2 is running the render script; `finished` of `shots` are done.
+    /// CS2 is running the render script; `finished` of `shots` are done,
+    /// `frames` of the batch's frames are recorded, and about `left`
+    /// seconds of recording remain (`Pace`), once that can be told.
     Recording {
         dir: PathBuf,
         shots: usize,
         finished: usize,
+        frames: FrameProgress,
+        left: Option<f64>,
     },
     /// CS2 has closed; FFmpeg is making shot `done + 1`'s PNGs (`pngs`)
     /// or its video.
@@ -223,6 +227,44 @@ impl Recorder {
 
     fn set(&self, s: RenderStage) {
         set(&self.shared.stage, s);
+    }
+}
+
+/// How often the render thread logs the frames recorded and the time left.
+const PACE_LOG: Duration = Duration::from_secs(5);
+
+/// Seconds of steady recording before `Pace` gives a time left.
+const PACE_SETTLE: f64 = 3.0;
+
+/// The time left while CS2 records, from the frames the render script
+/// reports (`progress.campath.xml`, `RenderBatch::frame_progress`).
+///
+/// The pace is the frames recorded since the first report over the time
+/// since then, so CS2 loading the demo doesn't count, but the seeks
+/// between shots do. FFmpeg's work afterwards is not in it.
+#[derive(Debug, Default)]
+struct Pace {
+    /// When frames were first reported (seconds since launch), and how many.
+    first: Option<(f64, usize)>,
+    /// The most frames reported yet: a file being rewritten can read as
+    /// none for a moment, and the count never goes back.
+    done: usize,
+}
+
+impl Pace {
+    /// Seconds of recording left at `now` (seconds since launch), or `None`
+    /// until frames have come in steadily for `PACE_SETTLE` seconds.
+    fn left(&mut self, now: f64, p: FrameProgress) -> Option<f64> {
+        self.done = self.done.max(p.done).min(p.total);
+        if self.done == 0 {
+            return None;
+        }
+        let (t0, n0) = *self.first.get_or_insert((now, self.done));
+        let (secs, frames) = (now - t0, self.done - n0);
+        if secs < PACE_SETTLE || frames == 0 {
+            return None;
+        }
+        Some((p.total - self.done) as f64 * secs / frames as f64)
     }
 }
 
@@ -413,23 +455,44 @@ fn run_render(req: Request, shared: &Shared) {
             dir: dir.clone(),
             shots,
             finished: 0,
+            frames: batch.frame_progress(),
+            left: None,
         },
     );
 
     let launched = Instant::now();
+    let mut pace = Pace::default();
+    let mut last_log = launched;
     let mut last_check = launched;
     let mut seen_cs2 = false;
     let outcome = loop {
         std::thread::sleep(POLL);
         match batch.poll() {
-            BatchState::Running { finished } => set(
-                &shared.stage,
-                RenderStage::Recording {
-                    dir: dir.clone(),
-                    shots,
-                    finished,
-                },
-            ),
+            BatchState::Running { finished } => {
+                let frames = batch.frame_progress();
+                let left = pace.left(launched.elapsed().as_secs_f64(), frames);
+                if frames.done > 0 && last_log.elapsed() >= PACE_LOG {
+                    last_log = Instant::now();
+                    info!(
+                        "recorded {} of {} frames, {}",
+                        frames.done,
+                        frames.total,
+                        left.map_or("estimating time left".to_owned(), |l| format!(
+                            "about {l:.0} s left"
+                        ))
+                    );
+                }
+                set(
+                    &shared.stage,
+                    RenderStage::Recording {
+                        dir: dir.clone(),
+                        shots,
+                        finished,
+                        frames,
+                        left,
+                    },
+                )
+            }
             other => break settled(&batch, other),
         }
         if last_check.elapsed() < CS2_CHECK {
@@ -514,6 +577,7 @@ fn run_render(req: Request, shared: &Shared) {
                 r,
                 ffmpeg.as_deref(),
                 RenderFormat::of(&req.settings),
+                req.settings.mp4_crf,
                 req.settings.height,
             );
         }
@@ -524,7 +588,14 @@ fn run_render(req: Request, shared: &Shared) {
         if let Some(kind) = video {
             set(&shared.stage, stage(false));
             let fps = if r.fps > 0.0 { r.fps } else { req.settings.fps };
-            make_video(r, ffmpeg.as_deref(), fps, kind, req.settings.delete_frames);
+            make_video(
+                r,
+                ffmpeg.as_deref(),
+                fps,
+                kind,
+                req.settings.mp4_crf,
+                req.settings.delete_frames,
+            );
         }
         if r.audio_wanted && r.audio.is_some() {
             set(&shared.stage, stage(false));
@@ -1161,6 +1232,24 @@ mod tests {
     }
 
     #[test]
+    fn pace_tells_the_time_left_once_frames_come_in() {
+        let p = |done| FrameProgress { done, total: 600 };
+        let mut pace = Pace::default();
+        // CS2 loading the demo: nothing yet, and it doesn't count.
+        assert_eq!(pace.left(20.0, p(0)), None);
+        assert_eq!(pace.left(25.0, p(60)), None, "first report");
+        assert_eq!(pace.left(26.0, p(90)), None, "not settled yet");
+        // 120 frames in 4 s: 30 a second, 420 to go.
+        assert_eq!(pace.left(29.0, p(180)), Some(14.0));
+        // A file read half-written counts as no change.
+        assert_eq!(pace.left(31.0, p(0)), Some(420.0 * 6.0 / 120.0));
+        assert_eq!(pace.left(35.0, p(600)), Some(0.0));
+        let mut stuck = Pace::default();
+        stuck.left(0.0, p(60));
+        assert_eq!(stuck.left(10.0, p(60)), None, "no frames since");
+    }
+
+    #[test]
     fn only_running_stages_are_busy() {
         assert!(!RenderStage::Idle.busy());
         assert!(RenderStage::Preparing.busy());
@@ -1169,6 +1258,8 @@ mod tests {
                 dir: PathBuf::new(),
                 shots: 2,
                 finished: 1,
+                frames: FrameProgress::default(),
+                left: None,
             }
             .busy()
         );

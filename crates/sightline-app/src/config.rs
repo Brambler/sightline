@@ -61,6 +61,9 @@ Options:
   --workspace <w>    Start in the edit or render workspace (for --screenshot)
   --render-tab <t>   Start in the Render workspace on its output, look or
                      advanced tab (for --screenshot)
+  --tour <step>      Show the getting-started tour on one step and stay there
+                     (for --screenshot): setup, open-demo, get-map,
+                     find-moment, fly, place-keys, preview, record or done
   --render           Record the project's selected POV shot, else its active
                      camera path, through HLAE once the demo is loaded, print
                      the check report, then quit (exit code 1 if the recording
@@ -95,6 +98,8 @@ pub struct Args {
     /// The Render workspace's tab at startup (`--render-tab`): "output",
     /// "look" or "advanced".
     pub render_tab: Option<String>,
+    /// `--tour <step>`: the getting-started tour, held on that step.
+    pub tour: Option<crate::onboarding::Step>,
     pub render: bool,
     pub render_all: bool,
     pub render_dir: Option<PathBuf>,
@@ -147,6 +152,19 @@ impl Args {
                             "--render-tab needs output, look or advanced
 
 {USAGE}"
+                        ),
+                    }
+                    continue;
+                }
+                "--tour" => {
+                    let t = it.next().map(|v| v.to_string_lossy().to_lowercase());
+                    match t.as_deref().and_then(crate::onboarding::Step::from_name) {
+                        Some(s) => out.tour = Some(s),
+                        None => bail!(
+                            "--tour needs one of: {}
+
+{USAGE}",
+                            crate::onboarding::step_names()
                         ),
                     }
                     continue;
@@ -463,6 +481,12 @@ mod tests {
         assert!(!args(&["--workspace", "edit"]).unwrap().render_workspace);
         assert!(args(&["--workspace", "queue"]).is_err());
         assert!(args(&["--workspace"]).is_err());
+        assert_eq!(
+            args(&["--tour", "Place-Keys"]).unwrap().tour,
+            Some(crate::onboarding::Step::PlaceKeys)
+        );
+        assert!(args(&["--tour", "later"]).is_err());
+        assert!(args(&["--tour"]).is_err());
         let a = args(&["--render-tab", "Look"]).unwrap();
         assert!(a.render_workspace);
         assert_eq!(a.render_tab.as_deref(), Some("look"));

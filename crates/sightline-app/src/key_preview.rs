@@ -18,6 +18,8 @@
 //! research §22.10), so a shot can be checked without leaving the free view.
 //! That player's body and view arrow are hidden while it shows
 //! ([`KeyPreview::eyes`]), as in Player view, or their arms fill the frame.
+//! A follow shot shows its camera behind the player instead
+//! (`editor::shot_pose`), with their body drawn.
 //!
 //! The camera is off (`is_active = false`) whenever the preview isn't
 //! showing, so it costs nothing then. Hide tucks it into a small button.
@@ -126,9 +128,8 @@ pub fn subject(doc: &Document, sel: &Selection, tl: &Timeline, tick: Tick) -> Op
     }
     let index = sel.shot?;
     let shot = doc.shots.get(index)?;
-    let fov = shot.fov.unwrap_or(editor::PLAYER_FOV);
     let player = editor::player_index(tl, shot.player);
-    let pose = player.and_then(|player| editor::eye_pose(tl, player, tick, fov));
+    let pose = player.and_then(|player| editor::shot_pose(tl, shot, player, tick));
     Some(Subject::Shot {
         index,
         player,
@@ -225,7 +226,11 @@ fn update_preview(
         camera.is_active = on;
     }
     let eyes = match subject {
-        Some(Subject::Shot { player, .. }) if on => player,
+        Some(Subject::Shot { index, player, .. })
+            if on && doc.shots.get(index).is_some_and(|s| !s.is_follow()) =>
+        {
+            player
+        }
         _ => None,
     };
     if preview.eyes != eyes {
@@ -280,6 +285,7 @@ pub fn panel(
     sel: &Selection,
     view: &PathView,
     preview: &mut KeyPreview,
+    hud: bool,
 ) {
     let Some(subject) = subject(doc, sel, tl, playback.tick) else {
         return;
@@ -318,7 +324,12 @@ pub fn panel(
         Subject::Shot { index, .. } => {
             let shot = &doc.shots[index];
             (
-                format!("{} · eyes · tick {}", shot.name, playback.tick.0.round()),
+                format!(
+                    "{} · {} · tick {}",
+                    shot.name,
+                    if shot.is_follow() { "follow" } else { "eyes" },
+                    playback.tick.0.round()
+                ),
                 shot.start,
                 "Go to start",
             )
@@ -362,12 +373,27 @@ pub fn panel(
                         );
                         Some("The shot's player isn't alive here".to_owned())
                     }
-                    Subject::Shot { .. } => {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                    Subject::Shot { player, .. } => {
+                        let image = ui.add(egui::Image::new(egui::load::SizedTexture::new(
                             preview.texture,
                             size,
                         )));
                         let shot = &doc.shots[sel.shot.unwrap_or_default()];
+                        if hud {
+                            let shown = crate::hud_preview::Shown {
+                                visuals: doc.render.visuals_of(shot.visuals.as_ref()),
+                                pov: player,
+                                eyes: !shot.is_follow(),
+                            };
+                            crate::hud_preview::paint(
+                                ui.painter(),
+                                image.rect,
+                                shown,
+                                tl,
+                                playback.tick.0,
+                                false,
+                            );
+                        }
                         (playback.tick < shot.start || playback.tick > shot.end)
                             .then(|| "The playhead is outside the shot".to_owned())
                     }

@@ -276,6 +276,18 @@ pub fn semibold(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(SEMIBOLD.into()))
 }
 
+/// Whether the theme's fonts are in use yet. `set_fonts` takes effect from
+/// the next pass, and drawing with `semibold` before then panics; anything
+/// that may draw before `ui`'s first pass (the start screen, the tour)
+/// waits for this.
+pub fn fonts_ready(ctx: &egui::Context) -> bool {
+    ctx.fonts(|f| {
+        f.definitions()
+            .families
+            .contains_key(&FontFamily::Name(SEMIBOLD.into()))
+    })
+}
+
 /// Type scale and spacing.
 pub fn style(style: &mut egui::Style) {
     use FontFamily::{Monospace, Proportional};
@@ -399,12 +411,12 @@ pub fn motion_scale(ctx: &egui::Context) -> f32 {
 pub const BREATHE_PERIOD: f64 = 1.6;
 
 /// The slow pulse's opacity now, between 0.55 and 1. Always 1 with Reduce
-/// motion; otherwise it asks for the next frame.
+/// motion; otherwise it asks for frames at `redraw::SLOW_WAKE`.
 pub fn breathe(ui: &egui::Ui) -> f32 {
     if !motion(ui.ctx()) {
         return 1.0;
     }
-    ui.ctx().request_repaint();
+    crate::redraw::animate_slowly(ui.ctx());
     breathe_at(ui.input(|i| i.time))
 }
 

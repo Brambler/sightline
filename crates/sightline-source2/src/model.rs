@@ -17,6 +17,14 @@
 //!   level is the lowest set bit of all masks together (0 when none).
 //! - `Model.cs` `GetMaterialGroups`: `DATA.m_materialGroups`, each
 //!   `{m_name, m_materials[]}`.
+//! - `ModelData/ModelMeshGroups.cs`: `DATA.m_meshGroups` (names),
+//!   `m_refMeshGroupMasks` (per mesh index, bit `g` set means the mesh is in
+//!   group `g`; a mesh with no entry is in none) and
+//!   `m_nDefaultMeshGroupMask` (the groups shown by default).
+//!   `IsMeshInAnyGroup`: with one group or none, or no masks, every mesh
+//!   shows. VRF's glTF export (`GltfModelExporter.cs`) writes every mesh of
+//!   the lowest LOD whatever its group, so a weapon's glb holds both
+//!   `body_legacy` and `body_hd` (research §19.10).
 //! - `Mesh.cs`: a mesh's draw calls are `m_sceneObjects[].m_drawCalls[]` in
 //!   that order; each names its material in `m_material`, or `m_pMaterial`.
 
@@ -50,6 +58,12 @@ pub struct Model {
     pub lod_masks: Vec<i64>,
     /// `(name, materials)`; group 0 is the default skin.
     pub material_groups: Vec<(String, Vec<String>)>,
+    /// `m_meshGroups`: the mesh groups' names.
+    pub mesh_groups: Vec<String>,
+    /// `m_refMeshGroupMasks`, per mesh index.
+    pub mesh_group_masks: Vec<u64>,
+    /// `m_nDefaultMeshGroupMask`.
+    pub default_mesh_groups: u64,
 }
 
 impl Model {
@@ -109,10 +123,24 @@ impl Model {
                 (name.to_string(), materials)
             })
             .collect();
+        let mesh_groups = data
+            .items("m_meshGroups")
+            .iter()
+            .map(|g| g.as_str().unwrap_or_default().to_string())
+            .collect();
+        let mesh_group_masks = data
+            .items("m_refMeshGroupMasks")
+            .iter()
+            .map(mask_of)
+            .collect();
+        let default_mesh_groups = data.get("m_nDefaultMeshGroupMask").map_or(0, mask_of);
         Ok(Self {
             meshes,
             lod_masks,
             material_groups,
+            mesh_groups,
+            mesh_group_masks,
+            default_mesh_groups,
         })
     }
 
@@ -138,6 +166,22 @@ impl Model {
         self.meshes
             .iter()
             .filter(move |m| self.is_mesh_in_lod(m.index, level))
+    }
+
+    /// Whether mesh `index` shows with the default mesh groups, as VRF's
+    /// `IsMeshInAnyGroup(Defaults)`.
+    pub fn is_mesh_in_default_groups(&self, index: usize) -> bool {
+        if self.mesh_groups.len() <= 1 || self.mesh_group_masks.is_empty() {
+            return true;
+        }
+        let groups = self.mesh_groups.len().min(64);
+        let named = if groups == 64 {
+            u64::MAX
+        } else {
+            (1u64 << groups) - 1
+        };
+        let mask = self.mesh_group_masks.get(index).copied().unwrap_or(0);
+        mask & self.default_mesh_groups & named != 0
     }
 
     /// Default material → the skin's, for skin (material group) `name`.
@@ -184,6 +228,14 @@ pub fn mesh_file_materials(file: &[u8]) -> Result<Vec<String>, Error> {
     Ok(draw_call_materials(&kv3::parse(data)?))
 }
 
+/// A 64-bit mask, stored signed or unsigned (all 64 bits kept).
+fn mask_of(v: &Value) -> u64 {
+    match *v {
+        Value::UInt(u) => u,
+        _ => v.as_i64().unwrap_or(0) as u64,
+    }
+}
+
 fn index_of(v: Option<&Value>) -> Result<usize, Error> {
     v.and_then(Value::as_i64)
         .and_then(|i| usize::try_from(i).ok())
@@ -206,6 +258,37 @@ mod tests {
         // No mask entry: in every level.
         assert!(m.is_mesh_in_lod(5, 0));
         assert_eq!(Model::default().lowest_lod(), 0);
+    }
+
+    #[test]
+    fn default_mesh_groups() {
+        // A weapon: body_legacy in group 1, body_hd in group 0, default
+        // group 0 (CS2's AK-47 has these numbers).
+        let m = Model {
+            mesh_groups: vec!["body_hd".into(), "body_legacy".into(), "x".into()],
+            mesh_group_masks: vec![2, 1],
+            default_mesh_groups: 1,
+            ..Default::default()
+        };
+        assert!(!m.is_mesh_in_default_groups(0));
+        assert!(m.is_mesh_in_default_groups(1));
+        // No entry: in no group.
+        assert!(!m.is_mesh_in_default_groups(5));
+        // A default bit past the named groups doesn't count.
+        let past = Model {
+            default_mesh_groups: 1 << 3 | 1,
+            mesh_group_masks: vec![1 << 3, 1],
+            ..m.clone()
+        };
+        assert!(!past.is_mesh_in_default_groups(0));
+        // One group, or no masks: everything shows.
+        let one = Model {
+            mesh_groups: vec!["a".into()],
+            mesh_group_masks: vec![0],
+            ..Default::default()
+        };
+        assert!(one.is_mesh_in_default_groups(0));
+        assert!(Model::default().is_mesh_in_default_groups(3));
     }
 
     #[test]

@@ -23,7 +23,9 @@
 //!   the other UV sets and vertex colours would only cost memory.
 //!
 //! The same handler tags each spawned map primitive with [`MapPrimitive`]
-//! (`on_spawn_mesh_and_material`), so `map_textures` can find it.
+//! (`on_spawn_mesh_and_material`), so `map_textures` can find it, and each
+//! player or weapon model primitive (`models://`) with
+//! `model_textures::ModelPrimitive`.
 //!
 //! It applies only to assets from the `map://` source. It leaves a
 //! primitive to bevy_gltf in these cases: skinned, morph targets, not a
@@ -117,9 +119,14 @@ impl GltfExtensionHandler for CompactPrimitives {
         entity: &mut EntityWorldMut,
         _material_label: &str,
     ) {
-        if load_context.path().source().as_str() == Some(MAP_SOURCE) {
+        let source = load_context.path().source().as_str();
+        if source == Some(MAP_SOURCE) {
             entity.insert(MapPrimitive {
                 mesh: mesh.index() as u32,
+                primitive: primitive.index() as u32,
+            });
+        } else if source == Some(crate::player_models::ASSET_SOURCE) {
+            entity.insert(crate::model_textures::ModelPrimitive {
                 primitive: primitive.index() as u32,
             });
         }

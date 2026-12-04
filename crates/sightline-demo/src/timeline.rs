@@ -81,6 +81,9 @@ pub struct PlayerSample {
     /// The agent's item number (`m_nPawnCharacterDefIndex`, research
     /// §19.5), or [`NO_AGENT`].
     pub agent: u16,
+    /// The weapon in hand ([`crate::weapon::weapon_code`]), or
+    /// [`crate::weapon::NO_WEAPON`].
+    pub weapon: u8,
     /// Fully crouched (`m_bDucked`).
     pub crouched: bool,
     /// Off the ground (`FL_ONGROUND` clear): jumping or falling.
@@ -118,6 +121,8 @@ pub struct PlayerPose {
     /// Body yaw, Source degrees.
     pub body_yaw: f64,
     pub agent: u16,
+    /// The weapon in hand ([`PlayerSample::weapon`]).
+    pub weapon: u8,
     pub crouched: bool,
     pub airborne: bool,
     /// Horizontal distance walked since the player last spawned, teleported
@@ -284,6 +289,19 @@ pub struct Life {
     pub team: Team,
 }
 
+/// Where a player died: the kill's tick and their last recorded pose
+/// before it, for the viewport's dead-player markers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Death {
+    /// The kill's tick.
+    pub tick: i32,
+    /// Feet position, Source units.
+    pub pos: [f64; 3],
+    pub team: Team,
+    /// Which way the body faced, Source degrees.
+    pub body_yaw: f64,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Timeline {
     pub info: DemoInfo,
@@ -415,6 +433,16 @@ impl Timeline {
             .collect()
     }
 
+    /// Every weapon number held in the demo, sorted
+    /// ([`crate::weapon`]). [`crate::weapon::NO_WEAPON`] is left out.
+    pub fn weapons(&self) -> std::collections::BTreeSet<u8> {
+        self.samples
+            .iter()
+            .map(|s| s.weapon)
+            .filter(|&w| w != crate::weapon::NO_WEAPON)
+            .collect()
+    }
+
     fn frame_samples(&self, i: usize) -> &[PlayerSample] {
         let start = self.frames[i].start as usize;
         let end = self
@@ -529,6 +557,29 @@ impl Timeline {
         })
     }
 
+    /// The latest death of `player` from tick `since` up to `tick`: the
+    /// last kill of them in that span, placed at their last alive sample
+    /// before the kill. `None` without such a kill, or when the demo has no
+    /// alive sample of them before it. The caller checks that they are
+    /// still dead at `tick`; `since` (the round's start) keeps a marker
+    /// from outliving its round.
+    pub fn death_of(&self, player: u16, since: i32, tick: Tick) -> Option<Death> {
+        let upto = self.kills.partition_point(|k| f64::from(k.tick) <= tick.0);
+        let kill = self.kills[..upto]
+            .iter()
+            .rev()
+            .take_while(|k| k.tick >= since)
+            .find(|k| k.victim == Some(player))?;
+        let (_, i) = self.sample_near(player, f64::from(kill.tick) - 1.0)?;
+        let s = &self.samples[i];
+        s.alive.then(|| Death {
+            tick: kill.tick,
+            pos: s.pos.map(f64::from),
+            team: s.team,
+            body_yaw: f64::from(s.body_yaw),
+        })
+    }
+
     /// Fill in a pose's [`PlayerPose::travelled`] (interpolated between the
     /// samples either side) and [`PlayerPose::velocity`].
     fn moving(&self, mut p: PlayerPose, ra: f32, rb: f32, f: f64, t: f64) -> PlayerPose {
@@ -637,6 +688,7 @@ fn pose(a: &PlayerSample, b: &PlayerSample, f: f64) -> PlayerPose {
         angles: QEulerAngles::new(pa + (pb - pa) * f, ya + angle_delta(ya, yb) * f, 0.0),
         body_yaw: ba + angle_delta(ba, bb) * f,
         agent: near.agent,
+        weapon: near.weapon,
         crouched: near.crouched,
         airborne: near.airborne,
         eye_height: f64::from(a.eye_height) + f64::from(b.eye_height - a.eye_height) * f,
@@ -659,6 +711,7 @@ mod tests {
             yaw,
             body_yaw: yaw,
             agent: NO_AGENT,
+            weapon: crate::weapon::NO_WEAPON,
             crouched: false,
             airborne: false,
             eye_height: STANDING_EYE,
@@ -939,5 +992,26 @@ mod tests {
         let p0 = tl.life_at(0, Tick::new(10.0)).unwrap();
         assert_eq!((p0.start, p0.end, p0.death), (10, 64, Some(65)));
         assert_eq!(tl.life_at(9, Tick::new(10.0)), None, "unknown player");
+    }
+
+    #[test]
+    fn death_is_the_last_alive_sample_before_the_kill() {
+        // Player 1 walks along x, is killed at 42 (dead from frame 50),
+        // alive again from 60.
+        let mut rows = Vec::new();
+        for t in (10..=70).step_by(10) {
+            rows.push((t, s(0, 0.0, 0.0, true)));
+            rows.push((t, s(1, t as f32, 90.0, t != 50)));
+        }
+        let tl = timeline(rows).with_kills(vec![kill(42, 1), kill(65, 0)]);
+        let d = tl.death_of(1, 0, Tick::new(55.0)).unwrap();
+        assert_eq!(d.tick, 42);
+        assert_eq!(d.pos, [40.0, 0.0, 0.0], "the frame before the kill");
+        assert_eq!((d.team, d.body_yaw), (Team::T, 90.0));
+        assert_eq!(tl.death_of(1, 0, Tick::new(41.0)), None, "not yet");
+        assert_eq!(tl.death_of(1, 45, Tick::new(55.0)), None, "before since");
+        assert_eq!(tl.death_of(2, 0, Tick::new(70.0)), None, "never killed");
+        let d0 = tl.death_of(0, 0, Tick::new(70.0)).unwrap();
+        assert_eq!((d0.tick, d0.pos[0]), (65, 0.0));
     }
 }

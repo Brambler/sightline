@@ -28,6 +28,7 @@ use crate::config::Config;
 use crate::demo::AppConfig;
 use crate::files::{AppCommand, PickFor};
 use crate::menu::{SettingsPage, Toasts, Windows};
+use crate::onboarding;
 use crate::settings::{UserSettingsFile, ago, unix_now};
 use crate::theme;
 use crate::ui::{ERROR, PASS, WARN};
@@ -340,7 +341,9 @@ fn start_screen(
                 if ui.add(wide("Open project...")).clicked() {
                     commands.write(AppCommand::OpenProjectDialog);
                 }
-                if ui.add(wide("Open demo...")).clicked() {
+                let open_demo = ui.add(wide("Open demo..."));
+                onboarding::anchor(ui.ctx(), onboarding::Anchor::StartOpenDemo, open_demo.rect);
+                if open_demo.clicked() {
                     commands.write(AppCommand::OpenDemoDialog);
                 }
                 ui.add_space(6.0);
@@ -352,7 +355,14 @@ fn start_screen(
                     close = true;
                 }
                 ui.add_space(14.0);
-                install_lines(ui, scan.result.as_ref(), scan.is_running(), &mut windows);
+                let installs = ui.scope(|ui| {
+                    install_lines(ui, scan.result.as_ref(), scan.is_running(), &mut windows);
+                });
+                onboarding::anchor(
+                    ui.ctx(),
+                    onboarding::Anchor::StartInstalls,
+                    installs.response.rect,
+                );
                 ui.add_space(4.0);
                 let hlae_label = if scan.result.as_ref().is_some_and(|r| r.hlae.is_none()) {
                     "Install HLAE..."
@@ -373,6 +383,14 @@ fn start_screen(
             // Lists
             ui.vertical(|ui| {
                 ui.set_width(600.0);
+                if !user.settings.onboarding_done && theme::fonts_ready(ui.ctx()) {
+                    if let Some(take) = tour_offer(ui) {
+                        user.settings.onboarding_done = true;
+                        save = true;
+                        windows.start_tour = take;
+                    }
+                    ui.add_space(10.0);
+                }
                 egui::ScrollArea::vertical()
                     .max_height(ctx.content_rect().height() * 0.7)
                     .auto_shrink([false, true])
@@ -413,6 +431,47 @@ fn start_screen(
         toasts.push(format!("Settings not saved: {e:#}"), true);
     }
     Ok(())
+}
+
+/// The first-run offer of the getting started tour. `Some(true)` takes it,
+/// `Some(false)` declines; either way it isn't offered again (Help >
+/// Getting started tour still starts it).
+fn tour_offer(ui: &mut egui::Ui) -> Option<bool> {
+    let mut answer = None;
+    egui::Frame::new()
+        .fill(theme::egui_rgb(theme::S2))
+        .stroke(egui::Stroke::new(1.0, theme::egui_rgb(theme::ACCENT)))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(RichText::new("New here?").font(theme::semibold(15.0)));
+            ui.label(
+                RichText::new(
+                    "A short tour walks through one shot: open a demo, find a moment, fly \
+                     the camera, place keys, preview and record. It waits for you to do \
+                     each step, and you can leave it at any point.",
+                )
+                .color(theme::egui_rgb(theme::MUTED)),
+            );
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if theme::primary_button(ui, "Take the tour").clicked() {
+                    answer = Some(true);
+                }
+                if ui
+                    .add(
+                        egui::Button::new("No thanks")
+                            .min_size(egui::vec2(0.0, theme::BUTTON_HEIGHT)),
+                    )
+                    .on_hover_text("Help > Getting started tour starts it later")
+                    .clicked()
+                {
+                    answer = Some(false);
+                }
+            });
+        });
+    answer
 }
 
 fn install_lines(

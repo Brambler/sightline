@@ -16,7 +16,8 @@ use bevy_egui::input::EguiWantsInput;
 use sightline_core::coords;
 use sightline_core::interp::{DoubleInterp, QuatInterp};
 use sightline_core::{
-    CamPose, CameraKey, CameraPath, PathEvaluator, PovShot, QEulerAngles, Tick, TickRate,
+    AimSmoother, CamPose, CameraKey, CameraPath, FollowCamera, PathEvaluator, PovShot,
+    QEulerAngles, Tick, TickRate,
 };
 use sightline_demo::Timeline;
 
@@ -353,10 +354,10 @@ pub fn edit_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool
 /// How long a new POV shot runs, in seconds (plan, Phase B).
 pub const SHOT_SECONDS: f64 = 5.0;
 
-/// A name like "POV 3" not used by any shot yet.
-pub fn unique_shot_name(doc: &Document) -> String {
+/// A name like "`prefix` 3" not used by any shot yet.
+fn unique_name(doc: &Document, prefix: &str) -> String {
     (1..)
-        .map(|n| format!("POV {n}"))
+        .map(|n| format!("{prefix} {n}"))
         .find(|name| doc.shots.iter().all(|s| &s.name != name))
         .expect("unbounded")
 }
@@ -386,6 +387,58 @@ pub fn eye_pose(tl: &Timeline, player: u16, tick: Tick, fov: f64) -> Option<CamP
         rot: sightline_core::Quaternion::from_euler(angles),
         fov,
     })
+}
+
+/// `player`'s follow camera at `tick` (research §24): [`FollowCamera::view`]
+/// from their eye and their aim, the yaw and pitch smoothed as the render
+/// script smooths them ([`AimSmoother`], one step per tick).
+/// The smoother starts at `from` (the shot's start), or at
+/// [`FollowCamera::warmup`] before `tick` if that is later, so a frame
+/// costs at most that many ticks of poses. CS2 steps it per recorded frame
+/// from the lead-in, so the two can differ by a fraction of a degree while
+/// the aim swings. `None` unless the player is alive at `tick`.
+pub fn follow_pose(
+    tl: &Timeline,
+    player: u16,
+    tick: Tick,
+    cam: &FollowCamera,
+    fov: f64,
+    from: Tick,
+) -> Option<CamPose> {
+    let rate = tl.tick_rate();
+    let dt = 1.0 / rate.hz();
+    let warm = tick.0 - rate.ticks_in(cam.warmup());
+    let mut t = from.0.max(warm).min(tick.0);
+    let mut poses = Vec::new();
+    let mut smooth = AimSmoother::default();
+    let mut aim = (0.0, 0.0);
+    loop {
+        tl.players_at(Tick::new(t), &mut poses);
+        if let Some(p) = poses.iter().find(|p| p.player == player && p.alive) {
+            aim = smooth.step(p.angles.pitch, p.angles.yaw, dt, cam.smoothing);
+        }
+        if t >= tick.0 {
+            break;
+        }
+        t = (t + 1.0).min(tick.0);
+    }
+    let p = poses.iter().find(|p| p.player == player && p.alive)?;
+    let v = cam.view(p.eye(), aim);
+    Some(CamPose {
+        pos: v.pos,
+        rot: sightline_core::Quaternion::from_euler(QEulerAngles::new(v.pitch, v.yaw, v.roll)),
+        fov,
+    })
+}
+
+/// The camera of `shot` at `tick` as `player` (the shot's player): their
+/// eyes for a POV shot, the follow camera for a follow shot.
+pub fn shot_pose(tl: &Timeline, shot: &PovShot, player: u16, tick: Tick) -> Option<CamPose> {
+    let fov = shot.fov.unwrap_or(PLAYER_FOV);
+    match &shot.follow {
+        Some(cam) => follow_pose(tl, player, tick, cam, fov, shot.start),
+        None => eye_pose(tl, player, tick, fov),
+    }
 }
 
 /// The player to watch after `from` (`step` +1 next, -1 previous): the
@@ -448,16 +501,18 @@ fn trim_to(start: Tick, end: Tick, lo: i32, hi: i32) -> Option<(Tick, Tick)> {
     (b - a >= sightline_core::pov::MIN_TICKS).then(|| (Tick::new(a), Tick::new(b)))
 }
 
-/// Add a POV shot of `steamid` over `[start, end]`, cut to the player's
-/// life around `anchor` (so it stops 1 tick before a death), and select
-/// it. Errors are the message to show.
-pub fn new_shot(
+/// Add a shot of `steamid` over `[start, end]`, cut to the player's life
+/// around `anchor` (so it stops 1 tick before a death), and select it: a
+/// POV shot named "POV n" when `follow` is `None`, else a follow shot
+/// named "Follow n". Errors are the message to show.
+fn add_shot(
     doc: &mut Document,
     sel: &mut Selection,
     tl: &Timeline,
     steamid: u64,
     (start, end): (Tick, Tick),
     anchor: Tick,
+    follow: Option<FollowCamera>,
 ) -> Result<usize, String> {
     let Some(life) = life_range(tl, steamid, anchor) else {
         return Err("That player isn't alive there.".into());
@@ -465,8 +520,10 @@ pub fn new_shot(
     let Some((a, b)) = trim_to(start, end, life.start, life.end) else {
         return Err("That player dies too soon for a shot there.".into());
     };
-    doc.shots
-        .push(PovShot::new(unique_shot_name(doc), steamid, a, b));
+    let name = unique_name(doc, if follow.is_some() { "Follow" } else { "POV" });
+    let mut shot = PovShot::new(name, steamid, a, b);
+    shot.follow = follow;
+    doc.shots.push(shot);
     let i = doc.shots.len() - 1;
     sel.select_shot(i);
     Ok(i)
@@ -481,9 +538,32 @@ pub fn shot_from_here(
     steamid: u64,
     tick: Tick,
 ) -> Result<usize, String> {
+    from_here(doc, sel, tl, steamid, tick, None)
+}
+
+/// [`shot_from_here`] as a follow shot over the player's shoulder
+/// (`sightline_core::pov::SHOULDER`).
+pub fn follow_from_here(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    steamid: u64,
+    tick: Tick,
+) -> Result<usize, String> {
+    from_here(doc, sel, tl, steamid, tick, Some(FollowCamera::default()))
+}
+
+fn from_here(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    steamid: u64,
+    tick: Tick,
+    follow: Option<FollowCamera>,
+) -> Result<usize, String> {
     let start = Tick::new(tick.0.round());
     let end = Tick::new(start.0 + tl.tick_rate().ticks_in(SHOT_SECONDS));
-    new_shot(doc, sel, tl, steamid, (start, end), start)
+    add_shot(doc, sel, tl, steamid, (start, end), start, follow)
 }
 
 /// The shot through the killer's eyes for kill `k`: from [`SHOT_SECONDS`]
@@ -494,16 +574,36 @@ pub fn shot_of_kill(
     tl: &Timeline,
     k: usize,
 ) -> Result<usize, String> {
+    of_kill(doc, sel, tl, k, None)
+}
+
+/// [`shot_of_kill`] as a follow shot over the killer's shoulder.
+pub fn follow_of_kill(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    k: usize,
+) -> Result<usize, String> {
+    of_kill(doc, sel, tl, k, Some(FollowCamera::default()))
+}
+
+fn of_kill(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    k: usize,
+    follow: Option<FollowCamera>,
+) -> Result<usize, String> {
     let kill = tl.kills.get(k).ok_or("No such kill.")?;
     let steamid = kill
         .attacker
         .and_then(|a| tl.players.get(usize::from(a)))
         .ok_or("That kill has no player as the killer.")?
         .steamid
-        .ok_or("Bots can't be a POV shot (no SteamID to lock to).")?;
+        .ok_or("Bots can't be a POV or follow shot (no SteamID to lock to).")?;
     let end = Tick::from_int(kill.tick);
     let start = Tick::new(end.0 - tl.tick_rate().ticks_in(SHOT_SECONDS));
-    new_shot(doc, sel, tl, steamid, (start, end), end)
+    add_shot(doc, sel, tl, steamid, (start, end), end, follow)
 }
 
 /// Delete the selected shot. False if none was selected.
@@ -1356,15 +1456,19 @@ fn update_path_view(
     mut view: ResMut<PathView>,
     mut preview: ResMut<PathPreview>,
 ) {
+    let mut follow = false;
     let (status, pose) = match (&demo, view.wanted) {
         (Some(demo), _) if let Some(player) = view.watch => {
-            let fov = sel
+            let shot = sel
                 .shot
                 .and_then(|i| doc.shots.get(i))
-                .filter(|s| player_index(&demo.0, s.player) == Some(player))
-                .and_then(|s| s.fov)
-                .unwrap_or(PLAYER_FOV);
-            match eye_pose(&demo.0, player, playback.tick, fov) {
+                .filter(|s| player_index(&demo.0, s.player) == Some(player));
+            follow = shot.is_some_and(PovShot::is_follow);
+            let pose = match shot {
+                Some(shot) => shot_pose(&demo.0, shot, player, playback.tick),
+                None => eye_pose(&demo.0, player, playback.tick, PLAYER_FOV),
+            };
+            match pose {
                 Some(pose) => (PathPreview::Watching, Some(pose)),
                 None => (PathPreview::NotAlive, None),
             }
@@ -1390,6 +1494,9 @@ fn update_path_view(
     }
     if view.pose != pose {
         view.pose = pose;
+    }
+    if view.follow != follow {
+        view.follow = follow;
     }
     let aspect = doc.render.aspect();
     if view.aspect != aspect {
@@ -1788,6 +1895,7 @@ mod tests {
                 yaw: 0.0,
                 body_yaw: 0.0,
                 agent: NO_AGENT,
+                weapon: sightline_demo::weapon::NO_WEAPON,
                 crouched: false,
                 airborne: false,
                 eye_height: sightline_demo::STANDING_EYE,
@@ -1852,6 +1960,91 @@ mod tests {
             assert!(shot_from_here(&mut doc, &mut sel, &tl, BOB, Tick::new(1100.0)).is_err());
             assert!(shot_from_here(&mut doc, &mut sel, &tl, 12345, Tick::new(100.0)).is_err());
             assert_eq!(doc.shots.len(), 2);
+        }
+
+        #[test]
+        fn follow_shots_are_named_apart_and_sit_over_the_shoulder() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            shot_from_here(&mut doc, &mut sel, &tl, ALICE, Tick::new(100.0)).unwrap();
+            let i = follow_from_here(&mut doc, &mut sel, &tl, BOB, Tick::new(900.0)).unwrap();
+            let s = &doc.shots[i];
+            assert_eq!(s.name, "Follow 1");
+            assert_eq!(s.follow, Some(FollowCamera::default()));
+            assert_eq!((s.start.0, s.end.0), (900.0, 999.0), "cut at death - 1");
+            let k = follow_of_kill(&mut doc, &mut sel, &tl, 0).unwrap();
+            assert_eq!(
+                (doc.shots[k].name.as_str(), doc.shots[k].player),
+                ("Follow 2", ALICE)
+            );
+            assert!(follow_of_kill(&mut doc, &mut sel, &tl, 1).is_err(), "bot");
+            assert!(!doc.shots[0].is_follow());
+        }
+
+        #[test]
+        fn a_follow_camera_sits_behind_the_eye_and_smooths_the_turn() {
+            // One player, alive throughout, recorded every tick, looking
+            // along +X until tick 500, then along +Y.
+            let players = vec![Player {
+                name: "a".into(),
+                steamid: Some(ALICE),
+                crosshair: None,
+            }];
+            let rows = (0..=1000)
+                .map(|t| {
+                    let mut s = sample(0, Team::T, true);
+                    s.yaw = if t < 500 { 0.0 } else { 90.0 };
+                    (t, s)
+                })
+                .collect();
+            let tl = Timeline::new(DemoInfo::default(), players, rows, vec![], vec![], vec![]);
+            let eye = f64::from(sightline_demo::STANDING_EYE);
+            let mut shot = PovShot::new("f", ALICE, Tick::new(0.0), Tick::new(1000.0));
+            shot.follow = Some(FollowCamera::default());
+            let cam = shot.follow.unwrap();
+
+            // Settled: 45 back, 22 right, 4 up, looking along the aim.
+            let p = shot_pose(&tl, &shot, 0, Tick::new(400.0)).unwrap();
+            assert_eq!(p.pos, [-45.0, -22.0, eye + 4.0]);
+            assert_eq!(p.fov, PLAYER_FOV);
+            // Just after the turn the camera still looks nearly along +X...
+            let yaw = |p: CamPose| p.rot.to_euler().yaw;
+            let early = shot_pose(&tl, &shot, 0, Tick::new(502.0)).unwrap();
+            assert!(yaw(early) > 10.0 && yaw(early) < 70.0, "{}", yaw(early));
+            // ...and has caught up a warm-up later.
+            let late = shot_pose(&tl, &shot, 0, Tick::new(600.0)).unwrap();
+            assert!((yaw(late) - 90.0).abs() < 0.1, "{}", yaw(late));
+            let want = cam.place([0.0, 0.0, eye], yaw(late));
+            assert!(late.pos.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9));
+            // A shot starting on the turn takes the aim as it is there.
+            shot.start = Tick::new(500.0);
+            let first = shot_pose(&tl, &shot, 0, Tick::new(500.0)).unwrap();
+            assert!((yaw(first) - 90.0).abs() < 1e-6, "{}", yaw(first));
+            // No smoothing: the raw aim.
+            shot.start = Tick::new(0.0);
+            shot.follow = Some(FollowCamera {
+                smoothing: 0.0,
+                ..cam
+            });
+            let raw = shot_pose(&tl, &shot, 0, Tick::new(502.0)).unwrap();
+            assert!((yaw(raw) - 90.0).abs() < 1e-6, "{}", yaw(raw));
+            // Turned to face back at the player, tilted down, rolled: the
+            // preview takes FollowCamera::view's angles.
+            shot.follow = Some(FollowCamera {
+                turn: 180.0,
+                tilt: 10.0,
+                roll: 5.0,
+                ..cam
+            });
+            let back = shot_pose(&tl, &shot, 0, Tick::new(400.0)).unwrap();
+            let e = back.rot.to_euler();
+            assert!(
+                (e.yaw.abs() - 180.0).abs() < 1e-6
+                    && (e.pitch - 10.0).abs() < 1e-6
+                    && (e.roll - 5.0).abs() < 1e-6,
+                "{e:?}"
+            );
+            assert_eq!(back.pos, [-45.0, -22.0, eye + 4.0]);
         }
 
         #[test]

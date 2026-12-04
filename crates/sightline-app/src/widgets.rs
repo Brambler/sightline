@@ -148,7 +148,7 @@ pub fn chip(ui: &mut egui::Ui, text: &str, dot: Dot) -> egui::Response {
 
 /// A chip whose click toggles a popover under it (above it, in the status
 /// bar). `open` opens it from elsewhere (File > Import map opens the Map
-/// chip's).
+/// chip's). Returns the chip's rect.
 pub fn chip_popover(
     ui: &mut egui::Ui,
     id: &str,
@@ -156,7 +156,7 @@ pub fn chip_popover(
     dot: Dot,
     open: bool,
     add_contents: impl FnOnce(&mut egui::Ui),
-) {
+) -> egui::Rect {
     let r = chip(ui, text, dot);
     let pid = egui::Id::new(("chip-popover", id));
     if open {
@@ -171,6 +171,7 @@ pub fn chip_popover(
             ui.set_min_width(300.0);
             add_contents(ui);
         });
+    r.rect
 }
 
 /// A full-width primary call to action.

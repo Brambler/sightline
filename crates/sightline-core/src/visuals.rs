@@ -264,7 +264,9 @@ pub struct VisualSettings {
     pub radar: Radar,
     pub kill_feed: KillFeed,
     pub viewmodel: Viewmodel,
-    /// `mirv_noflash 1`: no white-out from flashbangs.
+    /// `mirv_noflash 1`: no white-out from flashbangs. Set before the
+    /// shot's seek, since HLAE scales the flash only as the demo sends it
+    /// (research §22.13).
     pub no_flash: bool,
     /// The sky material.
     pub sky: Sky,
@@ -280,7 +282,9 @@ pub struct VisualSettings {
     /// `fog_override 1`, `fog_enable 0`.
     pub no_fog: bool,
     pub exposure: Exposure,
-    /// `cl_disable_postprocessing 1`.
+    /// `cl_disable_postprocessing 1`. No visible change on normal frames;
+    /// a flash or smoke haze turns dark brown instead of white (research
+    /// §22.13).
     pub no_post_processing: bool,
     /// Names and team markers over players
     /// (`cl_drawhud_force_teamid_overhead -1`).
@@ -338,19 +342,12 @@ impl VisualSettings {
     /// The settings that are on whose effect hasn't been checked in CS2
     /// yet (research §22.13), for the render checklist. The HUD modes,
     /// radar, kill feed options, viewmodel, sky swap and tint, fog,
-    /// exposure and replaced names were checked on 2026-12-02; no flash
-    /// had no flashbang to act on, no post-processing showed no clear
-    /// change on the test map, and clouds off had no cloud layer to act on
-    /// (research §23.9). `pov`: the shot is a POV shot; the crosshair
+    /// exposure and replaced names were checked on 2026-12-02, no flash
+    /// and no post-processing on 2026-12-03 at real flashbangs; clouds off
+    /// had no cloud layer to act on (research §23.9). `pov`: the shot is a POV shot; the crosshair
     /// options act only then.
     pub fn untested(&self, pov: bool) -> Vec<&'static str> {
         let mut out = Vec::new();
-        if self.no_flash {
-            out.push("no flash");
-        }
-        if self.no_post_processing {
-            out.push("no post-processing");
-        }
         if !self.sky_clouds {
             out.push("clouds off");
         }
@@ -490,16 +487,16 @@ mod tests {
             no_fog: true,
             exposure: Exposure::Fixed(2.0),
             replace_names: true,
+            no_flash: true,
+            no_post_processing: true,
             ..Default::default()
         };
         v.kill_feed.only_pov_kills = true;
         v.kill_feed.lifetime = Some(2.0);
         v.viewmodel.custom = true;
         assert!(v.untested(true).is_empty());
-        v.no_flash = true;
-        v.no_post_processing = true;
         v.sky_clouds = false;
-        let all = ["no flash", "no post-processing", "clouds off"];
+        let all = ["clouds off"];
         assert_eq!(v.untested(true), all);
         assert_eq!(v.untested(false), all);
     }

@@ -1,5 +1,6 @@
 //! CS2's item list, `scripts/items/items_game.txt` in `pak01_dir.vpk`, and
-//! the agents (player models) in it (research §19.5, §19.6).
+//! the agents (player models) and weapon models in it (research §19.5,
+//! §19.6, §19.10).
 //!
 //! The file is KeyValues 1 text. The grammar follows Valve's own reader,
 //! `KeyValues::ReadToken`, `LoadFromBuffer` and `RecursiveLoadFromBuffer`
@@ -278,22 +279,46 @@ impl Agent {
 /// through `customplayertradable`).
 pub const AGENT_PREFAB: &str = "customplayer";
 
-/// Prefab names to the prefabs they build on, from every `prefabs` section.
+/// Prefabs by name, from every `prefabs` section.
 struct Prefabs<'a> {
-    parents: BTreeMap<String, &'a str>,
+    nodes: BTreeMap<String, &'a Node>,
 }
 
 impl<'a> Prefabs<'a> {
     fn new(root: &'a Node) -> Self {
-        let mut parents = BTreeMap::new();
+        let mut nodes = BTreeMap::new();
         for section in root.children_named("prefabs") {
             for prefab in section.children() {
-                parents
+                nodes
                     .entry(prefab.key.to_ascii_lowercase())
-                    .or_insert(prefab.child_text("prefab").unwrap_or_default());
+                    .or_insert(prefab);
             }
         }
-        Prefabs { parents }
+        Prefabs { nodes }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a Node> {
+        self.nodes.get(&name.to_ascii_lowercase()).copied()
+    }
+
+    /// `key`'s text on `item`, else on its prefabs: each name of its
+    /// `prefab` value in order, depth first, as an item's own keys win over
+    /// what it inherits.
+    fn inherited(&self, item: &'a Node, key: &str) -> Option<&'a str> {
+        let mut todo: Vec<&'a Node> = vec![item];
+        let mut seen = 0;
+        while let Some(node) = todo.pop() {
+            if let Some(v) = node.child_text(key) {
+                return Some(v);
+            }
+            seen += 1;
+            if seen > MAX_PREFABS {
+                return None;
+            }
+            let names = node.child_text("prefab").unwrap_or_default();
+            todo.extend(names.split_whitespace().rev().filter_map(|n| self.get(n)));
+        }
+        None
     }
 
     /// Whether a `prefab` value (space-separated names) leads to `target`.
@@ -309,7 +334,7 @@ impl<'a> Prefabs<'a> {
             if seen > MAX_PREFABS {
                 return false;
             }
-            if let Some(up) = self.parents.get(&name.to_ascii_lowercase()) {
+            if let Some(up) = self.get(name).and_then(|p| p.child_text("prefab")) {
                 todo.extend(up.split_whitespace());
             }
         }
@@ -338,7 +363,11 @@ impl Agents {
     /// `model_player`, and item numbers are shared with stickers and other
     /// sections, so neither alone is enough (research §19.6).
     pub fn from_items_game(text: &str) -> Result<Self, Error> {
-        let roots = parse(text)?;
+        Self::from_roots(&parse(text)?)
+    }
+
+    /// [`Agents::from_items_game`] on an already parsed list.
+    pub fn from_roots(roots: &[Node]) -> Result<Self, Error> {
         let mut by_index = BTreeMap::new();
         for root in roots
             .iter()
@@ -392,6 +421,62 @@ impl Agents {
     }
 }
 
+/// Every weapon's third-person model, by item name.
+#[derive(Clone, Debug, Default)]
+pub struct Weapons {
+    /// `weapon_ak47` → `weapons/models/ak47/weapon_rif_ak47.vmdl`.
+    pub by_name: BTreeMap<String, String>,
+}
+
+/// The default knives the game gives each side, whose models stand in for
+/// every knife (research §19.10).
+pub const KNIFE_T: &str = "weapon_knife_t";
+pub const KNIFE_CT: &str = "weapon_knife";
+
+impl Weapons {
+    /// Reads the weapons from `items_game.txt`'s text.
+    pub fn from_items_game(text: &str) -> Result<Self, Error> {
+        Ok(Self::from_roots(&parse(text)?))
+    }
+
+    /// Every entry of every `items` section whose `name` starts with
+    /// `weapon_`, with its `model_player`: the item's own, else its prefab
+    /// chain's (guns inherit theirs from `weapon_<name>_prefab`, the default
+    /// knives carry their own; research §19.10).
+    pub fn from_roots(roots: &[Node]) -> Self {
+        let mut by_name = BTreeMap::new();
+        for root in roots
+            .iter()
+            .filter(|r| r.key.eq_ignore_ascii_case("items_game"))
+        {
+            let prefabs = Prefabs::new(root);
+            for section in root.children_named("items") {
+                for item in section.children() {
+                    let Some(name) = item.child_text("name").filter(|n| n.starts_with("weapon_"))
+                    else {
+                        continue;
+                    };
+                    let Some(model) = prefabs
+                        .inherited(item, "model_player")
+                        .filter(|m| !m.is_empty())
+                    else {
+                        continue;
+                    };
+                    by_name
+                        .entry(name.to_owned())
+                        .or_insert_with(|| model.to_owned());
+                }
+            }
+        }
+        Weapons { by_name }
+    }
+
+    /// The model of item `name` (`weapon_ak47`).
+    pub fn model(&self, name: &str) -> Option<&str> {
+        self.by_name.get(name).map(String::as_str)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +492,9 @@ mod tests {
 \t\t\"customplayertradable\" { \"prefab\" \"customplayer\" }
 \t\t\"loop_a\" { \"prefab\" \"loop_b\" }
 \t\t\"loop_b\" { \"prefab\" \"loop_a\" }
+\t\t\"rifle\" { \"prefab\" \"primary\" \"model_player\" \"weapons/generic.vmdl\" }
+\t\t\"weapon_ak47_prefab\" { \"prefab\" \"rifle\" \"model_player\" \"weapons/models/ak47/weapon_rif_ak47.vmdl\" }
+\t\t\"weapon_famas_prefab\" { \"prefab\" \"rifle\" }
 \t}
 \t\"items\"
 \t{
@@ -418,6 +506,9 @@ mod tests {
 \t\t\t\"used_by_classes\" { \"terrorists\" \"1\" }
 \t\t}
 \t\t\"7\" { \"name\" \"weapon_knife\" \"prefab\" \"melee\" \"model_player\" \"weapons/knife.vmdl\" }
+\t\t\"9\" { \"name\" \"weapon_ak47\" \"prefab\" \"weapon_ak47_prefab\" }
+\t\t\"10\" { \"name\" \"weapon_famas\" \"prefab\" \"weapon_famas_prefab\" }
+\t\t\"11\" { \"name\" \"weapon_loop\" \"prefab\" \"loop_a\" }
 \t\t\"8\" { \"name\" \"looped\" \"prefab\" \"loop_a\" \"model_player\" \"agents/models/l/l.vmdl\" }
 \t}
 \t\"stickers\"
@@ -465,6 +556,21 @@ mod tests {
             agents.default_for(Side::CounterTerrorist).unwrap().index,
             200
         );
+    }
+
+    #[test]
+    fn weapon_models_from_the_item_or_its_prefabs() {
+        let w = Weapons::from_items_game(LIST).unwrap();
+        // Own model (a knife), the nearest prefab's, and a grandparent's.
+        assert_eq!(w.model(KNIFE_CT), Some("weapons/knife.vmdl"));
+        assert_eq!(
+            w.model("weapon_ak47"),
+            Some("weapons/models/ak47/weapon_rif_ak47.vmdl")
+        );
+        assert_eq!(w.model("weapon_famas"), Some("weapons/generic.vmdl"));
+        // A prefab loop with no model, and agents, aren't weapons.
+        assert_eq!(w.model("weapon_loop"), None);
+        assert_eq!(w.by_name.len(), 3);
     }
 
     #[test]
