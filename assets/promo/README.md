@@ -15,6 +15,7 @@ The videos, posters, share text and this README are in the repo. Two folders sta
 - **Repo copies:** these are encoded from the masters with `ffmpeg -i masters\<name>.mp4 -c:v libx264 -preset slow -crf 21 -maxrate 6M -bufsize 12M -pix_fmt yuv420p -c:a aac -b:a 192k -movflags +faststart <name>.mp4`.
 - **Posters:** each `.jpg` beside its video is the poster at 13.0 s, the split. It is also baked in as frame 0, so players show it as the thumbnail.
 - **Share text:** in `share-copy.txt`.
+- **README preview:** `sightline-promo-preview.webp` is the first 20 s (no end card) as an animated WebP, 800 px wide at 15 fps (5 MB), because GitHub plays images in a README but not videos from the repo. A GIF of the same clip was 26 MB. Made with `ffmpeg -t 20 -i sightline-promo-1920x1080.mp4 -vf "fps=15,scale=800:-1:flags=lanczos" -c:v libwebp_anim -quality 70 -loop 0 sightline-promo-preview.webp`.
 - **Privacy:** checked for player names, SteamIDs and demo file names on screen; none show. Check again before reusing frames from `source/`.
 
 ## The cut

@@ -9,6 +9,7 @@ Source: the owner's logo study (Codex outputs, 2026-11-29), copied unchanged int
 | `sightline-logo.svg` | 1200 × 440 | Mark plus wordmark. README, splash, about box. |
 | `sightline-logo.png` | 2400 × 880, RGBA | Raster logo where SVG isn't supported. |
 | `sightline-keyframes-silent.mp4` | 2400 × 880, 60 fps, 3.3 s | The logo animation: the path draws, the keyframes land, the wordmark comes in. |
+| `sightline-logo-animated.gif` | 960 × 352, 30 fps, 2.5 s | The README's logo: the animation's first 2.5 s, played once and held on the last frame. `ffmpeg -t 2.5 -i sightline-keyframes-silent.mp4 -vf "fps=30,scale=960:-1:flags=lanczos,split[a][b];[a]palettegen=max_colors=128:stats_mode=full[p];[b][p]paletteuse=dither=sierra2_4a" -loop -1 sightline-logo-animated.gif` (`-loop -1`: no repeat). |
 | `splash/0001.png` … `0150.png` | 960 × 352 | The startup animation's frames, from the MP4. |
 
 The wordmark in `sightline-logo.svg` is outlined paths, so it needs no font.

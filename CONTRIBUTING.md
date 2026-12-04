@@ -87,6 +87,24 @@ screenshot (crop names out before you post it):
 cargo run -p sightline-app -- --demo <file.dem> --tick 12000 --screenshot out.png
 ```
 
+### Where things are
+
+| Path | What |
+|---|---|
+| `crates/sightline-core` | Ticks, HLAE-exact quaternions and interpolation, camera paths, POV shots, coordinates, visual settings, crosshairs, the colour grade |
+| `crates/sightline-demo` | Parses a demo once (awpy) into a cached, seekable timeline |
+| `crates/sightline-hlae` | Campaths, the CS2 command line, launching, the render script and its checks, output formats, FFmpeg passes, HLAE updates |
+| `crates/sightline-source2` | Readers for Source 2 files (VPK, KV3, LZ4, zstd, materials, textures, models, the item list) |
+| `crates/sightline-app` | The desktop app (Bevy 0.20, bevy_egui 0.43) |
+| `docs/research.md` | Every format, command and argument, with sources |
+| `docs/branding.md` | Logo and palette |
+| `tools/` | MSI installer and the HLAE golden-data harness |
+| `spikes/demo-spike` | The Phase 0 demo-parser comparison |
+
+Pushing a version tag such as `v0.1.2` builds the MSI and publishes the release
+(`.github/workflows/release.yml`). The tag has to match the version in
+`crates/sightline-app/Cargo.toml`.
+
 ### The project's rules
 
 These come from [`AGENTS.md`](AGENTS.md), which has the full list and the
