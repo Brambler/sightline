@@ -866,7 +866,7 @@ Each part, from FFmpeg's source at tag `n9.0.2`, which is the version of the HLA
 - **Encoder:** `-c:v png`.
   - The PNG encoder takes `rgb24`, so the TGA's `bgr24` is reordered with no loss.
   - The zlib level is `Z_DEFAULT_COMPRESSION` unless `-compression_level` is given ([`libavcodec/pngenc.c` L1247-1250](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/pngenc.c#L1247-L1250)). Sightline passes `-compression_level 3` (`PNG_COMPRESSION_LEVEL`, 2026-12-05).
-    - Measured with HLAE's FFmpeg on the owner's machine, 120 synthetic 1080p frames: default 6.45 s and 408 MB, level 3 2.93 s and 421 MB (+3%), level 1 1.61 s and 431 MB (+6%).
+    - Measured with HLAE's FFmpeg on the owner's machine, 120 synthetic 1080p frames: default 6.45 s and 408 MB, level 3 2.93 s and 421 MB (+3%), level 1 1.61 s and 431 MB (+6%). On FFmpeg's `testsrc2` pattern level 3's files were 15% larger (§25), so the cost depends on the picture. A real 1080p game frame came out at 3.4 MB, about 55% of its TGA (§25).
     - PNG is lossless at every level; only the file size changes.
     - 8 FFmpeg processes in parallel at the default level took 6.17 s, so the encoder already uses the cores; splitting a sequence gains nothing.
   - The `pred` filter defaults to paeth.
@@ -879,7 +879,7 @@ Each part, from FFmpeg's source at tag `n9.0.2`, which is the version of the HLA
   - Instead Sightline refuses a take folder that already has PNG frames, before running FFmpeg.
 - **Log:** `take\takeNNNN\ffmpeg-png.log`.
 - **On any failure** (no FFmpeg, FFmpeg fails, a count or a number that doesn't match) the TGAs stay. The report says "making the PNGs: …", and the render does not pass.
-- **Disk estimate:** the Render tab shows the TGA size, since that is what CS2 writes first and the peak need. It says the PNGs come out smaller.
+- **Disk estimate:** the Render tab counts each PNG frame as twice its TGA's size (`ImageType::frame_bytes`, 2026-12-05). CS2 writes the TGAs first, and `convert_to_png` deletes a shot's TGAs only once all its PNGs are written, so a TGA and its PNG sit on disk together. A PNG holds the same pixels, so it is at most about the TGA's size. Counting every shot of a batch that way errs high, since each shot's TGAs go before the next shot converts; with the TGAs kept (`keep_tga`) both stay, and the estimate is exact.
 
 Measured on 2026-11-30:
 
@@ -1803,3 +1803,31 @@ The owner asked for a third-person camera locked to a player: behind, in front, 
   - **Passing real run (2026-12-03):** a 3 s follow shot at the default shoulder, 183 of 183 frames, frame step error 0.004 frames, `PASS`. Roaming was reached 4828 frames after the seek (the demo's load); the marker reads `roam-frames4828-tick21612to21626`. Frames checked by eye: the camera is behind the right shoulder, the whole body shows, no viewmodel, no HUD, and it stays with the player as they move.
   - Not checked: where the sound is heard from while roaming (the listener may follow the roaming camera, not the returned view).
 - **Framings, turn and tilt (2026-12-03).** `FollowCamera` also has `look` (`Aim`: along the smoothed aim; `Player`: at the eyes from where the camera sits, `atan2` of the offset), `turn` (degrees right), `tilt` (degrees down), `roll`, and `follow_pitch` (the share of the aim's pitch it follows; 0 keeps the horizon level). Pitch is clamped to ±89°. `FollowCamera::view` is the one formula; the script's `followPose` repeats it in JS and a test compares the two over every framing. `FRAMINGS` names starting points (over the shoulder, high shoulder, on the shoulder, behind the head, chase, in front, overhead). New fields default to the shoulder's, so version 4 files still read. `rZ` is taken as the campath key's roll. Real run, High shoulder (back 40, right 18, up 18, tilt 6): 183 of 183 frames, frame step error 0.004, `PASS`; frames checked locally match the app's preview (above the right shoulder, looking down past the arms). In front (back -40, `look: Player`): also 183 of 183, 0.004, `PASS`; the camera faces the player at eye level and turns with them, as in the preview. Turn 30 and roll 15 on the shoulder: also 183 of 183, 0.004, `PASS`; the view swings right of the aim and leans the same way as the preview, so `rZ` matches the preview's roll sign.
+
+## 25. Release profile (measured 2026-12-05)
+
+The installer's exe is built with its own Cargo profile, `dist`: `release` plus thin LTO and one codegen unit ([Cargo profiles](https://doc.rust-lang.org/cargo/reference/profiles.html): `lto`, `codegen-units`, `inherits`; a custom profile's output goes to `target\<profile>`). `tools\installer\build.ps1` runs `cargo build --profile dist -p sightline-app --features windowed`, and `release.yml` tests with `cargo test --profile dist`. `release` itself is unchanged, so `cargo run --release` stays the everyday build.
+
+**How it was measured.** Ryzen 7 3800X (8 cores), 32 GB, one cargo process at a time, each profile in its own target folder. Build memory is the largest sum, sampled every 2 s, of the working sets of the rustc, link.exe and cargo processes. Parse is the ignored `real_demo` test (`crates/sightline-demo/tests/real_demo.rs`), interleaved between profiles. End to end is `--screenshot` from launch to exit on a cached de_inferno demo (64 Hz, 216,149 frames, 10 players), after a warm-up run, interleaved. "Rebuild" means touching one file, then building.
+
+| | `release` (unchanged) | thin LTO, 1 CGU (`dist`) | fat LTO, 1 CGU |
+|---|---|---|---|
+| Clean build | 5 m 45 s (at `dfc15ef`) | 9 m 28 s | 19 m 25 s |
+| Exe size | 93.9 MB | 84.1 MB (-10.5%) | 79.6 MB (-15.3%) |
+| Peak build memory, total | 6.80 GiB | 8.24 GiB | 8.23 GiB |
+| Largest rustc / link.exe | 2.75 / 1.29 GiB | 3.75 / 0.44 GiB | 5.99 / 0.39 GiB |
+| Rebuild after an app edit | 48 s (earlier session) | 261 s | 742 s |
+| Rebuild after a `sightline-core` edit | 47 s (earlier session) | 281 s | 759 s |
+| Demo parse, median (min), 10 runs | 8.13 s (7.72) | 7.76 s (7.18) | 7.63 s (7.25), 5 runs |
+| Timeline cache load | 0.10-0.12 s | 0.10-0.12 s | 0.10-0.12 s |
+| End to end, median of 4 | 4.33 s | 4.19 s | 4.29 s |
+| App's peak memory | 3.46-3.70 GiB | same | same |
+| `cargo test` (dependencies already built) | 260 s, peak 4.33 GiB | 387 s, peak 6.51 GiB | not run |
+
+- **What it buys.** About 5% faster demo parsing, a 10% smaller exe, and nothing measurable end to end: map textures (1.8-2.1 s) and model textures (0.8-0.9 s) take the same time in every profile. Frame time in the viewport was not measured.
+- **Why thin, not fat.** Fat LTO runs the same, its exe is 4.5 MB smaller, and it takes twice as long to build. Its rustc peaks at about 6 GiB against 3.75 GiB.
+- **Why not `release` itself.** A rebuild after an edit takes over 4 minutes instead of under one. Both LTO profiles also use one codegen unit, so part of that cost is CGU=1's, not LTO's. Thin LTO with the default codegen units was not measured.
+- **CI.** GitHub's windows-2025 runner has 16 GB. The total build peak of about 8.2 GiB fits. Testing `dist` instead of `release` means the tests run under the profile that ships (with default features; the installer adds `windowed`, which also turns on installing updates from the app), and the release job builds under one profile instead of two. Testing is slower: 387 s against 260 s here, with each profile's own dependencies already built for `-p sightline-app`; the workspace-wide test still compiled 117 crates in both. A cold CI run was not timed.
+- **Screenshots.** The same exe run twice differs by 0-2 pixels (max channel difference 22) at 1600x900. `release` against `dist` differs by 5-6 pixels (max 30) in one 150x150 px box. The cause wasn't found. Rust doesn't let LTO change floating-point results (no fast-math, no automatic FMA), so it is more likely timing: which animation frame of a moving player model the screenshot caught. Nothing visible.
+- **Map compaction and PNG level (the 2026-12-05 changes, §3 and §15).** Screenshots of the build before them and after are the same within the noise above (1 pixel). Three 1080p TGAs (FFmpeg `testsrc2`, BGRA) converted with HLAE's FFmpeg with and without `-compression_level 3` decode to identical frames (`-f framemd5`, as RGBA, both equal to the TGAs). On that synthetic pattern level 3's files were 15% larger.
+- **Live render with the `dist` exe (2026-12-05).** A 3 s camera path with three keys, linear interpolation, rendered with `--render` as a 1080p PNG sequence at 60 fps. Every demo on this machine was from patch 14200, against the game's 14201; CS2 played it, as in §24. `PASS`: 183 of 183 frames, pose against the preview 0.0001 u and 0.0001°, clock drift 0.005 ticks, frame step error 0.004 frames, HLAE round trip identical. All 183 TGAs were converted to PNG by this build, which passes `-compression_level 3` (3.4 MB a frame, 1920x1080), and deleted. CS2 closed, Sightline put back `cs2_video.txt`, and every account's `cs2_video.txt` and both `.vcfg` files hashed the same as before the launch. The run took 52 s, and Sightline peaked at 1.5 GiB.

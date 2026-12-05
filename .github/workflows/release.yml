@@ -30,8 +30,11 @@ jobs:
           $toml = Get-Content crates\sightline-app\Cargo.toml -Raw
           if ($toml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "no version in Cargo.toml" }
           if ("v$($Matches[1])" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME != app version v$($Matches[1])" }
+      # The dist profile is the installer's (Cargo.toml, research §25): the
+      # tests run under the profile that ships, and the dependencies are built
+      # once. The installer's build adds `windowed`, so the app builds again.
       - name: Test
-        run: cargo test --release
+        run: cargo test --profile dist
       - name: Build the MSI
         run: powershell -ExecutionPolicy Bypass -File tools\installer\build.ps1
       - name: Checksum

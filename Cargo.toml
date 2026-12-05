@@ -55,3 +55,12 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 3
+
+# The installer's build (tools/installer/build.ps1): release with thin LTO and
+# one codegen unit, for a 10% smaller exe and about 5% faster demo parsing.
+# Not in `release` itself: it makes a rebuild after an edit take over 4 minutes
+# instead of under one (research §25).
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1

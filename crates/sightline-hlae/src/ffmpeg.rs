@@ -179,7 +179,8 @@ fn run_logged_in(
 
 /// zlib level for the PNGs (`-compression_level`, research §15). FFmpeg's
 /// default (zlib's 6) took 2.2 times as long as 3 on 1080p frames, for files
-/// only 3% smaller; PNG is lossless at any level.
+/// 3-15% smaller on the synthetic frames measured (it depends on the
+/// picture); PNG is lossless at any level.
 pub const PNG_COMPRESSION_LEVEL: u8 = 3;
 
 /// One TGA-to-PNG run: every `%05d.tga` in the take folder becomes a

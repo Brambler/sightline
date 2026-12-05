@@ -3,8 +3,9 @@
 #   powershell -ExecutionPolicy Bypass -File tools\installer\build.ps1 [-WixDir <dir>] [-SkipCargo]
 #
 # Needs WiX Toolset v3.14 (candle.exe, light.exe). Steps:
-#   1. cargo build --release -p sightline-app --features windowed
-#      (a Windows GUI program: no console window behind the app).
+#   1. cargo build --profile dist -p sightline-app --features windowed
+#      (a Windows GUI program: no console window behind the app). The dist
+#      profile is release with thin LTO (Cargo.toml, research §25).
 #      The exe carries the icon and a version block (crates\sightline-app\build.rs).
 #   2. The icon, assets\branding\sightline.ico (from make-icon.ps1).
 #   3. notice.rtf, the text the installer's second page shows, and the banner
@@ -28,15 +29,15 @@ if ($toml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "no version 
 $version = $Matches[1]
 Write-Host "Sightline $version"
 
-# 1. The release exe.
+# 1. The exe, from the dist profile.
 if (-not $SkipCargo) {
     Push-Location $root
     try {
-        cargo build --release -p sightline-app --features windowed
+        cargo build --profile dist -p sightline-app --features windowed
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     } finally { Pop-Location }
 }
-$exe = Join-Path $root "target\release\sightline.exe"
+$exe = Join-Path $root "target\dist\sightline.exe"
 if (-not (Test-Path $exe)) { throw "missing $exe" }
 
 # 2. The icon: the checked-in assets\branding\sightline.ico, the same one

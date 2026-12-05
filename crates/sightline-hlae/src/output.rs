@@ -217,17 +217,25 @@ impl ImageType {
         }
     }
 
-    /// Bytes HLAE writes per frame of the screen stream (24-bit BGR,
-    /// uncompressed; research §15). For PNG that is the TGA it records,
-    /// which is the most the render needs at once: the PNGs come out
-    /// smaller, and the TGAs go once they are converted.
+    /// Bytes a frame takes on disk at the render's peak. HLAE writes the
+    /// screen stream as 24-bit BGR, uncompressed (research §15). PNG is
+    /// recorded as TGA, and a shot's TGAs stay until all its PNGs are written
+    /// (`ffmpeg::convert_to_png`), so a PNG frame counts its TGA twice: the
+    /// PNG holds the same pixels and is at most about that size (a 1080p
+    /// game frame came out at 3.4 MB of the TGA's 6.2 MB, research §25).
+    /// Saturates: a project file can hold any size, and the estimate is
+    /// drawn before the size is checked.
     pub fn frame_bytes(self, width: u32, height: u32) -> u64 {
         let (w, h) = (u64::from(width), u64::from(height));
-        match self.recorded() {
-            // 18-byte header, then the pixels packed.
-            Self::Tga | Self::Png => 18 + w * h * 3,
+        // 18-byte header, then the pixels packed.
+        let tga = w.saturating_mul(h).saturating_mul(3).saturating_add(18);
+        match self {
+            Self::Tga => tga,
+            Self::Png => tga.saturating_mul(2),
             // 14 + 40 bytes of headers, then rows padded to 4 bytes.
-            Self::Bmp => 54 + (w * 24).div_ceil(32) * 4 * h,
+            Self::Bmp => ((w * 24).div_ceil(32) * 4)
+                .saturating_mul(h)
+                .saturating_add(54),
         }
     }
 }
@@ -286,7 +294,7 @@ pub fn estimate_bytes(settings: &RenderSettings, frames: usize) -> Option<u64> {
         settings
             .image_type
             .frame_bytes(settings.width, settings.height)
-            * frames as u64
+            .saturating_mul(frames as u64)
     })
 }
 
@@ -546,8 +554,12 @@ mod tests {
         // A row of 3 pixels is 9 bytes, padded to 12.
         assert_eq!(ImageType::Bmp.frame_bytes(3, 2), 54 + 12 * 2);
         assert_eq!(ImageType::Tga.frame_bytes(3, 2), 18 + 18);
-        // PNG needs room for the TGA it is recorded as.
-        assert_eq!(ImageType::Png.frame_bytes(1920, 1080), 6_220_818);
+        // PNG needs room for the TGA it is recorded as and the PNG beside it.
+        assert_eq!(ImageType::Png.frame_bytes(1920, 1080), 2 * 6_220_818);
+        // A size from a bad project file saturates instead of overflowing.
+        for t in [ImageType::Tga, ImageType::Bmp, ImageType::Png] {
+            assert_eq!(t.frame_bytes(u32::MAX, u32::MAX), u64::MAX);
+        }
         assert_eq!(ImageType::Png.recorded(), ImageType::Tga);
         assert_eq!(ImageType::Bmp.recorded(), ImageType::Bmp);
         assert_eq!(ImageType::Png.ext(), "png");

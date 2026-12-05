@@ -3906,7 +3906,7 @@ fn output_options(
             };
             ui.weak(format!("About {} ({frames} frames), {room}", gib(bytes)));
             if format == RenderFormat::Png {
-                ui.weak("That is the TGA it records first; the PNGs come out smaller.");
+                ui.weak("That counts each frame's TGA and its PNG; a shot's TGAs go once it is converted, unless kept.");
             }
         }
         None if format.is_sequence() => {
