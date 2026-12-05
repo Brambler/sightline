@@ -74,6 +74,9 @@ pub struct CompactPrimitives {
     normals: HashMap<usize, Vec<[f32; 3]>>,
     /// Decoded TEXCOORD_0 accessors, by accessor index.
     uvs: HashMap<usize, Vec<[f32; 2]>>,
+    /// `compact`'s old-to-new vertex table, reused for every primitive of
+    /// the file. All `u32::MAX` between calls.
+    scratch: Vec<u32>,
 }
 
 /// A map primitive: glTF mesh `mesh`, primitive `primitive`. Inserted on the
@@ -153,7 +156,7 @@ impl CompactPrimitives {
                     .unwrap_or_default()
             });
         let vertex_count = positions.len();
-        let (used, new_indices) = compact(&indices, vertex_count)?;
+        let (used, new_indices) = compact(&indices, vertex_count, &mut self.scratch)?;
 
         // Render world only: nothing in the app reads map geometry on the CPU
         // (picking is screen space, bounds come from bevy_gltf), so the main
@@ -204,19 +207,39 @@ impl CompactPrimitives {
 /// Returns `(used, remapped)`: `used[n]` is the original index of new vertex
 /// `n`, and `remapped` is `indices` rewritten to the new numbering. Returns
 /// `None` if an index is not below `vertex_count`.
-fn compact(indices: &[u32], vertex_count: usize) -> Option<(Vec<u32>, Vec<u32>)> {
-    let mut new_of_old = vec![u32::MAX; vertex_count];
+///
+/// `scratch` is the old-to-new table. It must hold only `u32::MAX` on entry
+/// and does again on return: only the entries this call set are reset, so a
+/// primitive using a few vertices of a large shared accessor costs its own
+/// size, not the accessor's. Allocating and filling a fresh table per
+/// primitive wrote 850 million entries on de_inferno (research §3).
+fn compact(
+    indices: &[u32],
+    vertex_count: usize,
+    scratch: &mut Vec<u32>,
+) -> Option<(Vec<u32>, Vec<u32>)> {
+    if scratch.len() < vertex_count {
+        scratch.resize(vertex_count, u32::MAX);
+    }
+    let table = &mut scratch[..vertex_count];
     let mut used = Vec::new();
     let mut remapped = Vec::with_capacity(indices.len());
+    let mut in_range = true;
     for &old in indices {
-        let slot = new_of_old.get_mut(old as usize)?;
+        let Some(slot) = table.get_mut(old as usize) else {
+            in_range = false;
+            break;
+        };
         if *slot == u32::MAX {
             *slot = used.len() as u32;
             used.push(old);
         }
         remapped.push(*slot);
     }
-    Some((used, remapped))
+    for &old in &used {
+        table[old as usize] = u32::MAX;
+    }
+    in_range.then_some((used, remapped))
 }
 
 /// `values[i]` for each `i` in `used`.
@@ -231,11 +254,27 @@ mod tests {
 
     #[test]
     fn compact_keeps_used_vertices_in_first_use_order() {
-        let (used, remapped) = compact(&[5, 2, 5, 7], 8).unwrap();
+        let mut scratch = Vec::new();
+        let (used, remapped) = compact(&[5, 2, 5, 7], 8, &mut scratch).unwrap();
         assert_eq!(used, [5, 2, 7]);
         assert_eq!(remapped, [0, 1, 0, 2]);
-        assert!(compact(&[0, 8], 8).is_none());
-        assert_eq!(compact(&[], 3), Some((vec![], vec![])));
+        assert!(compact(&[0, 8], 8, &mut scratch).is_none());
+        assert_eq!(compact(&[], 3, &mut scratch), Some((vec![], vec![])));
+    }
+
+    #[test]
+    fn compact_leaves_scratch_clear_for_the_next_primitive() {
+        let mut scratch = Vec::new();
+        compact(&[3, 1, 3], 6, &mut scratch).unwrap();
+        assert!(scratch.iter().all(|&s| s == u32::MAX));
+        // An out-of-range index part way through still clears what was set.
+        assert!(compact(&[4, 0, 9], 6, &mut scratch).is_none());
+        assert!(scratch.iter().all(|&s| s == u32::MAX));
+        // A smaller accessor after a larger one sees only its own range.
+        assert!(compact(&[5], 4, &mut scratch).is_none());
+        let (used, remapped) = compact(&[1, 0, 1], 2, &mut scratch).unwrap();
+        assert_eq!(used, [1, 0]);
+        assert_eq!(remapped, [0, 1, 0]);
     }
 
     /// Little-endian bytes of `f32`s then `u16`s, as one glTF buffer.

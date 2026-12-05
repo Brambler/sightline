@@ -192,8 +192,9 @@ The fix uses bevy_gltf's own hook, `GltfExtensionHandler::on_gltf_primitive` ([`
 
 - keeps only the vertices each primitive's indices reference;
 - rewrites the indices to match, as u16 where they fit;
-- keeps only POSITION and NORMAL;
-- decodes each shared accessor once per load.
+- keeps only POSITION, NORMAL and TEXCOORD_0;
+- decodes each shared accessor once per load;
+- reuses one old-to-new vertex table for every primitive, resetting only the entries a primitive set (2026-12-05). A fresh table per primitive, the size of its whole accessor, wrote 850 million entries for de_inferno's 8.5 million used vertices (325 million for de_cache's 3.3 million). In a benchmark with de_inferno's primitive and accessor sizes, that step took about 494 ms with fresh tables and about 47 ms with the reused one.
 
 It applies only to the `map://` source, and it leaves skinned, morph-target and non-triangle primitives to bevy_gltf. No new dependency is needed: bevy_gltf re-exports the `gltf` crate (`bevy::gltf::gltf`). The map also loads with `load_lights`, `load_cameras` and `load_animations` off, so the exported sun doesn't add to the scene's own light.
 
@@ -850,7 +851,7 @@ HLAE has no PNG writer (see "TGA or BMP"). The "Image sequence (PNG)" format (`R
 3. For each finished shot, HLAE's FFmpeg (found as above) converts the take folder's TGAs to PNGs beside them:
 
 ```text
-ffmpeg -hide_banner -nostdin -start_number 0 -i <take>\%05d.tga -fps_mode passthrough -c:v png -start_number 0 <take>\%05d.png
+ffmpeg -hide_banner -nostdin -start_number 0 -i <take>\%05d.tga -fps_mode passthrough -c:v png -compression_level 3 -start_number 0 <take>\%05d.png
 ```
 
 4. Sightline checks that there is a PNG for every TGA, with the same numbers.
@@ -864,7 +865,10 @@ Each part, from FFmpeg's source at tag `n9.0.2`, which is the version of the HLA
   - `start_number_range` defaults to 5, which is how far FFmpeg looks for the first file. HLAE always starts at 0.
 - **Encoder:** `-c:v png`.
   - The PNG encoder takes `rgb24`, so the TGA's `bgr24` is reordered with no loss.
-  - The zlib level is `Z_DEFAULT_COMPRESSION` unless `-compression_level` is given ([`libavcodec/pngenc.c` L1247-1250](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/pngenc.c#L1247-L1250)). Sightline leaves it at the default.
+  - The zlib level is `Z_DEFAULT_COMPRESSION` unless `-compression_level` is given ([`libavcodec/pngenc.c` L1247-1250](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavcodec/pngenc.c#L1247-L1250)). Sightline passes `-compression_level 3` (`PNG_COMPRESSION_LEVEL`, 2026-12-05).
+    - Measured with HLAE's FFmpeg on the owner's machine, 120 synthetic 1080p frames: default 6.45 s and 408 MB, level 3 2.93 s and 421 MB (+3%), level 1 1.61 s and 431 MB (+6%).
+    - PNG is lossless at every level; only the file size changes.
+    - 8 FFmpeg processes in parallel at the default level took 6.17 s, so the encoder already uses the cores; splitting a sequence gains nothing.
   - The `pred` filter defaults to paeth.
 - **Output numbering:** the image2 muxer's `start_number` defaults to **1** ([`libavformat/img2enc.c` L279](https://github.com/FFmpeg/FFmpeg/blob/n9.0.2/libavformat/img2enc.c#L279)). It is set to 0 so that `00000.tga` becomes `00000.png`.
 - **One PNG per TGA:**
