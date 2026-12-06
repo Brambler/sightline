@@ -34,9 +34,7 @@ use sightline_hlae::campath::write_campath;
 use sightline_hlae::ffmpeg::{add_audio, convert_to_png, find_ffmpeg, make_video, retouch};
 use sightline_hlae::guard::SettingsGuard;
 use sightline_hlae::launch::{DEFAULT_HLAE_DIR, InstallPaths, Installs, cs2_running, launch};
-use sightline_hlae::output::{
-    ImageType, RenderFormat, existing_ancestor, free_space_for, in_game_folder,
-};
+use sightline_hlae::output::{ImageType, RenderFormat, free_space_for, in_game_folder, volume_dir};
 use sightline_hlae::render::{
     BatchReport, BatchState, FrameProgress, MAX_ANGLE_ERROR_DEG, MAX_CLOCK_DRIFT_TICKS,
     MAX_FOV_ERROR, MAX_POS_ERROR, MAX_STEP_ERROR_FRAMES, RenderBatch, RenderReport, RenderSettings,
@@ -313,7 +311,7 @@ impl EnvCheck {
             .iter()
             .map(|d| (d.mount_point().to_path_buf(), d.available_space()))
             .collect();
-        let free = existing_ancestor(&root).and_then(|d| free_space_for(&d, &volumes));
+        let free = volume_dir(&root).and_then(|d| free_space_for(&d, &volumes));
         let (located, installs_error) = match Installs::locate(installs) {
             Ok(i) => (Some(i), None),
             Err(e) => (None, Some(format!("{e:#}"))),
@@ -1005,6 +1003,7 @@ fn headless_render(
     cfg: Res<AppConfig>,
     status: Res<DemoStatus>,
     rec: Res<Recorder>,
+    models: Res<crate::player_models::PlayerModels>,
     mut start: MessageWriter<StartRender>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -1079,6 +1078,12 @@ fn headless_render(
             }
             _ => return,
         }
+    }
+    // A player model export still going would leave its CLI and scratch
+    // folder behind: stop it, and quit once it has cleaned up.
+    if models.exporting() {
+        models.cancel();
+        return;
     }
     // Quit only once the game's settings are back.
     match rec.guard() {

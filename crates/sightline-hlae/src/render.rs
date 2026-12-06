@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use sightline_core::path::{CamPose, CameraPath};
 use sightline_core::pov::PovShot;
 use sightline_core::quat::Quaternion;
-use sightline_core::time::TickRate;
+use sightline_core::time::{Tick, TickRate};
 pub use sightline_core::visuals::HudMode;
 use sightline_core::visuals::{
     DEFAULT_FIXED_EXPOSURE, EXPOSURE_RANGE, Exposure, Hand, Radar, Sky, VisualSettings, Visuals,
@@ -195,6 +195,8 @@ pub fn look_for(v: &VisualSettings, pov: Option<u64>, eyes: bool) -> ShotLook {
     let hud = v.recorded_hud(is_pov);
     let mut l = ShotLook {
         hide_panels: v.hide_demo_panels,
+        // CS2 draws its centre alerts even with `cl_drawhud 0` (script docs).
+        hide_alerts: hud != HudMode::Game,
         replace_names: v.replace_names,
         crosshair: v.drawn_crosshair(is_pov).cloned(),
         grade: v.grade.is_set().then(|| v.grade.clone()),
@@ -674,7 +676,7 @@ impl RenderJob {
         shot.hold = true;
         let xml = campath::write_campath(&shot, rate)?;
         let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let preroll_tick = (first.0.floor() as i64 - i64::from(settings.preroll_ticks)).max(0);
+        let preroll_tick = preroll_tick(first, settings.preroll_ticks);
         let config = ShotConfig {
             dir: dir.to_string_lossy().into_owned(),
             shot: file(SHOT),
@@ -733,7 +735,7 @@ impl RenderJob {
             bail!("POV shot {:?} has no player SteamID", pov.name);
         }
         let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let preroll_tick = (pov.start.0 as i64 - i64::from(settings.preroll_ticks)).max(0);
+        let preroll_tick = preroll_tick(pov.start, settings.preroll_ticks);
         let config = ShotConfig {
             dir: dir.to_string_lossy().into_owned(),
             shot: String::new(),
@@ -1086,12 +1088,14 @@ impl RenderBatch {
         let mut p = FrameProgress::default();
         for s in &self.shots {
             let n = s.expected_frames();
-            p.total += n;
-            p.done += if s.dir.join(DONE).is_file() || failure(&s.dir).is_some() {
-                n
-            } else {
-                s.recorded_frames().min(n)
-            };
+            p.total = p.total.saturating_add(n);
+            p.done =
+                p.done
+                    .saturating_add(if s.dir.join(DONE).is_file() || failure(&s.dir).is_some() {
+                        n
+                    } else {
+                        s.recorded_frames().min(n)
+                    });
         }
         p
     }
@@ -1371,8 +1375,19 @@ impl RenderReport {
 /// Frames from `first` (the first recorded frame) at `fps` up to and
 /// including the first one at or after `end`, where the script ends the
 /// take.
+///
+/// Saturates: a NaN or absurd span gives 1 or `usize::MAX`, never a panic.
 pub fn expected_frames(first: f64, end: f64, fps: f64) -> usize {
-    ((end - first) * fps - 1e-6).ceil().max(0.0) as usize + 1
+    (((end - first) * fps - 1e-6).ceil().max(0.0) as usize).saturating_add(1)
+}
+
+/// The tick the script starts playing from before the first recorded one:
+/// `preroll` ticks earlier, never below tick 0. Saturating, so a tick of
+/// `f64::MIN` or NaN (from a hand-edited project) can't overflow.
+fn preroll_tick(first: Tick, preroll: u32) -> i64 {
+    (first.0.floor() as i64)
+        .saturating_sub(i64::from(preroll))
+        .max(0)
 }
 
 /// How far apart two poses are.
@@ -1654,6 +1669,7 @@ mod tests {
             ]
         );
         assert!(l.hide_panels && l.commands.is_empty() && l.undo.is_empty());
+        assert!(l.hide_alerts);
 
         // Frag clip on a POV shot: crosshair and kill feed, the player's
         // kills only and highlighted, a custom gun, no flash.
@@ -1739,6 +1755,20 @@ mod tests {
             !n.iter()
                 .any(|(n, _)| n == DRAW_HUD_CVAR || n == DEATH_NOTICES_CVAR)
         );
+        // CS2's centre alerts are hidden in every HUD mode but the game's.
+        for mode in HudMode::ALL {
+            let v = VisualSettings {
+                hud: mode,
+                ..VisualSettings::default()
+            };
+            for (pov, eyes) in [(None, false), (Some(7), true), (Some(7), false)] {
+                assert_eq!(
+                    look_for(&v, pov, eyes).hide_alerts,
+                    mode != HudMode::Game,
+                    "{mode:?} {pov:?} {eyes}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2472,6 +2502,31 @@ mod tests {
         assert_eq!(expected_frames(0.0, 1.0 + 0.3 / 60.0, 60.0), 62);
         assert_eq!(expected_frames(-2.0 / 60.0, 1.0, 60.0), 63);
         assert_eq!(expected_frames(1.0, 1.0, 60.0), 1);
+    }
+
+    #[test]
+    fn frame_and_preroll_arithmetic_holds_at_the_edges() {
+        // Absurd spans saturate; NaN counts as an empty span.
+        assert_eq!(expected_frames(0.0, f64::MAX, 60.0), usize::MAX);
+        assert_eq!(expected_frames(f64::MIN, f64::MAX, f64::MAX), usize::MAX);
+        assert_eq!(expected_frames(0.0, f64::INFINITY, 60.0), usize::MAX);
+        assert_eq!(expected_frames(f64::NAN, 1.0, 60.0), 1);
+        assert_eq!(expected_frames(0.0, 1.0, f64::NAN), 1);
+        // The preroll start is never below tick 0 and never overflows.
+        assert_eq!(preroll_tick(Tick::new(1000.0), 128), 872);
+        assert_eq!(preroll_tick(Tick::new(100.0), 128), 0);
+        assert_eq!(preroll_tick(Tick::new(f64::MIN), u32::MAX), 0);
+        assert_eq!(preroll_tick(Tick::new(f64::NAN), 128), 0);
+        assert_eq!(preroll_tick(Tick::new(f64::NEG_INFINITY), 128), 0);
+        assert_eq!(
+            preroll_tick(Tick::new(f64::MAX), 128),
+            i64::MAX - 128,
+            "a huge tick saturates, it doesn't wrap"
+        );
+        assert_eq!(
+            preroll_tick(Tick::new(f64::INFINITY), u32::MAX),
+            i64::MAX - i64::from(u32::MAX)
+        );
     }
 
     #[test]

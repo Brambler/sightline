@@ -31,10 +31,12 @@ use bevy_egui::input::egui_wants_any_keyboard_input;
 use sightline_hlae::output::existing_ancestor;
 
 use crate::bindings::{Action, Bindings};
+use crate::collision_export::CollisionImport;
 use crate::config::{Args, Config};
 use crate::demo::{AppConfig, DemoStatus, OpenDemo};
 use crate::editor::{NewProject, OpenProject, ProjectEvent, ProjectState, SaveProject};
 use crate::map_import::MapImport;
+use crate::player_models::PlayerModels;
 use crate::project::{Document, with_extension};
 use crate::record::Recorder;
 use crate::settings::UserSettingsFile;
@@ -113,6 +115,8 @@ pub enum PickFor {
     /// A colour grade's LUT file; the id is the Look card's, so the path
     /// goes back to the card that asked (`ui::visual_options`).
     Lut(String),
+    /// A map's `.glb`, for the demo's map with this name (`loading`).
+    MapGlb(String),
 }
 
 /// A path set in Settings > Paths.
@@ -196,6 +200,7 @@ impl PickFor {
             Self::AddDemoFolder => "Add a folder to search for demos".into(),
             Self::RenderFolder => "Choose where this project's renders go".into(),
             Self::Lut(_) => "Choose a LUT".into(),
+            Self::MapGlb(name) => format!("Choose the .glb for {name}"),
         }
     }
 
@@ -216,6 +221,7 @@ impl PickFor {
             Self::OpenDemo => vec![("CS2 demo", &["dem"])],
             Self::Setting(s) if s.is_file() => vec![("Program", &["exe"])],
             Self::Lut(_) => vec![("LUT", &sightline_core::grade::LUT_EXTENSIONS)],
+            Self::MapGlb(_) => vec![("Map (glTF binary)", &["glb"])],
             _ => Vec::new(),
         }
     }
@@ -390,7 +396,8 @@ fn file_hotkeys(
 ) {
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    for action in bindings.fired(|k| keys.just_pressed(k), shift, ctrl) {
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    for action in bindings.fired(|k| keys.just_pressed(k), shift, ctrl, alt) {
         let cmd = match action {
             Action::NewProject => AppCommand::NewProject,
             Action::OpenProject => AppCommand::OpenProjectDialog,
@@ -444,6 +451,56 @@ fn close_requested(
     }
 }
 
+/// The two things that run Source2Viewer-CLI and write into the map folder.
+/// Nested in [`Doers`] for Bevy's 16-parameter limit.
+#[derive(SystemParam)]
+struct Exports<'w> {
+    map: Res<'w, MapImport>,
+    collision: Res<'w, CollisionImport>,
+    models: Res<'w, PlayerModels>,
+}
+
+impl Exports<'_> {
+    /// What stops Sightline closing, in words, if anything: closing mid-export
+    /// would leave the CLI and its scratch folder behind.
+    fn blocking(&self) -> Option<&'static str> {
+        close_blocker(
+            self.map.is_running(),
+            self.collision.is_running(),
+            self.models.exporting(),
+            crate::loading::copy_running(),
+        )
+    }
+}
+
+/// Why closing is refused while a map import, a collision export, a
+/// player model export (or a cancelled one still cleaning up) or a map copy
+/// (Choose a .glb…, which can't be cancelled) runs.
+fn close_blocker(
+    map_import: bool,
+    collision_export: bool,
+    model_export: bool,
+    map_copy: bool,
+) -> Option<&'static str> {
+    if map_import {
+        Some("A map import is running; cancel it in the Map tab first.")
+    } else if collision_export {
+        Some(
+            "A collision export is running; cancel it in the Path card first \
+             (Sightline then removes its scratch files).",
+        )
+    } else if model_export {
+        Some(
+            "Sightline is exporting player models; cancel them in the loading \
+             card, then close once they have stopped.",
+        )
+    } else if map_copy {
+        Some("Sightline is copying a map into the map folder; close once it has finished.")
+    } else {
+        None
+    }
+}
+
 /// Everything `run_commands` can do.
 #[derive(SystemParam)]
 struct Doers<'w> {
@@ -454,7 +511,7 @@ struct Doers<'w> {
     cfg: ResMut<'w, AppConfig>,
     demo_status: Res<'w, DemoStatus>,
     recorder: Res<'w, Recorder>,
-    import: Res<'w, MapImport>,
+    exports: Exports<'w>,
     user: ResMut<'w, UserSettingsFile>,
     args: Option<Res<'w, StartArgs>>,
     windows: ResMut<'w, crate::menu::Windows>,
@@ -513,9 +570,8 @@ impl Doers<'_> {
                  CS2's settings back afterwards).",
             );
             false
-        } else if self.import.is_running() {
-            self.state
-                .error("A map import is running; cancel it in the Map tab first.");
+        } else if let Some(why) = self.exports.blocking() {
+            self.state.error(why);
             false
         } else {
             true
@@ -581,7 +637,7 @@ impl Doers<'_> {
                     .map(Path::to_path_buf),
                 None,
             ),
-            PickFor::AddDemoFolder | PickFor::Lut(_) => (None, None),
+            PickFor::AddDemoFolder | PickFor::Lut(_) | PickFor::MapGlb(_) => (None, None),
             PickFor::RenderFolder => (
                 existing_ancestor(
                     &self
@@ -625,6 +681,8 @@ impl Doers<'_> {
             PickFor::RenderFolder => self.doc.render.output_dir = Some(p.path),
             // Handed to the Look card that asked, which makes the edit.
             PickFor::Lut(id) => self.windows.picked_lut = Some((id, p.path)),
+            // Copied into the map folder by `loading`, which then reloads.
+            PickFor::MapGlb(name) => self.windows.picked_map = Some((name, p.path)),
         }
     }
 
@@ -783,6 +841,54 @@ fn window_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_waits_for_either_export_to_stop() {
+        assert_eq!(close_blocker(false, false, false, false), None);
+        assert!(
+            close_blocker(true, false, false, false)
+                .unwrap()
+                .contains("map import")
+        );
+        let why = close_blocker(false, true, false, false).unwrap();
+        assert!(why.contains("collision export"), "{why}");
+        // A map import also runs the collision step: it names the import.
+        assert!(
+            close_blocker(true, true, false, false)
+                .unwrap()
+                .contains("map import")
+        );
+    }
+
+    #[test]
+    fn closing_waits_for_every_export_that_runs_the_cli() {
+        assert_eq!(close_blocker(false, false, false, false), None);
+        let why = close_blocker(false, false, true, false).unwrap();
+        assert!(why.contains("player models"), "{why}");
+        // A map import is named first: it is the one to cancel.
+        assert!(
+            close_blocker(true, false, true, false)
+                .unwrap()
+                .contains("map import")
+        );
+        let why = close_blocker(false, true, true, false).unwrap();
+        assert!(why.contains("collision export"), "{why}");
+    }
+
+    /// A copy from Choose a .glb… can't be cancelled: closing waits for it,
+    /// or `<map>.glb.copying` is left behind.
+    #[test]
+    fn closing_waits_for_a_map_copy() {
+        let why = close_blocker(false, false, false, true).unwrap();
+        assert!(why.contains("copying a map"), "{why}");
+        assert!(why.contains("finished"), "{why}");
+        // An import is named first, as before.
+        assert!(
+            close_blocker(true, false, false, true)
+                .unwrap()
+                .contains("map import")
+        );
+    }
 
     #[test]
     fn files_are_told_apart_by_extension() {

@@ -4,8 +4,10 @@
 //! - [`timeline`]: the seekable timeline and its interpolation.
 //! - [`parse`]: awpy to [`Timeline`].
 //! - [`cache`]: the on-disk cache and [`load_or_parse`].
+//! - [`highlights`]: the highlight finder over a [`Timeline`].
 
 pub mod cache;
+pub mod highlights;
 pub mod parse;
 pub mod timeline;
 pub mod weapon;

@@ -113,7 +113,12 @@ pub fn reset_on_new_demo(
     cfg: Res<AppConfig>,
     mut used_start_tick: Local<bool>,
     mut playback: ResMut<Playback>,
+    clip: Option<ResMut<crate::editor::Clipboard>>,
 ) {
+    // A paste prompt about the old demo's tick range is no longer true.
+    if let Some(mut clip) = clip {
+        clip.pending = None;
+    }
     let range = demo.0.tick_range();
     let mut start = range.map_or(Tick::new(0.0), |r| r.0);
     if let (Some(t), Some((lo, hi)), false) = (cfg.0.start_tick, range, *used_start_tick) {
@@ -139,7 +144,8 @@ fn hotkeys(
     let rate = demo.0.tick_rate();
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    for action in bindings.fired(|k| keys.just_pressed(k), shift, ctrl) {
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    for action in bindings.fired(|k| keys.just_pressed(k), shift, ctrl, alt) {
         match action {
             Action::PlayPause => {
                 if !playback.playing && playback.tick.0 >= range.1.0 {
@@ -177,6 +183,15 @@ fn hotkeys(
             | Action::OpenProject
             | Action::OpenDemo
             | Action::Settings
+            | Action::SelectAll
+            | Action::ClearSelection
+            | Action::NudgeBack
+            | Action::NudgeForward
+            | Action::NudgeSecondBack
+            | Action::NudgeSecondForward
+            | Action::Copy
+            | Action::Paste
+            | Action::DuplicatePath
             | Action::DebugOverlay => {}
         }
     }

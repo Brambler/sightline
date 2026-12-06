@@ -11,18 +11,19 @@
 //!
 //! It is an egui `Area` at `Order::Tooltip`, above the start screen's modal,
 //! that takes every pointer event while it shows. Only the frame being shown
-//! is decoded, into one texture. Not shown with `--screenshot` or a headless
+//! is decoded, and its pixels are written into one Bevy `Image` shown as an
+//! egui user texture (see [`Shown`] for why not `TextureHandle::set`). Not shown with `--screenshot` or a headless
 //! render, when Settings > Interface turns it off (`startup_animation`), or
 //! with Reduce motion (`main`).
 
 use bevy::asset::RenderAssetUsages;
 use bevy::image::{CompressedImageFormats, Image, ImageSampler, ImageType};
 use bevy::prelude::{
-    App, ButtonInput, IntoScheduleConfigs, KeyCode, MouseButton, Plugin, Res, ResMut, Resource,
-    Time,
+    App, Assets, ButtonInput, Handle, IntoScheduleConfigs, KeyCode, MouseButton, Plugin, Res,
+    ResMut, Resource, Time,
 };
 use bevy::time::Real;
-use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass, EguiTextureHandle, egui};
 
 include!(concat!(env!("OUT_DIR"), "/splash_frames.rs"));
 
@@ -59,12 +60,27 @@ struct Splash {
     clock: f32,
     /// When it was skipped (clock) and the alpha it had then.
     skipped: Option<(f32, f32)>,
-    /// The frame in `texture`, and the texture.
+    /// The frame whose pixels are in `image`.
     shown: Option<usize>,
-    texture: Option<egui::TextureHandle>,
+    /// The one image every frame is written into, and its egui id.
+    image: Option<Shown>,
     /// The frames' background, taken from the first frame's corner.
     background: Option<egui::Color32>,
     done: bool,
+}
+
+/// The splash's one texture. A user texture on a Bevy `Image`, overwritten
+/// in place for each frame: egui's own `TextureHandle::set` makes bevy_egui
+/// add a brand new `Image` every time, and the GPU has no copy of it until
+/// the next render frame, so egui skips the logo's draw for that frame and
+/// only the backdrop shows (a flash on nearly every frame). An edited image
+/// keeps its old GPU copy until the new one is ready, so the previous frame
+/// stays up instead.
+struct Shown {
+    handle: Handle<Image>,
+    id: egui::TextureId,
+    /// Pixels, for the logo's aspect ratio.
+    size: egui::Vec2,
 }
 
 fn playing(splash: Res<Splash>) -> bool {
@@ -90,21 +106,27 @@ fn alpha(clock: f32, skipped: Option<(f32, f32)>) -> f32 {
     }
 }
 
-/// Decodes one of `FRAMES` into an egui image.
-fn decode(png: &[u8]) -> Option<egui::ColorImage> {
+/// Decodes one of `FRAMES` into a Bevy image (RGBA8, sRGB). It keeps its
+/// pixels in the main world, so they can be overwritten later.
+fn decode(png: &[u8]) -> Option<Image> {
     let image = Image::from_buffer(
         png,
         ImageType::Extension("png"),
         CompressedImageFormats::NONE,
         true,
-        ImageSampler::Default,
-        RenderAssetUsages::MAIN_WORLD,
+        ImageSampler::linear(),
+        RenderAssetUsages::default(),
     )
     .ok()?;
-    let size = [image.width() as usize, image.height() as usize];
-    let data = image.data?;
-    (data.len() == size[0] * size[1] * 4)
-        .then(|| egui::ColorImage::from_rgba_unmultiplied(size, &data))
+    let (w, h) = (image.width() as usize, image.height() as usize);
+    (image.data.as_ref()?.len() == w * h * 4).then_some(image)
+}
+
+/// Whether `next`'s pixels can overwrite `shown`'s in place: same size and
+/// format, so the GPU copy keeps its shape.
+fn fits(shown: &Image, next: &Image) -> bool {
+    shown.texture_descriptor.size == next.texture_descriptor.size
+        && shown.texture_descriptor.format == next.texture_descriptor.format
 }
 
 fn splash(
@@ -113,11 +135,12 @@ fn splash(
     time: Res<Time<Real>>,
     keys: Res<ButtonInput<KeyCode>>,
     mouse: Res<ButtonInput<MouseButton>>,
+    mut images: ResMut<Assets<Image>>,
 ) -> bevy::prelude::Result {
     let ctx = contexts.ctx_mut()?.clone();
     let s = &mut *splash;
     // Step after the first pass, so the animation starts on its first frame.
-    if s.texture.is_some() {
+    if s.image.is_some() {
         s.clock += time.delta_secs().min(1.0 / 30.0);
     }
     if s.skipped.is_none()
@@ -128,27 +151,40 @@ fn splash(
     let a = alpha(s.clock, s.skipped);
     if a <= 0.0 {
         s.done = true;
-        s.texture = None;
+        if let Some(shown) = s.image.take() {
+            contexts.remove_image(shown.handle.id());
+        }
         return Ok(());
     }
 
     let frame = frame_at(s.clock, FRAMES.len());
     if s.shown != Some(frame) {
-        if let Some(image) = decode(FRAMES[frame]) {
-            if s.background.is_none() {
-                s.background = Some(image.pixels[0]);
-            }
-            match &mut s.texture {
-                Some(t) => t.set(image, egui::TextureOptions::LINEAR),
+        if let Some(next) = decode(FRAMES[frame]) {
+            match &s.image {
+                Some(shown) => {
+                    // Overwrite the pixels in place; a frame that doesn't fit
+                    // (never, all are one size) is skipped, the last stays up.
+                    if let Some(mut image) = images.get_mut(shown.handle.id())
+                        && fits(&image, &next)
+                    {
+                        image.data = next.data;
+                    }
+                }
                 None => {
-                    s.texture =
-                        Some(ctx.load_texture("splash", image, egui::TextureOptions::LINEAR));
+                    let pixel = next.data.as_deref().unwrap_or_default();
+                    if let [r, g, b, a, ..] = *pixel {
+                        s.background = Some(egui::Color32::from_rgba_unmultiplied(r, g, b, a));
+                    }
+                    let size = egui::vec2(next.width() as f32, next.height() as f32);
+                    let handle = images.add(next);
+                    let id = contexts.add_image(EguiTextureHandle::Strong(handle.clone()));
+                    s.image = Some(Shown { handle, id, size });
                 }
             }
         }
         s.shown = Some(frame);
     }
-    let Some(texture) = &s.texture else {
+    let Some(texture) = &s.image else {
         // The first frame didn't decode: nothing to show.
         s.done = true;
         return Ok(());
@@ -157,7 +193,7 @@ fn splash(
     let screen = ctx.content_rect();
     let background = s.background.unwrap_or(egui::Color32::BLACK);
     let tint = egui::Color32::WHITE.gamma_multiply(a);
-    let [w, h] = texture.size_vec2().into();
+    let [w, h] = texture.size.into();
     let width = (screen.width() * WIDTH_SHARE).min(MAX_WIDTH);
     let logo = egui::Rect::from_center_size(screen.center(), egui::vec2(width, width * h / w));
     egui::Area::new(egui::Id::new("splash"))
@@ -170,7 +206,7 @@ fn splash(
             let painter = ui.painter();
             painter.rect_filled(screen, 0.0, background.gamma_multiply(a));
             painter.image(
-                texture.id(),
+                texture.id,
                 logo,
                 egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
                 tint,
@@ -189,8 +225,18 @@ mod tests {
         assert!(FRAMES.len() >= 2);
         let first = decode(FRAMES[0]).expect("first frame decodes");
         let last = decode(FRAMES[FRAMES.len() - 1]).expect("last frame decodes");
-        assert_eq!(first.size, last.size);
-        assert!(first.size[0] > first.size[1], "the logo is wide");
+        assert!(fits(&first, &last));
+        assert!(first.width() > first.height(), "the logo is wide");
+    }
+
+    #[test]
+    fn every_frame_can_overwrite_the_one_texture() {
+        // The splash writes each frame into the first one's image in place.
+        let first = decode(FRAMES[0]).expect("first frame decodes");
+        for (i, png) in FRAMES.iter().enumerate() {
+            let frame = decode(png).unwrap_or_else(|| panic!("frame {i} decodes"));
+            assert!(fits(&first, &frame), "frame {i} has another size or format");
+        }
     }
 
     #[test]

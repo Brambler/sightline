@@ -47,8 +47,9 @@ fn toggle(
     }
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     if bindings
-        .fired(|k| keys.just_pressed(k), shift, ctrl)
+        .fired(|k| keys.just_pressed(k), shift, ctrl, alt)
         .contains(&Action::DebugOverlay)
     {
         overlay.shown = !overlay.shown;

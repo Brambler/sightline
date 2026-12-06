@@ -8,7 +8,8 @@
 //! comes out. Help > Check for updates... checks at any time and always
 //! shows the result.
 //!
-//! The update window shows the release notes and a link to the release.
+//! The update window shows the release notes (Markdown, drawn by
+//! `markdown`) and a link to the release.
 //! Download and install fetches the MSI and its `.sha256` file into
 //! `%TEMP%\Sightline\sightline-<version>\` and checks both against GitHub's
 //! size and SHA-256. "Close Sightline and install" goes through the Save
@@ -22,7 +23,7 @@
 //! shows the release and its link only. Not with `--screenshot` or a
 //! headless render.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -35,6 +36,8 @@ use sightline_hlae::self_update::{self, RELEASES_PAGE, Release};
 use sightline_hlae::update::Version;
 
 use crate::files::AppCommand;
+use crate::map_import;
+use crate::markdown;
 use crate::menu::{Toasts, Windows};
 use crate::settings::UserSettingsFile;
 use crate::ui::{ERROR, PASS};
@@ -106,7 +109,7 @@ pub struct AppUpdate {
 
 impl AppUpdate {
     fn snapshot(&self) -> Shared {
-        self.shared.lock().map(|s| s.clone()).unwrap_or_default()
+        map_import::lock_tolerant(&self.shared).clone()
     }
 
     fn set_step(&self, step: Step) {
@@ -122,7 +125,18 @@ impl AppUpdate {
     }
 
     fn check(&self, manual: bool) {
-        if let Ok(mut s) = self.shared.lock() {
+        self.check_with(manual, self_update::fetch_latest);
+    }
+
+    /// `check`, with what fetches the latest release passed in (for tests).
+    /// The step always ends `Checked` or `Failed`, a panic included.
+    fn check_with(
+        &self,
+        manual: bool,
+        fetch: impl FnOnce() -> anyhow::Result<Release> + Send + 'static,
+    ) {
+        {
+            let mut s = map_import::lock_tolerant(&self.shared);
             if matches!(s.step, Step::Checking | Step::Downloading { .. }) {
                 return;
             }
@@ -131,19 +145,37 @@ impl AppUpdate {
             s.fresh = false;
         }
         let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            let step = match self_update::fetch_latest() {
-                Ok(r) => Step::Checked(Box::new(r)),
-                Err(e) => Step::Failed(format!("{e:#}")),
+        map_import::spawn_worker("update check", fetch, move |out| {
+            let step = match out {
+                Ok(Ok(r)) => Step::Checked(Box::new(r)),
+                Ok(Err(e)) => Step::Failed(format!("{e:#}")),
+                Err(e) => Step::Failed(e),
             };
-            if let Ok(mut s) = shared.lock() {
-                s.step = step;
-                s.fresh = true;
-            }
+            let mut s = map_import::lock_tolerant(&shared);
+            s.step = step;
+            s.fresh = true;
         });
     }
 
     fn download(&self, release: Release) {
+        self.download_with(release, self_update::download_and_verify);
+    }
+
+    /// `download`, with what downloads and checks the installer passed in
+    /// (for tests). The step always ends `Ready` or `Failed`, a panic
+    /// included.
+    fn download_with(
+        &self,
+        release: Release,
+        get: impl FnOnce(
+            &Release,
+            &Path,
+            self_update::Progress<'_>,
+            &AtomicBool,
+        ) -> anyhow::Result<PathBuf>
+        + Send
+        + 'static,
+    ) {
         self.cancel.store(false, Ordering::Relaxed);
         let release = Box::new(release);
         self.set_step(Step::Downloading {
@@ -152,33 +184,32 @@ impl AppUpdate {
             total: release.msi.size,
         });
         let shared = self.shared.clone();
+        let progress_to = self.shared.clone();
         let cancel = self.cancel.clone();
-        std::thread::spawn(move || {
+        let work = move || {
             let dir = self_update::download_dir(&release.version);
             let mut progress = |got, total| {
-                if let Ok(mut s) = shared.lock()
-                    && let Step::Downloading {
-                        got: g, total: t, ..
-                    } = &mut s.step
+                if let Step::Downloading {
+                    got: g, total: t, ..
+                } = &mut map_import::lock_tolerant(&progress_to).step
                 {
                     *g = got;
                     *t = total;
                 }
             };
-            let step =
-                match self_update::download_and_verify(&release, &dir, &mut progress, &cancel) {
-                    Ok(msi) => Step::Ready { release, msi },
-                    Err(e) => Step::Failed(format!("{e:#}")),
-                };
-            set_step(&shared, step);
+            match get(&release, &dir, &mut progress, &cancel) {
+                Ok(msi) => Step::Ready { release, msi },
+                Err(e) => Step::Failed(format!("{e:#}")),
+            }
+        };
+        map_import::spawn_worker("installer download", work, move |out| {
+            set_step(&shared, out.unwrap_or_else(Step::Failed));
         });
     }
 }
 
 fn set_step(shared: &Mutex<Shared>, step: Step) {
-    if let Ok(mut s) = shared.lock() {
-        s.step = step;
-    }
+    map_import::lock_tolerant(shared).step = step;
 }
 
 fn unix_now() -> u64 {
@@ -308,9 +339,7 @@ fn update_window(
     let state = upd.snapshot();
     // A check just finished: tell the user (or not), once.
     if state.fresh {
-        if let Ok(mut s) = upd.shared.lock() {
-            s.fresh = false;
-        }
+        map_import::lock_tolerant(&upd.shared).fresh = false;
         if let Step::Checked(release) = &state.step {
             let tell = worth_telling(
                 &current(),
@@ -414,9 +443,12 @@ fn step_ui(
             if !release.notes.is_empty() {
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
-                    .max_height(180.0)
+                    .max_height(260.0)
+                    .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.label(release.notes.as_str());
+                        // Room for the scroll bar, so it doesn't cover the text.
+                        ui.set_max_width(ui.available_width() - 12.0);
+                        markdown::show(ui, release.notes.as_str());
                     });
             }
             ui.hyperlink_to("What's new (the release on GitHub)", &release.page);
@@ -483,6 +515,76 @@ fn step_ui(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sightline_release() -> Release {
+        let asset = |name: &str| sightline_hlae::update::Asset {
+            name: name.into(),
+            size: 1,
+            sha256: None,
+            url: String::new(),
+        };
+        Release {
+            tag: "v9.9.9".into(),
+            version: v("9.9.9"),
+            published: String::new(),
+            page: String::new(),
+            notes: String::new(),
+            msi: asset("Sightline-9.9.9-x64.msi"),
+            sha_file: asset("Sightline-9.9.9-x64.msi.sha256"),
+        }
+    }
+
+    /// The state once no worker runs (waits up to 10 s).
+    fn settled(upd: &AppUpdate) -> Shared {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while upd.is_working() {
+            assert!(std::time::Instant::now() < until, "still working");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        upd.snapshot()
+    }
+
+    #[test]
+    fn an_update_worker_that_panics_ends_failed_never_working() {
+        let upd = AppUpdate::default();
+        upd.check_with(true, || panic!("boom"));
+        let s = settled(&upd);
+        assert!(
+            matches!(&s.step, Step::Failed(e) if e.contains("boom")),
+            "{:?}",
+            s.step
+        );
+        assert!(s.fresh, "the check's result is reported");
+
+        let upd = AppUpdate::default();
+        upd.download_with(sightline_release(), |_, _, progress, _| {
+            progress(1, 2);
+            panic!("boom")
+        });
+        let s = settled(&upd);
+        assert!(
+            matches!(&s.step, Step::Failed(e) if e.contains("boom")),
+            "{:?}",
+            s.step
+        );
+    }
+
+    #[test]
+    fn a_lock_poisoned_by_a_worker_still_shows_the_real_state() {
+        let upd = AppUpdate::default();
+        upd.set_step(Step::Failed("kept".into()));
+        let shared = upd.shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = shared.lock();
+            panic!("poison");
+        })
+        .join();
+        assert!(
+            matches!(&upd.snapshot().step, Step::Failed(e) if e == "kept"),
+            "{:?}",
+            upd.snapshot().step
+        );
+    }
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()

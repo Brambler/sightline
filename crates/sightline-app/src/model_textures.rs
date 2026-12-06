@@ -90,6 +90,8 @@ pub struct ModelTextures {
     job: Option<JoinHandle<Result<Read_>>>,
     started: Option<Instant>,
     by_part: HashMap<(String, u32), Handle<StandardMaterial>>,
+    /// Model files read of those to read, for the loading panel.
+    pub progress: Arc<crate::loading::Counter>,
 }
 
 impl ModelTextures {
@@ -134,9 +136,11 @@ fn start_reading(
     let pak = agents.pak.clone();
     let drawn = Arc::clone(agents);
     let formats = support.map_or(CompressedImageFormats::NONE, |s| s.0);
+    tex.progress = Arc::new(crate::loading::Counter::default());
+    let progress = Arc::clone(&tex.progress);
     let job = std::thread::Builder::new()
         .name("sightline-model-textures".into())
-        .spawn(move || read_textures(&glbs, &pak, &drawn, formats));
+        .spawn(move || read_textures(&glbs, &pak, &drawn, formats, &progress));
     match job {
         Ok(job) => {
             tex.job = Some(job);
@@ -242,6 +246,7 @@ fn read_textures(
     pak: &Path,
     agents: &AgentModels,
     formats: CompressedImageFormats,
+    progress: &crate::loading::Counter,
 ) -> Result<Read_> {
     let lib = Library::open(&[pak]).context("opening CS2's pak01_dir.vpk")?;
     let mut r = Resolver::new(&lib);
@@ -250,7 +255,9 @@ fn read_textures(
         parts: Vec::new(),
         primitives: 0,
     };
+    progress.set_total(glbs.len());
     for glb in glbs {
+        progress.tick();
         let json = match gltf_json(glb) {
             Ok(j) => j,
             Err(e) => {

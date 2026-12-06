@@ -18,6 +18,8 @@ mod app_update;
 mod bindings;
 mod camera;
 mod capture;
+mod collision;
+mod collision_export;
 mod config;
 mod demo;
 mod editor;
@@ -26,10 +28,12 @@ mod hlae_setup;
 mod hud_preview;
 mod key_gizmo;
 mod key_preview;
+mod loading;
 mod locomotion;
 mod map_import;
 mod map_mesh;
 mod map_textures;
+mod markdown;
 mod menu;
 mod model_textures;
 mod onboarding;
@@ -49,6 +53,7 @@ mod start_screen;
 mod theme;
 mod timeline;
 mod ui;
+mod wall_check;
 mod widgets;
 mod window_icon;
 
@@ -116,6 +121,9 @@ fn main() -> ExitCode {
         && !cfg.render
         && user.settings.startup_animation
         && !user.settings.reduce_motion;
+
+    // No loading panel and no missing-map prompt in a screenshot or a headless render.
+    let quiet = loading::quiet(screenshot.is_some(), cfg.render, cfg.render_all);
 
     // `--tour` holds the getting-started tour on one step (never in a render).
     let tour = args.tour.filter(|_| !cfg.render);
@@ -185,6 +193,7 @@ fn main() -> ExitCode {
             settings_window::SettingsWindowPlugin,
         ))
         .add_plugins((
+            loading::LoadingPlugin { quiet },
             map_textures::MapTexturesPlugin,
             model_textures::ModelTexturesPlugin,
             player_models::PlayerModelsPlugin,
@@ -201,6 +210,10 @@ fn main() -> ExitCode {
             },
             app_update::AppUpdatePlugin {
                 enabled: screenshot.is_none() && !render,
+            },
+            collision_export::CollisionExportPlugin,
+            wall_check::WallCheckPlugin {
+                quiet: screenshot.is_some() || render,
             },
         ));
     if let Some(path) = screenshot {

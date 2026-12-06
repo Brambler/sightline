@@ -374,24 +374,56 @@ impl Sequence {
 }
 
 /// Bytes free on the volume that holds `dir`, from `volumes` (mount point,
-/// free bytes). The longest mount point that `dir` starts with wins;
-/// Windows paths compare without regard to case.
+/// free bytes). The longest mount point that holds `dir` wins, matched on
+/// whole folder names (`C:\Mnt\d` doesn't hold `C:\Mnt\data`); Windows
+/// paths compare without regard to case. Give it a resolved path
+/// ([`volume_dir`]), or a junction is judged by the drive it sits on.
 pub fn free_space_for(dir: &Path, volumes: &[(PathBuf, u64)]) -> Option<u64> {
-    let dir = dir
-        .to_string_lossy()
-        .to_ascii_lowercase()
-        .replace('/', "\\");
+    let norm = |p: &Path| {
+        p.to_string_lossy()
+            .to_ascii_lowercase()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_string()
+    };
+    let dir = norm(dir);
     volumes
         .iter()
-        .filter(|(mount, _)| {
-            let m = mount
-                .to_string_lossy()
-                .to_ascii_lowercase()
-                .replace('/', "\\");
-            !m.is_empty() && dir.starts_with(&m)
+        .filter_map(|(mount, free)| {
+            let m = norm(mount);
+            let holds = !m.is_empty()
+                && dir
+                    .strip_prefix(&m)
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'));
+            holds.then_some((m.len(), *free))
         })
-        .max_by_key(|(mount, _)| mount.as_os_str().len())
-        .map(|&(_, free)| free)
+        .max_by_key(|&(len, _)| len)
+        .map(|(_, free)| free)
+}
+
+/// `path` without Windows' `\\?\` prefix (`\\?\UNC\host\share` becomes
+/// `\\host\share`), which `std::fs::canonicalize` adds and the volume list
+/// (`sysinfo`'s mount points) never has.
+pub fn strip_verbatim(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{rest}"))
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The real folder that holds `dir` (or its nearest parent that exists),
+/// with junctions and links followed, so a folder on C: that points to D: is
+/// judged by D:'s free space. `None` when it can't be resolved; the disk rule
+/// then refuses, with that reason.
+pub fn volume_dir(dir: &Path) -> Option<PathBuf> {
+    let near = existing_ancestor(dir)?;
+    std::fs::canonicalize(&near)
+        .ok()
+        .map(|p| strip_verbatim(&p))
 }
 
 /// `dir`, or its nearest parent that exists (render folders are made only
@@ -644,5 +676,71 @@ mod tests {
         );
         assert_eq!(free_space_for(Path::new("D:/renders"), &vols), Some(20));
         assert_eq!(free_space_for(Path::new("E:\\x"), &vols), None);
+    }
+
+    #[test]
+    fn a_mount_point_matches_whole_folder_names_only() {
+        let vols = vec![
+            (PathBuf::from("C:\\"), 10),
+            (PathBuf::from("C:\\Mnt\\d"), 30),
+            (PathBuf::from("C:\\Mnt\\e\\"), 40),
+        ];
+        // `C:\Mnt\data` is on C:, not on the volume mounted at `C:\Mnt\d`.
+        assert_eq!(free_space_for(Path::new("c:\\mnt\\data"), &vols), Some(10));
+        assert_eq!(free_space_for(Path::new("C:\\MNT\\D"), &vols), Some(30));
+        assert_eq!(
+            free_space_for(Path::new("C:\\Mnt\\d\\maps"), &vols),
+            Some(30)
+        );
+        assert_eq!(free_space_for(Path::new("C:\\Mnt\\e"), &vols), Some(40));
+        assert_eq!(free_space_for(Path::new("C:\\Mnt\\ex"), &vols), Some(10));
+        assert_eq!(free_space_for(Path::new("C:"), &vols), Some(10));
+    }
+
+    #[test]
+    fn a_resolved_path_finds_its_volume() {
+        // `canonicalize` gives `\\?\` paths; the volume list has none.
+        assert_eq!(
+            strip_verbatim(Path::new("\\\\?\\D:\\Sightline\\maps")),
+            PathBuf::from("D:\\Sightline\\maps")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new("\\\\?\\UNC\\host\\share\\maps")),
+            PathBuf::from("\\\\host\\share\\maps")
+        );
+        assert_eq!(
+            strip_verbatim(Path::new("D:\\maps")),
+            PathBuf::from("D:\\maps")
+        );
+        // A folder on C: that is a junction to D: resolves to D:, and is
+        // judged by D:'s free space.
+        let vols = vec![(PathBuf::from("C:\\"), 100), (PathBuf::from("D:\\"), 1)];
+        let resolved = strip_verbatim(Path::new("\\\\?\\D:\\real\\maps"));
+        assert_eq!(free_space_for(&resolved, &vols), Some(1));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_is_judged_by_the_folder_it_points_to() {
+        let root = std::env::temp_dir().join(format!("sightline-junction-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let real = root.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        let made = crate::launch::quiet("cmd")
+            .arg("/C")
+            .arg("mklink")
+            .arg("/J")
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        let got = volume_dir(&link.join("not-yet"));
+        let want = strip_verbatim(&fs::canonicalize(&real).unwrap());
+        // Remove the junction itself first, never what it points to.
+        fs::remove_dir(&link).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+        assert_eq!(got, Some(want));
     }
 }

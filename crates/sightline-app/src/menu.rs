@@ -70,6 +70,8 @@ pub struct Windows {
     pub open_chip: Option<Chip>,
     /// A LUT picked in a dialog, for the Look card with this id.
     pub picked_lut: Option<(String, std::path::PathBuf)>,
+    /// A map `.glb` picked in a dialog, for the demo map with this name.
+    pub picked_map: Option<(String, std::path::PathBuf)>,
     /// Start the getting-started tour on the next frame (`onboarding`).
     pub start_tour: bool,
     /// The Sightline update window (`app_update`).
@@ -99,6 +101,7 @@ impl Default for Windows {
             workspace: Workspace::Edit,
             open_chip: None,
             picked_lut: None,
+            picked_map: None,
             start_tour: false,
             update: false,
             check_update: false,
@@ -406,18 +409,72 @@ fn edit_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
     ) {
         invoke(Action::AddKeyframe);
     }
+    let n = ed.sel.count();
     if item(
         ui,
-        ed.sel.key.is_some(),
-        "Delete key",
+        n > 0,
+        &if n > 1 {
+            format!("Delete {n} keys")
+        } else {
+            "Delete key".to_owned()
+        },
         b.chords_label(Action::DeleteKeyframe),
     ) {
         invoke(Action::DeleteKeyframe);
+    }
+    if item(
+        ui,
+        ed.sel.active(&ed.doc).is_some_and(|p| !p.keys().is_empty()),
+        "Select all keys",
+        b.chords_label(Action::SelectAll),
+    ) {
+        invoke(Action::SelectAll);
+    }
+    if item(
+        ui,
+        n > 0,
+        "Clear key selection",
+        b.chords_label(Action::ClearSelection),
+    ) {
+        invoke(Action::ClearSelection);
+    }
+    ui.separator();
+    if item(
+        ui,
+        n > 0 && ed.sel.shot.is_none(),
+        &if n > 1 {
+            format!("Copy {n} keys")
+        } else {
+            "Copy key".to_owned()
+        },
+        b.chords_label(Action::Copy),
+    ) {
+        invoke(Action::Copy);
+    }
+    if item(
+        ui,
+        m.tl.is_some() && !ed.clip.is_empty(),
+        &if ed.clip.len() > 1 {
+            format!("Paste {} keys at playhead", ed.clip.len())
+        } else {
+            "Paste key at playhead".to_owned()
+        },
+        b.chords_label(Action::Paste),
+    ) {
+        invoke(Action::Paste);
     }
     ui.separator();
     if ui.button("New camera path").clicked() {
         editor::new_path(&mut ed.doc, &mut ed.sel);
         m.shell.windows.open_inspector();
+    }
+    if item(
+        ui,
+        ed.sel.active(&ed.doc).is_some(),
+        "Duplicate camera path",
+        b.chords_label(Action::DuplicatePath),
+    ) {
+        invoke(Action::DuplicatePath);
     }
     if ui
         .add_enabled(
@@ -764,6 +821,86 @@ pub fn unsaved_prompt(ctx: &egui::Context, shell: &mut Shell, project: &ProjectS
     }
     if let Some(a) = answer {
         shell.commands.write(AppCommand::Answer(a));
+    }
+}
+
+/// "Replace those keys?" after a paste onto ticks that already hold keys.
+/// From the second Replace it also offers "Always replace", which sets
+/// `always_replace_paste` (Settings > Interface turns it back off).
+pub fn paste_prompt(
+    ctx: &egui::Context,
+    ed: &mut Editor,
+    user: &mut crate::settings::UserSettingsFile,
+    tl: Option<&Timeline>,
+    bindings: &Bindings,
+) {
+    let Some(pending) = ed.clip.pending.clone() else {
+        return;
+    };
+    // The document changed under the question (New, Open, a drop, a new demo,
+    // an edit): don't ask about keys that are no longer there.
+    if !editor::pending_valid(&pending, &ed.doc, &ed.sel) {
+        ed.clip.pending = None;
+        ed.project
+            .info("Paste cancelled: the path changed while it was waiting.");
+        return;
+    }
+    let always_id = Id::new("paste-always");
+    let mut always = ctx.data(|d| d.get_temp::<bool>(always_id)).unwrap_or(false);
+    let offer = ed.clip.replaced >= 1;
+    let mut replace = false;
+    let mut cancel = false;
+    let modal = egui::Modal::new(Id::new("paste-conflict")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.heading("Replace those keys?");
+        let n = pending.taken;
+        ui.label(format!(
+            "{n} key{} of this path already {} on the ticks you are pasting onto (from tick {}). Replacing {} can be undone.",
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "sits" } else { "sit" },
+            pending.tick,
+            if n == 1 { "it" } else { "them" },
+        ));
+        if offer {
+            ui.add_space(4.0);
+            ui.checkbox(&mut always, "Always replace, without asking")
+                .on_hover_text("Settings > Interface turns the question back on.");
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            replace = theme::primary_button(ui, "Replace those keys").clicked();
+            cancel = ui.button("Cancel").clicked();
+        });
+    });
+    cancel |= modal.should_close() && !replace;
+    ctx.data_mut(|d| d.insert_temp(always_id, always));
+    if replace {
+        if always && offer {
+            user.settings.always_replace_paste = true;
+            if let Err(e) = user.save() {
+                user.notice = Some(Notice::Error(format!("{e:#}")));
+            }
+        }
+        ed.clip.replaced += 1;
+        let range = tl.and_then(Timeline::tick_range);
+        let map = tl.map(|t| t.info.map_name.as_str());
+        editor::paste_clipboard(
+            &mut ed.doc,
+            &mut ed.sel,
+            &mut ed.clip,
+            &mut ed.project,
+            pending.tick,
+            range,
+            true,
+            false,
+            map,
+            &bindings.chords_label(Action::Undo),
+        );
+    } else if cancel {
+        ed.clip.pending = None;
+    }
+    if replace || cancel {
+        ctx.data_mut(|d| d.insert_temp(always_id, false));
     }
 }
 

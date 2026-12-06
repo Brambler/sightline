@@ -11,7 +11,9 @@
 //! - [`grade`]: the colour grade FFmpeg puts on a take after recording.
 //! - [`visuals`]: what a render shows besides the scene (HUD, kill feed, ...).
 //! - [`coords`]: every Source <-> world conversion, with the explanation.
+//! - [`bvh`], [`wall`], [`wall_fix`]: the wall check and its fixes (research §26).
 
+pub mod bvh;
 pub mod coords;
 pub mod crosshair;
 pub mod grade;
@@ -21,6 +23,8 @@ pub mod pov;
 pub mod quat;
 pub mod time;
 pub mod visuals;
+pub mod wall;
+pub mod wall_fix;
 
 pub use crosshair::Crosshair;
 pub use grade::ColourGrade;

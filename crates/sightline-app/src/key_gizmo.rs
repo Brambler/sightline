@@ -9,7 +9,9 @@
 //!
 //! The gizmo is drawn and picked in world space and screen space; positions
 //! and turn axes go back to Source only through `sightline_core::coords`.
-//! A drag is one undo step (`editor::settle_history`). While the gizmo holds
+//! With several keys selected, the arrows move every selected key by the
+//! same Source-space step (the rings turn only the active key). A drag is
+//! one undo step (`editor::settle_history`). While the gizmo holds
 //! the mouse, `editor::pick_and_drag` leaves it alone.
 
 use bevy::prelude::*;
@@ -18,7 +20,7 @@ use bevy_egui::input::EguiWantsInput;
 use sightline_core::{CameraKey, Quaternion, coords};
 
 use crate::camera::{PathView, ViewportCamera, ViewportRect};
-use crate::editor::{Selection, ray_plane};
+use crate::editor::{Selection, key_tick, move_keys_by, ray_plane};
 use crate::project::Document;
 use crate::scene::world_pos;
 
@@ -99,6 +101,9 @@ pub struct KeyGizmo {
     pub mode: GizmoMode,
     grab: Option<Grab>,
     hover: Option<Handle>,
+    /// With several keys selected, an arrow drag moves them all: the other
+    /// selected keys' ticks and Source positions when the drag began.
+    group: Vec<(i64, [f64; 3])>,
 }
 
 impl KeyGizmo {
@@ -299,6 +304,15 @@ pub fn key_gizmo(
         };
         if new != key {
             doc.paths[g.path].replace(g.key, new);
+            if matches!(g.handle, Handle::Move(_)) {
+                // The same Source-space step for every other selected key.
+                let step = [
+                    new.pos[0] - g.start.pos[0],
+                    new.pos[1] - g.start.pos[1],
+                    new.pos[2] - g.start.pos[2],
+                ];
+                move_keys_by(&mut doc.paths[g.path], &state.group, step);
+            }
         }
         draw(&mut gizmos, gt, &new, Some(g.handle), state.mode);
         return;
@@ -367,6 +381,20 @@ pub fn key_gizmo(
                 .filter(|v| v.length_squared() > 0.0),
         };
         if let Some(from) = from {
+            state.group.clear();
+            if matches!(handle, Handle::Move(_))
+                && let Some(path) = doc.paths.get(sel.path)
+            {
+                let own = key_tick(&key);
+                state.group = path
+                    .keys()
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, k)| *i != ki && sel.is_selected(*i, k))
+                    .map(|(_, k)| (key_tick(k), k.pos))
+                    .filter(|(t, _)| *t != own)
+                    .collect();
+            }
             state.grab = Some(Grab {
                 handle,
                 path: sel.path,

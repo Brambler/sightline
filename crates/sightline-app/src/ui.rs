@@ -5,6 +5,8 @@
 //! opened and saved through `files::AppCommand` (menus, shortcuts, the start
 //! screen and drag-and-drop), never by typed paths.
 
+mod highlights;
+
 use std::path::PathBuf;
 
 use bevy::ecs::system::SystemParam;
@@ -75,6 +77,8 @@ struct UiState {
     poses: Vec<PlayerPose>,
     timeline: crate::timeline::TimelineView,
     left: LeftTab,
+    /// The Highlights tab's moments and filters.
+    highlights: highlights::HighlightsTab,
     /// The past render whose report window is open (by when it ended).
     report: Option<std::time::Instant>,
     /// The newest past render already seen, so a new one opens its report.
@@ -98,6 +102,8 @@ pub struct Editor<'w> {
     pub preview: Res<'w, PathPreview>,
     pub hover: Res<'w, crate::editor::CurveHover>,
     pub key_preview: ResMut<'w, crate::key_preview::KeyPreview>,
+    pub clip: ResMut<'w, crate::editor::Clipboard>,
+    pub wall: ResMut<'w, crate::wall_check::WallCheck>,
 }
 
 /// The Render tab's resources.
@@ -112,6 +118,8 @@ pub struct Recording<'w> {
     pub ask: ResMut<'w, RenderAsk>,
     /// The game's skies, for the World card.
     pub skies: Res<'w, SkyList>,
+    /// The loading panel and the missing-map prompt.
+    pub loading: crate::loading::LoadingParams<'w>,
 }
 
 impl Recording<'_> {
@@ -288,6 +296,9 @@ fn ui(
     }
     let state = &mut *state;
     let tl = demo.as_ref().map(|d| d.0.as_ref());
+    if demo.as_ref().is_some_and(|d| d.is_changed()) {
+        state.highlights.clear();
+    }
     if let Some(tl) = tl {
         tl.players_at(playback.tick, &mut state.poses);
     } else {
@@ -295,6 +306,21 @@ fn ui(
     }
     let ed = &mut ed;
     crate::menu::take_notice(&mut ed.project, &mut shell.toasts);
+    let loading_steps = {
+        let src = crate::loading::Sources {
+            status: &status,
+            map: &map,
+            cfg: &cfg.0,
+            tl,
+            textures: &textures,
+            models: &models,
+            model_tex: &rec.loading.model_textures,
+            tour_step: rec.loading.tour.step,
+            textures_on: scene_view.textures,
+            missing_map: rec.user.settings.missing_map,
+        };
+        crate::loading::compute(&src, &import, &mut rec.loading.state)
+    };
 
     let mut root = egui::Ui::new(
         ctx.clone(),
@@ -346,6 +372,7 @@ fn ui(
                 &scan,
                 &mut shell.windows,
             );
+            crate::loading::chip(ui, &loading_steps, &mut rec.loading.state);
             crate::menu::status_bar(
                 ui,
                 tl,
@@ -408,7 +435,7 @@ fn ui(
                     ui,
                     tl,
                     &state.poses,
-                    &mut state.left,
+                    (&mut state.left, &mut state.highlights),
                     &mut playback,
                     &mut cam,
                     &bindings,
@@ -501,9 +528,34 @@ fn ui(
             &mut shell.commands,
         );
     }
+    {
+        let src = crate::loading::Sources {
+            status: &status,
+            map: &map,
+            cfg: &cfg.0,
+            tl,
+            textures: &textures,
+            models: &models,
+            model_tex: &rec.loading.model_textures,
+            tour_step: rec.loading.tour.step,
+            textures_on: scene_view.textures,
+            missing_map: rec.user.settings.missing_map,
+        };
+        crate::loading::show(
+            &ctx,
+            rest,
+            &loading_steps,
+            &src,
+            &mut rec.loading.state,
+            &mut import,
+            &mut rec.user,
+            &mut shell,
+        );
+    }
     crate::menu::drop_hint(&ctx, &shell.hover, ctx.viewport_rect());
     crate::menu::show_toasts(&ctx, &mut shell.toasts, rest);
     crate::menu::unsaved_prompt(&ctx, &mut shell, &ed.project);
+    crate::menu::paste_prompt(&ctx, ed, &mut rec.user, tl, &bindings);
     render_prompt(&ctx, ed, &mut rec);
     report_window(
         &ctx,
@@ -773,8 +825,8 @@ pub(crate) fn transport(
             if let Some((i, t)) = go {
                 playback.playing = false;
                 playback.tick = Tick::new(t.0.clamp(lo.0, hi.0));
-                ed.sel.key = Some(i);
-                ed.sel.shot = None;
+                let path = ed.sel.path;
+                ed.sel.select_only(path, i);
             }
             ui.separator();
             let round = round_at(&tl.rounds, playback.tick.0)
@@ -1066,6 +1118,8 @@ enum LeftTab {
     Shots,
     /// The demo: rounds, the round's kills, players.
     Match,
+    /// Moments worth filming, found from the kills.
+    Highlights,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1073,7 +1127,7 @@ fn outliner(
     ui: &mut egui::Ui,
     tl: Option<&Timeline>,
     poses: &[PlayerPose],
-    tab: &mut LeftTab,
+    (tab, found): (&mut LeftTab, &mut highlights::HighlightsTab),
     playback: &mut Playback,
     cam: &mut FlyCam,
     bindings: &Bindings,
@@ -1090,6 +1144,11 @@ fn outliner(
                 "Match",
                 "Rounds, this round's kills and the players",
             ),
+            (
+                LeftTab::Highlights,
+                "Highlights",
+                "Aces, clutches and other moments worth filming",
+            ),
         ],
     );
     ui.add_space(2.0);
@@ -1101,6 +1160,10 @@ fn outliner(
             (LeftTab::Match, Some(tl)) => match_tab(ui, tl, poses, playback, cam, ed),
             (LeftTab::Match, None) => {
                 ui.weak("Open a demo to see its rounds, kills and players.");
+            }
+            (LeftTab::Highlights, Some(tl)) => highlights::tab(ui, tl, playback, ed, found),
+            (LeftTab::Highlights, None) => {
+                ui.weak("Open a demo to find its highlights.");
             }
         });
 }
@@ -1213,6 +1276,7 @@ fn shots_tab(
         ));
     }
     let mut pick = None;
+    let mut duplicate = None;
     for (i, p) in ed.doc.paths.iter().enumerate() {
         let keys = p.keys();
         let len = match (keys.first(), keys.last()) {
@@ -1227,9 +1291,26 @@ fn shots_tab(
             runs(ui, &[(&p.name, text)]),
             &path_detail(keys.len(), len),
         );
-        if r.on_hover_text("Make this the active path").clicked() {
+        let r = r.on_hover_text("Make this the active path");
+        if r.clicked() {
             pick = Some(i);
         }
+        r.context_menu(|ui| {
+            if ui
+                .button(format!(
+                    "Duplicate path  ({})",
+                    bindings.chords_label(Action::DuplicatePath)
+                ))
+                .on_hover_text("Copy the path with its keys, smoothing, hold and visuals")
+                .clicked()
+            {
+                duplicate = Some(i);
+                ui.close();
+            }
+        });
+    }
+    if let Some(i) = duplicate {
+        editor::duplicate_path(&mut ed.doc, &mut ed.sel, i);
     }
     if let Some(i) = pick
         && (i != ed.sel.path || ed.sel.shot.is_some())
@@ -1734,7 +1815,8 @@ fn properties(
             shot_card(ui, rate, tl, playback, ed, &presets);
         } else {
             key_card(ui, rate, tl.is_some(), cam, playback, bindings, invoke, ed);
-            path_card(ui, rate, bindings, invoke, ed, &presets);
+            let range = tl.and_then(Timeline::tick_range);
+            path_card(ui, rate, range, bindings, invoke, ed, &presets);
         }
     });
 }
@@ -1748,6 +1830,7 @@ fn breadcrumb(doc: &Document, sel: &Selection) -> Option<String> {
     let path = sel.active(doc)?;
     let n = path.keys().len();
     Some(match sel.key.filter(|&k| k < n) {
+        Some(_) if sel.count() > 1 => format!("{} › {} keys", path.name, sel.count()),
         Some(k) => format!("{} › Key {} of {n}", path.name, k + 1),
         None => path.name.clone(),
     })
@@ -1794,6 +1877,11 @@ fn key_card(
     );
     widgets::card(ui, "key", &title, None, selected.is_some(), true, |ui| {
         if selected.is_some() {
+            let more = ed.sel.more();
+            if more > 0 {
+                ui.weak(format!("+{more} more selected"))
+                    .on_hover_text("These fields change the active key only.");
+            }
             key_inspector(ui, rate, cam, playback, bindings, ed);
             return;
         }
@@ -1922,7 +2010,12 @@ fn shot_inspector(
                 }
                 match &mut new.fps {
                     Some(fps) => {
-                        ui.add(egui::DragValue::new(fps).range(1.0..=1000.0).suffix(" fps"));
+                        ui.add(
+                            egui::DragValue::new(fps)
+                                .range(1.0..=1000.0)
+                                .clamp_existing_to_range(false)
+                                .suffix(" fps"),
+                        );
                     }
                     None => {
                         ui.weak(format!("Project ({} fps)", ed.doc.render.fps));
@@ -1947,7 +2040,12 @@ fn shot_inspector(
                 }
                 match &mut new.fov {
                     Some(fov) => {
-                        ui.add(egui::DragValue::new(fov).range(1.0..=179.0).suffix("°"));
+                        ui.add(
+                            egui::DragValue::new(fov)
+                                .range(1.0..=179.0)
+                                .clamp_existing_to_range(false)
+                                .suffix("°"),
+                        );
                     }
                     None if shot.is_follow() => {
                         ui.weak("90°");
@@ -2130,6 +2228,7 @@ fn follow_rows(ui: &mut egui::Ui, f: &mut FollowCamera) {
         ui.add(
             egui::DragValue::new(v)
                 .range(-max..=max)
+                .clamp_existing_to_range(false)
                 .speed(0.5)
                 .suffix(" u"),
         )
@@ -2178,6 +2277,7 @@ fn follow_rows(ui: &mut egui::Ui, f: &mut FollowCamera) {
         ui.add(
             egui::DragValue::new(v)
                 .range(-180.0..=180.0)
+                .clamp_existing_to_range(false)
                 .speed(0.5)
                 .suffix("°"),
         )
@@ -2188,9 +2288,14 @@ fn follow_rows(ui: &mut egui::Ui, f: &mut FollowCamera) {
         ui.label("Up and down");
         let mut pct = f.follow_pitch * 100.0;
         if ui
-            .add(egui::Slider::new(&mut pct, 0.0..=100.0).suffix("%"))
+            .add(
+                egui::Slider::new(&mut pct, 0.0..=100.0)
+                    .clamping(egui::SliderClamping::Edits)
+                    .suffix("%"),
+            )
             .on_hover_text(
-                "How much the camera looks up and down with the player.                  100% follows their aim; 0% keeps the horizon level.",
+                "How much the camera looks up and down with the player. \
+                 100% follows their aim; 0% keeps the horizon level.",
             )
             .changed()
         {
@@ -2203,6 +2308,7 @@ fn follow_rows(ui: &mut egui::Ui, f: &mut FollowCamera) {
     ui.add(
         egui::DragValue::new(&mut f.smoothing)
             .range(0.0..=sightline_core::pov::MAX_SMOOTHING)
+            .clamp_existing_to_range(false)
             .speed(0.01)
             .suffix(" s"),
     )
@@ -2216,6 +2322,7 @@ fn follow_rows(ui: &mut egui::Ui, f: &mut FollowCamera) {
 fn path_card(
     ui: &mut egui::Ui,
     rate: TickRate,
+    range: Option<(Tick, Tick)>,
     bindings: &Bindings,
     invoke: &mut MessageWriter<Invoke>,
     ed: &mut Editor,
@@ -2235,7 +2342,11 @@ fn path_card(
             return;
         }
         path_inspector(ui, rate, bindings, invoke, ed);
+        length_row(ui, rate, range, ed);
         let i = ed.sel.path;
+        if let Some(path) = ed.doc.paths.get(i) {
+            crate::wall_check::path_section(ui, &mut ed.wall, i, path, rate);
+        }
         let doc = &mut *ed.doc;
         if let Some(path) = doc.paths.get_mut(i) {
             ui.add_space(4.0);
@@ -2459,7 +2570,7 @@ fn map_chip(map: &MapStatus, tl: Option<&Timeline>) -> (String, widgets::Dot) {
         MapStatus::Loading { .. } => (format!("{name} · loading"), Dot::Busy),
         MapStatus::Loaded { .. } => (name.to_owned(), Dot::Ok),
         MapStatus::NotFound { .. } | MapStatus::NotConfigured => {
-            (format!("{name} · grid"), Dot::Warn)
+            (format!("{name} · no map"), Dot::Warn)
         }
         MapStatus::Failed { .. } => (format!("{name} · failed"), Dot::Error),
     }
@@ -2591,13 +2702,18 @@ fn free_camera(ui: &mut egui::Ui, cam: &mut FlyCam) {
     ui.monospace(format!("pitch {:>6.1}  yaw {:>6.1}", cam.pitch, cam.yaw));
     ui.horizontal(|ui| {
         ui.label("FOV");
-        ui.add(egui::DragValue::new(&mut cam.fov).range(10.0..=150.0));
+        ui.add(
+            egui::DragValue::new(&mut cam.fov)
+                .range(10.0..=150.0)
+                .clamp_existing_to_range(false),
+        );
     });
     ui.horizontal(|ui| {
         ui.label("Speed");
         ui.add(
             egui::DragValue::new(&mut cam.speed)
                 .range(MIN_SPEED..=MAX_SPEED)
+                .clamp_existing_to_range(false)
                 .suffix(" u/s"),
         );
     });
@@ -2618,12 +2734,15 @@ pub enum Fix {
     /// Select this path and put the playhead on its first key; the drawer
     /// stays open.
     ShowPath(usize),
+    /// Select this path and put the playhead on where the wall check found it
+    /// goes through a wall.
+    ShowWall(usize),
 }
 
 impl Fix {
     pub fn label(self) -> &'static str {
         match self {
-            Self::ShowPath(_) => "Show me",
+            Self::ShowPath(_) | Self::ShowWall(_) => "Show me",
             Self::OpenDemo => "Open demo",
             Self::ChooseFolder => "Choose",
             Self::SetUpHlae | Self::Paths => "Fix",
@@ -2979,7 +3098,7 @@ pub fn progress_steps(
         "Prepare the render folder".to_owned(),
         "Start CS2 through HLAE".to_owned(),
         format!("Record{record}"),
-        "Wait for CS2 to close, put back its settings".to_owned(),
+        "Wait for CS2 to close".to_owned(),
     ];
     if after || make.is_some() {
         let of = make.map(|(_, of)| of).unwrap_or_default();
@@ -3434,7 +3553,7 @@ fn render_panel(
     let in_scope: Vec<CameraPath> = scope.iter().map(|&i| ed.doc.paths[i].clone()).collect();
     let estimate = scope_estimate(&ed.doc.render, rate, &in_scope, &shots);
     let seconds = queue_seconds(rate, &in_scope, &shots);
-    let items = render_checklist(&CheckInput {
+    let mut items = render_checklist(&CheckInput {
         rate,
         demo_ready,
         patch_warning,
@@ -3452,6 +3571,12 @@ fn render_panel(
         visuals: &ed.doc.render.visuals.settings,
         lut_exists: crate::files::is_file_cached,
     });
+    items.extend(crate::wall_check::checklist(
+        &ed.wall,
+        &ed.doc.paths,
+        &scope,
+        rate,
+    ));
 
     egui::Panel::bottom("render-footer")
         .resizable(false)
@@ -3624,6 +3749,18 @@ fn render_footer(
             if let Some(k) = ed.doc.paths.get(i).and_then(|p| p.keys().first()) {
                 playback.playing = false;
                 playback.tick = k.tick;
+            }
+        }
+        Some(Fix::ShowWall(i)) => {
+            *ed.sel = Selection::path_key(i, None);
+            let at = ed.doc.paths.get(i).and_then(|p| {
+                ed.wall
+                    .show_tick(i, p)
+                    .or_else(|| p.keys().first().map(|k| k.tick))
+            });
+            if let Some(t) = at {
+                playback.playing = false;
+                playback.tick = t;
             }
         }
         None => {}
@@ -3837,9 +3974,17 @@ fn output_options(
             }
             ui.label("Size");
             ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut r.width).range(MIN_WIDTH..=MAX_WIDTH));
+                ui.add(
+                    egui::DragValue::new(&mut r.width)
+                        .range(MIN_WIDTH..=MAX_WIDTH)
+                        .clamp_existing_to_range(false),
+                );
                 ui.label("x");
-                ui.add(egui::DragValue::new(&mut r.height).range(MIN_HEIGHT..=MAX_HEIGHT));
+                ui.add(
+                    egui::DragValue::new(&mut r.height)
+                        .range(MIN_HEIGHT..=MAX_HEIGHT)
+                        .clamp_existing_to_range(false),
+                );
             })
             .response
             .on_hover_text(
@@ -3851,6 +3996,7 @@ fn output_options(
             ui.add(
                 egui::DragValue::new(&mut r.fps)
                     .range(1.0..=1000.0)
+                    .clamp_existing_to_range(false)
                     .suffix(" fps"),
             );
             ui.end_row();
@@ -3927,6 +4073,7 @@ fn advanced_settings(ui: &mut egui::Ui, user: &mut UserSettingsFile, r: &mut Ren
         ui.add(
             egui::DragValue::new(&mut r.preroll_ticks)
                 .range(0..=6400)
+                .clamp_existing_to_range(false)
                 .suffix(" ticks"),
         )
         .on_hover_text("Demo ticks played before the first key, so the game has settled");
@@ -4347,6 +4494,7 @@ fn sky_options(ui: &mut egui::Ui, s: &mut VisualSettings, id: &str) {
             ui.label("Brightness");
             ui.add(
                 egui::Slider::new(&mut s.sky_brightness, 0.0..=1.0)
+                    .clamping(egui::SliderClamping::Edits)
                     .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
                     .custom_parser(|t| {
                         t.trim()
@@ -4399,6 +4547,7 @@ fn exposure_options(ui: &mut egui::Ui, s: &mut VisualSettings, id: &str, note: &
             ui.push_id(("sightline-exposure", id), |ui| {
                 ui.add(
                     egui::Slider::new(e, EXPOSURE_RANGE)
+                        .clamping(egui::SliderClamping::Edits)
                         .logarithmic(true)
                         .max_decimals(2),
                 )
@@ -4495,6 +4644,7 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
                             ui.add(
                                 egui::DragValue::new(t)
                                     .range(0.5..=60.0)
+                                    .clamp_existing_to_range(false)
                                     .speed(0.1)
                                     .suffix(" s"),
                             );
@@ -4540,7 +4690,10 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
                                 {
                                     ui.label(*axis);
                                     ui.add(
-                                        egui::DragValue::new(value).range(-10.0..=10.0).speed(0.05),
+                                        egui::DragValue::new(value)
+                                            .range(-10.0..=10.0)
+                                            .clamp_existing_to_range(false)
+                                            .speed(0.05),
                                     );
                                 }
                             });
@@ -4549,6 +4702,7 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
                                 ui.add(
                                     egui::DragValue::new(&mut vm.fov)
                                         .range(1.0..=MAX_VIEWMODEL_FOV)
+                                        .clamp_existing_to_range(false)
                                         .suffix("°"),
                                 );
                                 ui.label("Hand");
@@ -4670,6 +4824,7 @@ fn grade_options(ui: &mut egui::Ui, g: &mut ColourGrade, id: &str) {
                     ui.label("Brightness");
                     ui.add(
                         egui::Slider::new(&mut g.brightness, BRIGHTNESS_RANGE)
+                            .clamping(egui::SliderClamping::Edits)
                             .step_by(0.01)
                             .fixed_decimals(2),
                     )
@@ -4678,6 +4833,7 @@ fn grade_options(ui: &mut egui::Ui, g: &mut ColourGrade, id: &str) {
                     ui.label("Contrast");
                     ui.add(
                         egui::Slider::new(&mut g.contrast, CONTRAST_RANGE)
+                            .clamping(egui::SliderClamping::Edits)
                             .step_by(0.01)
                             .fixed_decimals(2),
                     )
@@ -4686,6 +4842,7 @@ fn grade_options(ui: &mut egui::Ui, g: &mut ColourGrade, id: &str) {
                     ui.label("Saturation");
                     ui.add(
                         egui::Slider::new(&mut g.saturation, SATURATION_RANGE)
+                            .clamping(egui::SliderClamping::Edits)
                             .step_by(0.01)
                             .fixed_decimals(2),
                     )
@@ -4899,6 +5056,7 @@ fn crosshair_builder(ui: &mut egui::Ui, c: &mut Crosshair, id: &str) {
                 ui.add(
                     egui::DragValue::new(&mut c.length)
                         .range(0..=255)
+                        .clamp_existing_to_range(false)
                         .speed(0.2),
                 );
                 ui.end_row();
@@ -4906,6 +5064,7 @@ fn crosshair_builder(ui: &mut egui::Ui, c: &mut Crosshair, id: &str) {
                 ui.add(
                     egui::DragValue::new(&mut c.gap)
                         .range(*GAP_RANGE.start()..=*GAP_RANGE.end())
+                        .clamp_existing_to_range(false)
                         .speed(0.2),
                 );
                 ui.end_row();
@@ -4914,6 +5073,7 @@ fn crosshair_builder(ui: &mut egui::Ui, c: &mut Crosshair, id: &str) {
             ui.add(
                 egui::DragValue::new(&mut c.thickness)
                     .range(0..=MAX_THICKNESS)
+                    .clamp_existing_to_range(false)
                     .speed(0.1),
             );
             ui.end_row();
@@ -5323,9 +5483,7 @@ fn shot_result(
                 .clicked()
         {
             if let Some(i) = ed.doc.paths.iter().position(|p| p.name == s.name) {
-                ed.sel.path = i;
-                ed.sel.key = None;
-                ed.sel.shot = None;
+                ed.sel.select_path(i);
             }
             playback.playing = false;
             playback.tick = rate.ticks(t);
@@ -5354,6 +5512,7 @@ fn mp4_quality(ui: &mut egui::Ui, id: &str, crf: &mut u8) {
         ui.add(
             egui::DragValue::new(crf)
                 .range(MP4_CRF_RANGE)
+                .clamp_existing_to_range(false)
                 .prefix("CRF "),
         )
         .on_hover_text(TIP);
@@ -5480,6 +5639,7 @@ fn key_inspector(
                 egui::DragValue::new(&mut fov)
                     .speed(0.25)
                     .range(1.0..=179.0)
+                    .clamp_existing_to_range(false)
                     .max_decimals(2)
                     .suffix("°"),
             );
@@ -5539,6 +5699,83 @@ fn key_inspector(
             .clicked()
         {
             editor::delete_selected(&mut ed.doc, &mut ed.sel);
+        }
+    });
+}
+
+/// The Path card's Length: the time from the first to the last key, of the
+/// selected keys when two or more are selected, else of the whole path.
+/// Editing it stretches those keys about the first one
+/// (`editor::set_length`, each key to the nearest tick; refused when two
+/// keys would meet or one would pass the demo's end).
+/// Ticks from `first` to `last`, widened before subtracting, so keys at the
+/// two ends of the tick range can't overflow.
+fn span_ticks(first: Tick, last: Tick) -> i64 {
+    i64::from(last.round()) - i64::from(first.round())
+}
+
+/// The length in ticks the Length field asks for, or `None` for no edit:
+/// the field still shows `shown` (drawing the card never edits the path),
+/// the value isn't a usable length, or it is the same whole number of ticks
+/// as `current`.
+fn length_edit(current: i64, shown: f64, wanted: f64, rate: TickRate) -> Option<i64> {
+    if wanted == shown || !wanted.is_finite() {
+        return None;
+    }
+    let ticks = rate.ticks_in(wanted).round();
+    if !(1.0..=(2 * editor::TICK_LIMIT) as f64).contains(&ticks) {
+        return None;
+    }
+    let ticks = ticks as i64;
+    (ticks != current).then_some(ticks)
+}
+
+fn length_row(ui: &mut egui::Ui, rate: TickRate, range: Option<(Tick, Tick)>, ed: &mut Editor) {
+    let ticks = if ed.sel.count() >= 2 {
+        let t = ed.sel.selected_ticks(&ed.doc);
+        t.last()
+            .copied()
+            .zip(t.first().copied())
+            .map(|(b, a)| b - a)
+    } else {
+        ed.sel
+            .active(&ed.doc)
+            .and_then(|p| p.tick_range())
+            .map(|(a, b)| span_ticks(a, b))
+    };
+    let Some(ticks) = ticks.filter(|t| *t > 0) else {
+        return;
+    };
+    let seconds = rate.seconds(Tick::new(ticks as f64));
+    let mut wanted = seconds;
+    let scope = if ed.sel.count() >= 2 {
+        "the selected keys"
+    } else {
+        "the whole path"
+    };
+    ui.horizontal(|ui| {
+        ui.label("Length");
+        let changed = ui
+            .add(
+                egui::DragValue::new(&mut wanted)
+                    .speed(0.02)
+                    .range(0.01..=seconds.max(3600.0))
+                    .clamp_existing_to_range(false)
+                    .max_decimals(2)
+                    .suffix(" s"),
+            )
+            .on_hover_text(format!(
+                "Time from the first to the last of {scope}. Editing it stretches \
+                 them about the first key, each to the nearest tick."
+            ))
+            .changed();
+        if changed
+            && let Some(length) = length_edit(ticks, seconds, wanted, rate)
+            && !editor::set_length(&mut ed.doc, &mut ed.sel, length, range)
+        {
+            ed.project.info(
+                "Can't stretch that far: two keys would meet or one would pass the demo's end.",
+            );
         }
     });
 }
@@ -5681,6 +5918,14 @@ fn path_inspector(
         {
             editor::new_path(&mut ed.doc, &mut ed.sel);
         }
+        if ui
+            .add(egui::Button::new("Duplicate").min_size(vec2(0.0, theme::BUTTON_HEIGHT)))
+            .on_hover_text("Copy this path with its keys, smoothing, hold and visuals")
+            .clicked()
+        {
+            let i = ed.sel.path;
+            editor::duplicate_path(&mut ed.doc, &mut ed.sel, i);
+        }
         delete = ui
             .add(egui::Button::new("Delete path").min_size(vec2(0.0, theme::BUTTON_HEIGHT)))
             .clicked();
@@ -5724,7 +5969,22 @@ const CONTROL_GROUPS: [(&str, &[Action]); 4] = [
         "Camera",
         &[Action::ToggleCamera, Action::PrevPlayer, Action::NextPlayer],
     ),
-    ("Keyframes", &[Action::AddKeyframe, Action::DeleteKeyframe]),
+    (
+        "Keyframes",
+        &[
+            Action::AddKeyframe,
+            Action::DeleteKeyframe,
+            Action::SelectAll,
+            Action::ClearSelection,
+            Action::NudgeBack,
+            Action::NudgeForward,
+            Action::NudgeSecondBack,
+            Action::NudgeSecondForward,
+            Action::Copy,
+            Action::Paste,
+            Action::DuplicatePath,
+        ],
+    ),
     (
         "Playback",
         &[
@@ -5769,6 +6029,10 @@ pub fn controls(ui: &mut egui::Ui, bindings: &Bindings) {
     ];
     let keys: Vec<(&str, Vec<String>)> = vec![
         ("Select a keyframe", vec!["Click".into()]),
+        (
+            "Add to / take out of the selection",
+            vec!["Shift+click".into()],
+        ),
         ("Move it", vec!["Drag".into()]),
         ("Move it level", vec!["Alt+drag".into()]),
         ("Add a key on a curve", vec!["Ctrl+click".into()]),
@@ -5866,6 +6130,141 @@ fn key_cap(ui: &mut egui::Ui, text: &str) {
 mod tests {
     use super::*;
     use sightline_hlae::render::FrameProgress;
+
+    /// Every ranged number field and slider in the app's UI, by source:
+    /// each must leave a value outside its range alone until the user edits
+    /// it. egui's default clamps the shown value and marks it changed, so
+    /// just drawing a card edited the document (a 3,750 s path read 3,600 s).
+    #[test]
+    fn no_number_field_edits_a_value_by_drawing_it() {
+        let files = [
+            ("ui.rs", include_str!("ui.rs")),
+            ("ui/highlights.rs", include_str!("ui/highlights.rs")),
+            ("timeline.rs", include_str!("timeline.rs")),
+            ("editor.rs", include_str!("editor.rs")),
+            ("wall_check.rs", include_str!("wall_check.rs")),
+            ("settings_window.rs", include_str!("settings_window.rs")),
+            ("key_preview.rs", include_str!("key_preview.rs")),
+            ("menu.rs", include_str!("menu.rs")),
+        ];
+        // The end of the call starting at `open` (an index just past "(").
+        fn close(s: &str, open: usize) -> usize {
+            let mut depth = 1;
+            for (i, c) in s[open..].char_indices() {
+                match c {
+                    '(' => depth += 1,
+                    ')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return open + i;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            s.len()
+        }
+        let mut seen = 0;
+        for (name, src) in files {
+            // Only the code, not this test's own text.
+            let src = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+            for (kind, builder, needs) in [
+                (
+                    "DragValue",
+                    "DragValue::new(",
+                    ".clamp_existing_to_range(false)",
+                ),
+                (
+                    "Slider",
+                    "Slider::new(",
+                    ".clamping(egui::SliderClamping::Edits)",
+                ),
+            ] {
+                for (at, _) in src.match_indices(builder) {
+                    // The builder chain: up to the end of the enclosing
+                    // statement or argument list.
+                    let start = at + builder.len();
+                    let mut end = close(src, start);
+                    let mut chain = String::new();
+                    loop {
+                        let rest = &src[end + 1..];
+                        let trimmed = rest.trim_start();
+                        if !trimmed.starts_with('.') {
+                            break;
+                        }
+                        let off = end + 1 + (rest.len() - trimmed.len());
+                        let Some(p) = src[off..].find('(') else { break };
+                        let e = close(src, off + p + 1);
+                        chain.push_str(&src[off..=e]);
+                        end = e;
+                    }
+                    let ranged = kind == "Slider" || chain.contains(".range(");
+                    if ranged {
+                        seen += 1;
+                        let line = src[..at].lines().count();
+                        assert!(
+                            chain.contains(needs),
+                            "{name}:{line}: a ranged {kind} without {needs}: {chain}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(seen >= 20, "the scan found the fields ({seen})");
+    }
+
+    #[test]
+    fn a_number_field_out_of_range_is_shown_as_it_is() {
+        // The behaviour the source check relies on, in egui itself.
+        let ctx = egui::Context::default();
+        for allow in [false, true] {
+            let mut v = 3750.0f64;
+            let mut changed = false;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                changed = ui
+                    .add(
+                        egui::DragValue::new(&mut v)
+                            .range(0.01..=3600.0)
+                            .clamp_existing_to_range(allow),
+                    )
+                    .changed();
+            });
+            // Nothing paints here; epaint asserts deltas are handled.
+            out.textures_delta.clear();
+            if allow {
+                assert_eq!((v, changed), (3600.0, true), "egui's default clamps");
+            } else {
+                assert_eq!((v, changed), (3750.0, false));
+            }
+        }
+    }
+
+    #[test]
+    fn the_length_field_edits_only_when_the_user_changes_it() {
+        let rate = TickRate::CS2_DEMO;
+        let ticks = rate.ticks_in(3750.0).round() as i64;
+        let shown = rate.seconds(Tick::new(ticks as f64));
+        // Drawn and untouched: no edit, whatever the field's range.
+        assert_eq!(length_edit(ticks, shown, shown, rate), None);
+        // Typed the same length to fewer decimals: the same ticks, no edit.
+        assert_eq!(length_edit(ticks, shown, 3750.0, rate), None);
+        // A real change.
+        assert_eq!(
+            length_edit(ticks, shown, 10.0, rate),
+            Some(rate.ticks_in(10.0).round() as i64)
+        );
+        // Nonsense is no edit.
+        for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0, 1e300] {
+            assert_eq!(length_edit(ticks, shown, bad, rate), None, "{bad}");
+        }
+        // Keys at both ends of the tick range: widened before subtracting.
+        let (a, b) = (
+            Tick::from_int(-2_147_483_647),
+            Tick::from_int(2_147_483_647),
+        );
+        assert_eq!(span_ticks(a, b), 4_294_967_294);
+        assert_eq!(span_ticks(b, a), -4_294_967_294);
+    }
 
     #[test]
     fn controls_list_every_action_once() {
@@ -6404,5 +6803,30 @@ mod tests {
         let mut sel = Selection::default();
         sel.select_shot(0);
         assert_eq!(breadcrumb(&doc, &sel).as_deref(), Some("POV shots › POV 1"));
+    }
+
+    #[test]
+    fn breadcrumb_counts_several_selected_keys() {
+        let mut doc = Document::default();
+        let mut path = CameraPath::new("Opening pick");
+        for t in [0.0, 10.0, 20.0] {
+            path.insert(CameraKey::from_euler(
+                Tick::new(t),
+                [0.0; 3],
+                sightline_core::QEulerAngles::default(),
+                90.0,
+            ));
+        }
+        doc.paths.push(path);
+        let mut sel = Selection::path_key(0, Some(1));
+        assert_eq!(
+            breadcrumb(&doc, &sel).as_deref(),
+            Some("Opening pick › Key 2 of 3")
+        );
+        sel.select_all(&doc);
+        assert_eq!(
+            breadcrumb(&doc, &sel).as_deref(),
+            Some("Opening pick › 3 keys")
+        );
     }
 }

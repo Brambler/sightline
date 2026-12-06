@@ -10,14 +10,29 @@
 //!   markers (hover lists the kills, click jumps) and a time grid. Click or
 //!   drag on it to scrub.
 //! - Each path's track shows its span and keys. Click a track to make its
-//!   path active; click a key to select it and go to it. Drag empty track
-//!   space, or middle-drag anywhere, to pan.
-//! - Drag a key to move it in time: whole ticks, inside the demo, never
-//!   onto another key (`editor::edit_key` refuses a taken tick).
-//!   `editor::settle_history` commits the drag as one undo step once the
+//!   path active; click a key to select it and go to it. Ctrl+click adds a
+//!   key to the selection or takes it out, Shift+click selects the keys from
+//!   the active one to the clicked one, and a click on empty space clears the
+//!   selection. Drag empty track space to box-select the keys in its tick
+//!   range on that path (Ctrl or Shift adds); middle-drag pans, as does a
+//!   sideways scroll. The active key is orange, the others amber.
+//! - Drag a selected key to move the whole selection in time (a key outside
+//!   it becomes the selection first; select all and drag shifts the path):
+//!   whole ticks, the group stopping at the demo's ends, never two keys on
+//!   one tick. Every frame retimes from the keys as the drag found them
+//!   (`editor::KeySnapshot`, `retime`), so a refused tick (the selected
+//!   diamonds turn red) costs nothing: the keys snap back to where the drag
+//!   began and follow again once the pointer reaches a free tick. With two or more selected, a bracket along the top of the
+//!   track spans them; drag a handle to stretch the selection about the
+//!   other end (each key to the nearest tick, `editor::stretched`).
+//!   `editor::settle_history` commits a drag as one undo step once the
 //!   button is released.
-//! - Right-click a key for Go to, Set from view and Delete; empty track
-//!   space for Add key at playhead and Fit path.
+//! - Right-click a key for Go to, Set from view, Copy, Paste, Delete (the
+//!   whole selection), Move path to playhead and Duplicate path; empty track
+//!   space for Add key at playhead, Paste, Fit path, Move path to playhead
+//!   and Duplicate path. Paste lands at the playhead, not the click, and
+//!   Copy, Paste and Duplicate act on the next frame (`Invoke`, like the
+//!   keys, so the shortcuts and the menus share one path).
 //! - A path's triangle expands its Position, Rotation and FOV lanes. Each
 //!   shows its value at the playhead and has a key navigator; Rotation
 //!   draws its pitch and yaw curves and FOV its curve, with the same
@@ -36,7 +51,7 @@ use egui::{
     Align2, Color32, CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke,
     UiBuilder, vec2,
 };
-use sightline_core::{CamPose, CameraKey, PathEvaluator, PovShot, Tick, TickRate};
+use sightline_core::{CamPose, PathEvaluator, PovShot, Tick, TickRate};
 use sightline_demo::{KillEvent, Player, RoundSpan, Timeline};
 
 use crate::bindings::{Action, Bindings};
@@ -288,6 +303,8 @@ pub struct TimelineView {
     /// Expanded paths, by index.
     expanded: Vec<bool>,
     drag: Option<KeyDrag>,
+    /// A box being dragged over empty track space.
+    boxsel: Option<BoxSel>,
     /// The target of the open right-click menu.
     menu: Option<MenuTarget>,
     /// A POV shot being dragged.
@@ -316,11 +333,92 @@ pub const ZOOM_TIME: f64 = 0.18;
 /// How long a new key's diamond takes to pop in, in seconds.
 pub const POP_TIME: f64 = 0.25;
 
+/// A box-select drag: the row it began on and the pointer's x at each end.
 #[derive(Clone, Copy, Debug)]
+struct BoxSel {
+    /// The row's response id: only that row's drag moves the box.
+    row: egui::Id,
+    path: usize,
+    from: f32,
+    to: f32,
+    /// Ctrl or Shift was held at the start: add to the selection.
+    add: bool,
+}
+
+/// The keys of `ticks` inside the box between ticks `a` and `b` (either way
+/// round, ends included). Only the horizontal extent counts.
+pub fn box_hit(ticks: &[f64], a: f64, b: f64) -> Vec<usize> {
+    let (lo, hi) = (a.min(b), a.max(b));
+    ticks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| **t >= lo && **t <= hi)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A drag on a path's keys. Every frame it retimes from `snap`, the keys as
+/// they were when the drag began, so a refused tick costs nothing: the keys
+/// snap back to where the drag began until the pointer reaches a free tick.
+#[derive(Clone, Debug)]
 struct KeyDrag {
     path: usize,
-    /// Pointer tick less key tick when grabbed.
-    offset: f64,
+    mode: DragMode,
+    snap: editor::KeySnapshot,
+    /// The last frame's change was refused (two keys on one tick): the
+    /// selected diamonds show red meanwhile.
+    refused: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DragMode {
+    /// Move every selected key. `grabbed` is the pressed key's tick and
+    /// `offset` the pointer's tick less it.
+    Move { grabbed: i64, offset: f64 },
+    /// Stretch the selection by one end of its bracket (`right`: the last
+    /// key moves, else the first), the other end staying put. `offset` is
+    /// the pointer's tick less the end's.
+    Stretch { right: bool, offset: f64 },
+}
+
+/// Height of the bracket's strip at the top of a track, in points.
+const BRACKET_H: f32 = 11.0;
+/// How near (in points) the pointer must be to a bracket's end to take it.
+const BRACKET_REACH: f32 = 6.0;
+
+/// Which end of the bracket between x `first` and `last` the pointer at `x`
+/// takes (`Some(true)` the right one), the nearer when both are in reach.
+pub fn bracket_end(first: f32, last: f32, x: f32) -> Option<bool> {
+    let (l, r) = ((x - first).abs(), (x - last).abs());
+    if l.min(r) > BRACKET_REACH {
+        None
+    } else {
+        Some(r < l)
+    }
+}
+
+/// The ticks the bracket spans: the first and last selected key of the
+/// active path, when two or more are selected and they differ.
+fn bracket_ticks(ed: &Editor, path: usize) -> Option<(i64, i64)> {
+    if ed.sel.path != path || ed.sel.shot.is_some() || ed.sel.count() < 2 {
+        return None;
+    }
+    let t = ed.sel.selected_ticks(&ed.doc);
+    let (a, b) = (*t.first()?, *t.last()?);
+    (a < b).then_some((a, b))
+}
+
+/// The tick a stretch's moving end goes to: the pointer's, rounded, no
+/// closer than a tick to the fixed end and inside the demo. With keys past
+/// the demo the demo wins and the end can reach or pass the fixed one;
+/// `editor::stretch` refuses that.
+pub fn stretch_end(pointer: f64, offset: f64, fixed: i64, right: bool, full: (f64, f64)) -> i64 {
+    let t = (pointer - offset).round() as i64;
+    if right {
+        t.max(fixed.saturating_add(1)).min(full.1.floor() as i64)
+    } else {
+        t.min(fixed.saturating_sub(1)).max(full.0.ceil() as i64)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -571,7 +669,11 @@ pub fn timeline_panel(
         .map(|p| p.keys().iter().map(|k| k.tick.0).collect())
         .collect();
     view.watch_keys(keys, now, theme::motion(ui.ctx()));
-    if view.drag.is_some_and(|d| d.path >= ed.doc.paths.len()) {
+    if view
+        .drag
+        .as_ref()
+        .is_some_and(|d| d.path >= ed.doc.paths.len())
+    {
         view.drag = None;
     }
     if view.shot_drag.is_some_and(|d| d.shot >= ed.doc.shots.len()) {
@@ -712,7 +814,7 @@ fn grid_lines(axis: &Axis, rate: TickRate, lo: f64) -> Vec<(f64, String)> {
     let s1 = (axis.range.1 - lo) / hz;
     let first = (s0 / step).ceil() as i64;
     let last = (s1 / step).floor() as i64;
-    (first..=last.max(first - 1))
+    (first..=last.max(first.saturating_sub(1)))
         .take(200)
         .map(|k| {
             let s = k as f64 * step;
@@ -1095,6 +1197,41 @@ fn track_back(painter: &egui::Painter, rect: Rect, axis: &Axis, grid: &[(f64, St
     );
 }
 
+/// A key's diamond colour: the active key is the accent, the other selected
+/// keys the lighter accent, the rest dimmed by `dim`. `mark` is (active,
+/// selected), `None` off the active path.
+fn key_fill(mark: Option<(bool, bool)>, dim: f32, refused: bool) -> Color32 {
+    match mark {
+        // A change the group can't make (two keys on one tick): red.
+        Some((_, true)) if refused => theme::ERROR,
+        Some((true, _)) => theme::egui_rgb(theme::ACCENT),
+        Some((false, true)) => theme::egui_rgb(theme::ACCENT_START),
+        _ => theme::egui_rgb(theme::KEY_DOT).gamma_multiply(dim),
+    }
+}
+
+/// The stretch bracket over the selected keys: a line along the top of the
+/// track from `xa` to `xb` with a handle at each end (red when refused).
+fn draw_bracket(painter: &egui::Painter, rect: Rect, xa: f32, xb: f32, refused: bool) {
+    let colour = if refused {
+        theme::ERROR
+    } else {
+        theme::egui_rgb(theme::ACCENT_START)
+    };
+    let y = rect.top() + BRACKET_H / 2.0;
+    painter.line_segment(
+        [Pos2::new(xa, y), Pos2::new(xb, y)],
+        Stroke::new(1.5, colour),
+    );
+    for x in [xa, xb] {
+        painter.rect_filled(
+            Rect::from_center_size(Pos2::new(x, y), vec2(5.0, BRACKET_H - 1.0)),
+            1.0,
+            colour,
+        );
+    }
+}
+
 fn diamond(painter: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
     // Painted: egui's fonts have no U+25C6.
     painter.add(egui::Shape::convex_polygon(
@@ -1158,6 +1295,10 @@ enum MenuAct {
     Delete(usize),
     AddKey,
     FitPath,
+    MovePath,
+    Copy(usize),
+    Paste,
+    Duplicate,
 }
 
 /// A path's track and, when expanded, its lanes.
@@ -1183,6 +1324,16 @@ fn path_track(
     let name = path.name.clone();
     let keys: Vec<f64> = path.keys().iter().map(|k| k.tick.0).collect();
     let span = path.tick_range().map(|(a, b)| (a.0, b.0));
+    // Per key: (the active key, selected at all), only on the active path.
+    let marks: Vec<(bool, bool)> = if active {
+        path.keys()
+            .iter()
+            .enumerate()
+            .map(|(k, key)| (ed.sel.key == Some(k), ed.sel.is_selected(k, key)))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let accent = theme::egui_rgb(theme::ACCENT);
 
     let mut toggle = false;
@@ -1248,9 +1399,7 @@ fn path_track(
         view.toggle(i);
     }
     if pick && !active {
-        ed.sel.path = i;
-        ed.sel.key = None;
-        ed.sel.shot = None;
+        ed.sel.select_path(i);
     }
 
     // Track: span band and keys.
@@ -1265,6 +1414,8 @@ fn path_track(
     let key_y = rect.center().y;
     let now = ui.input(|inp| inp.time);
     let dim = if active { 1.0 } else { 0.45 };
+    // The last frame's drag change was refused: the selection shows red.
+    let refused = view.drag.as_ref().is_some_and(|d| d.path == i && d.refused);
     if let Some((a, b)) = span {
         let (a, b) = (axis.x(a), axis.x(b));
         painter.rect_filled(
@@ -1276,23 +1427,62 @@ fn path_track(
             accent.gamma_multiply(0.5 * dim),
         );
     }
-    for (k, &t) in keys.iter().enumerate() {
-        let fill = if active && ed.sel.key == Some(k) {
-            accent
+    // Where the wall check found the path in or near a wall.
+    let bands = ed.wall.bands(i, &ed.doc.paths[i]);
+    // Findings of a partly checked path: the bands are not the whole story.
+    let band_note = ed
+        .wall
+        .band_note(i, &ed.doc.paths[i])
+        .zip(bands.first().map(|b| b.0));
+    for (a, b, hit) in bands {
+        let (a, b) = (axis.x(a), axis.x(b));
+        let colour = if hit == sightline_core::wall::Hit::Near {
+            theme::WARN
         } else {
-            theme::egui_rgb(theme::KEY_DOT).gamma_multiply(dim)
+            theme::ERROR
         };
+        painter.rect_filled(
+            Rect::from_min_max(
+                Pos2::new(a, rect.top() + 2.0),
+                Pos2::new(b.max(a + 3.0), rect.bottom() - 2.0),
+            ),
+            1.0,
+            colour.gamma_multiply(0.55 * dim),
+        );
+    }
+    for (k, &t) in keys.iter().enumerate() {
+        let fill = key_fill(marks.get(k).copied(), dim, refused);
         let size = KEY_SIZE * view.key_scale(i, t, now);
         if (size - KEY_SIZE).abs() > f32::EPSILON {
             ui.ctx().request_repaint();
         }
         diamond(&painter, Pos2::new(axis.x(t), key_y), size, fill);
     }
+    if let Some((note, first)) = band_note {
+        painter.text(
+            Pos2::new(axis.x(first).max(rect.left() + 2.0), rect.top() + 1.0),
+            egui::Align2::LEFT_TOP,
+            note,
+            egui::FontId::proportional(9.0),
+            theme::WARN,
+        );
+    }
     let mut act = None;
     path_input(
-        ui, &resp, axis, full, i, key_y, KEY_SIZE, &keys, playback, ed, view,
+        ui, &resp, axis, full, i, key_y, KEY_SIZE, true, &keys, playback, ed, view,
     );
-    context_menu(&resp, i, &keys, bindings, view, &mut act, pov);
+    if let Some((a, b)) = bracket_ticks(ed, i) {
+        draw_bracket(&painter, rect, axis.x(a as f64), axis.x(b as f64), refused);
+    }
+    let group = if ed.sel.path == i && ed.sel.shot.is_none() {
+        ed.sel.count()
+    } else {
+        0
+    };
+    let can_paste = !ed.clip.is_empty();
+    context_menu(
+        &resp, i, &keys, bindings, view, group, can_paste, &mut act, pov,
+    );
 
     if expanded {
         let eval = ed.doc.paths[i].evaluator(rate);
@@ -1329,11 +1519,7 @@ fn path_track(
             }
             let y = rect.center().y;
             for (k, &t) in keys.iter().enumerate() {
-                let fill = if active && ed.sel.key == Some(k) {
-                    accent
-                } else {
-                    theme::egui_rgb(theme::KEY_DOT).gamma_multiply(0.8 * dim)
-                };
+                let fill = key_fill(marks.get(k).copied(), 0.8 * dim, refused);
                 diamond(&painter, Pos2::new(axis.x(t), y), LANE_KEY_SIZE, fill);
             }
             path_input(
@@ -1344,12 +1530,15 @@ fn path_track(
                 i,
                 y,
                 LANE_KEY_SIZE,
+                false,
                 &keys,
                 playback,
                 ed,
                 view,
             );
-            context_menu(&resp, i, &keys, bindings, view, &mut act, pov);
+            context_menu(
+                &resp, i, &keys, bindings, view, group, can_paste, &mut act, pov,
+            );
         }
     }
 
@@ -1362,12 +1551,48 @@ fn path_track(
             editor::edit_key(&mut ed.doc, &mut ed.sel, editor::key_at(tick, pose));
         }
         Some(MenuAct::Delete(k)) => {
-            select(ed, i, Some(k));
+            // A key inside the selection deletes the whole selection.
+            let inside = ed.sel.path == i
+                && ed.doc.paths[i]
+                    .keys()
+                    .get(k)
+                    .is_some_and(|key| ed.sel.is_selected(k, key));
+            if !inside {
+                select(ed, i, Some(k));
+            }
             editor::delete_selected(&mut ed.doc, &mut ed.sel);
         }
         Some(MenuAct::AddKey) => {
             select(ed, i, None);
             invoke.write(Invoke(Action::AddKeyframe));
+        }
+        Some(MenuAct::MovePath) => {
+            let tick = Tick::new(playback.tick.0.round());
+            let range = Some((Tick::new(full.0), Tick::new(full.1)));
+            if !editor::move_path_to(&mut ed.doc, &mut ed.sel, i, tick, range) {
+                ed.project.info(
+                    "Can't move the path there: a key would leave the demo or land on another key.",
+                );
+            }
+        }
+        Some(MenuAct::Copy(k)) => {
+            let inside = ed.sel.path == i
+                && ed.doc.paths[i]
+                    .keys()
+                    .get(k)
+                    .is_some_and(|key| ed.sel.is_selected(k, key));
+            if !inside {
+                select(ed, i, Some(k));
+            }
+            invoke.write(Invoke(Action::Copy));
+        }
+        Some(MenuAct::Paste) => {
+            select(ed, i, None);
+            invoke.write(Invoke(Action::Paste));
+        }
+        Some(MenuAct::Duplicate) => {
+            select(ed, i, None);
+            invoke.write(Invoke(Action::DuplicatePath));
         }
         Some(MenuAct::FitPath) => {
             if let Some((a, b)) = span {
@@ -1527,9 +1752,10 @@ fn lane_curve(
 }
 
 fn select(ed: &mut Editor, path: usize, key: Option<usize>) {
-    ed.sel.path = path;
-    ed.sel.key = key;
-    ed.sel.shot = None;
+    match key {
+        Some(k) => ed.sel.select_only(path, k),
+        None => ed.sel.select_path(path),
+    }
 }
 
 fn go_to(
@@ -1560,6 +1786,7 @@ fn path_input(
     i: usize,
     key_y: f32,
     size: f32,
+    main: bool,
     keys: &[f64],
     playback: &mut Playback,
     ed: &mut Editor,
@@ -1571,70 +1798,187 @@ fn path_input(
             .flatten()
     };
     let ctx = ui.ctx();
+    // The stretch bracket's ends, in points, on the main track only.
+    let ends = main
+        .then(|| bracket_ticks(ed, i))
+        .flatten()
+        .map(|(a, b)| (a, b, axis.x(a as f64), axis.x(b as f64)));
+    let handle_at = |p: Pos2| {
+        ends.filter(|_| p.y <= resp.rect.top() + BRACKET_H)
+            .and_then(|(_, _, xa, xb)| bracket_end(xa, xb, p.x))
+    };
     if view.drag.is_none()
         && let Some(p) = resp.hover_pos()
-        && hit_at(p).is_some()
+        && (hit_at(p).is_some() || handle_at(p).is_some())
     {
         ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
     }
-    if resp.drag_started_by(PointerButton::Primary) {
-        let origin = ctx.input(|inp| inp.pointer.press_origin());
-        if let Some(o) = origin
-            && let Some(k) = hit_at(o)
+    let mods = ctx.input(|inp| inp.modifiers);
+    if resp.drag_started_by(PointerButton::Primary)
+        && let Some(o) = ctx.input(|inp| inp.pointer.press_origin())
+    {
+        if let Some(right) = handle_at(o)
+            && let Some((a, b, _, _)) = ends
+            && let Some(snap) = editor::KeySnapshot::take(&ed.doc, &ed.sel)
         {
-            select(ed, i, Some(k));
             view.drag = Some(KeyDrag {
                 path: i,
-                offset: axis.tick(o.x) - keys[k],
+                mode: DragMode::Stretch {
+                    right,
+                    offset: axis.tick(o.x) - (if right { b } else { a }) as f64,
+                },
+                snap,
+                refused: false,
+            });
+        } else if let Some(k) = hit_at(o) {
+            // Grabbing a selected key moves the whole selection; any other
+            // key becomes the selection.
+            let selected = ed.sel.path == i
+                && ed.sel.shot.is_none()
+                && ed.doc.paths[i]
+                    .keys()
+                    .get(k)
+                    .is_some_and(|key| ed.sel.is_selected(k, key));
+            if !selected {
+                select(ed, i, Some(k));
+            }
+            if let Some(snap) = editor::KeySnapshot::take(&ed.doc, &ed.sel) {
+                view.drag = Some(KeyDrag {
+                    path: i,
+                    mode: DragMode::Move {
+                        grabbed: keys[k].round() as i64,
+                        offset: axis.tick(o.x) - keys[k],
+                    },
+                    snap,
+                    refused: false,
+                });
+            }
+        } else {
+            view.boxsel = Some(BoxSel {
+                row: resp.id,
+                path: i,
+                from: o.x,
+                to: o.x,
+                add: mods.ctrl || mods.shift,
             });
         }
     }
-    let mine = view.drag.filter(|d| d.path == i);
-    if let Some(d) = mine
+    if let Some(b) = view.boxsel.as_mut().filter(|b| b.row == resp.id)
+        && resp.dragged_by(PointerButton::Primary)
+    {
+        if let Some(p) = resp.interact_pointer_pos() {
+            b.to = p.x;
+        }
+        ctx.set_cursor_icon(CursorIcon::Crosshair);
+        // Painted on its own layer so the track's clip doesn't cut it off.
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tl-box"));
+        let band = Rect::from_x_y_ranges(b.from.min(b.to)..=b.from.max(b.to), resp.rect.y_range());
+        let accent = theme::egui_rgb(theme::ACCENT);
+        let painter = ctx.layer_painter(layer);
+        painter.rect_filled(band, 0.0, accent.gamma_multiply(0.18));
+        painter.rect_stroke(
+            band,
+            0.0,
+            Stroke::new(1.0, accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if let Some(d) = view.drag.as_mut().filter(|d| d.path == i)
         && resp.dragged_by(PointerButton::Primary)
     {
         ctx.set_cursor_icon(CursorIcon::ResizeHorizontal);
-        if let Some(p) = resp.interact_pointer_pos()
-            && ed.sel.path == i
-            && let Some(k) = ed.sel.key
-            && let Some(&key) = ed.doc.paths[i].keys().get(k)
-        {
-            let t = drag_tick(axis.tick(p.x), d.offset, full);
-            if key.tick.0 != t {
-                // A taken tick is refused; the key waits until the pointer
-                // passes it.
-                editor::edit_key(
-                    &mut ed.doc,
-                    &mut ed.sel,
-                    CameraKey {
-                        tick: Tick::new(t),
-                        ..key
-                    },
-                );
-            }
+        if let Some(p) = resp.interact_pointer_pos() {
+            let pointer = axis.tick(p.x);
+            let (first, last) = d.snap.span();
+            let ok = match d.mode {
+                DragMode::Move { grabbed, offset } => {
+                    let wanted = (drag_tick(pointer, offset, full) as i64).saturating_sub(grabbed);
+                    // The group stops at the demo's ends; a taken tick, or
+                    // a group wider than the demo, refuses and the keys snap
+                    // back to where the drag began.
+                    match d
+                        .snap
+                        .clamp_shift(wanted, full.0.ceil() as i64, full.1.floor() as i64)
+                    {
+                        Some(shift) => {
+                            editor::retime(&mut ed.doc, &mut ed.sel, &d.snap, |t| t + shift as f64)
+                        }
+                        None => {
+                            editor::retime(&mut ed.doc, &mut ed.sel, &d.snap, |t| t);
+                            false
+                        }
+                    }
+                }
+                DragMode::Stretch { right, offset } => {
+                    let fixed = if right { first } else { last };
+                    let end = stretch_end(pointer, offset, fixed, right, full) as f64;
+                    let from = (first as f64, last as f64);
+                    let to = if right {
+                        (first as f64, end)
+                    } else {
+                        (end, last as f64)
+                    };
+                    // Both ends of the demo bound every key, not only the
+                    // dragged end; a stretch that would push one out, or
+                    // bring the moving end to or past the fixed one (keys
+                    // past the demo's end), is refused and the keys snap
+                    // back.
+                    let range = (full.0.ceil() as i64, full.1.floor() as i64);
+                    if editor::stretch(&mut ed.doc, &mut ed.sel, &d.snap, from, to, Some(range)) {
+                        true
+                    } else {
+                        editor::retime(&mut ed.doc, &mut ed.sel, &d.snap, |t| t);
+                        false
+                    }
+                }
+            };
+            d.refused = !ok;
         }
-    } else if resp.dragged() {
+    } else if resp.dragged_by(PointerButton::Middle) {
         pan(view, axis, resp.drag_delta().x, full);
         ctx.set_cursor_icon(CursorIcon::Grabbing);
     }
     if resp.drag_stopped() {
         view.drag = None;
+        if let Some(b) = view.boxsel.take_if(|b| b.row == resp.id) {
+            let (a, z) = (axis.tick(b.from), axis.tick(b.to));
+            ed.sel
+                .select_set(&ed.doc, b.path, &box_hit(keys, a, z), b.add);
+        }
     }
     if resp.clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
         if let Some(k) = hit_at(p) {
-            go_to(i, k, keys, full, playback, ed);
+            if mods.ctrl {
+                ed.sel.toggle(&ed.doc, i, k);
+            } else if mods.shift {
+                ed.sel.select_range(&ed.doc, i, k);
+            } else {
+                go_to(i, k, keys, full, playback, ed);
+            }
         } else {
             if ed.sel.path != i {
                 select(ed, i, None);
+            } else {
+                ed.sel.clear_keys();
             }
             scrub(playback, axis, p.x, full);
         }
     }
     if resp.secondary_clicked() {
         let key = resp.interact_pointer_pos().and_then(hit_at);
-        if ed.sel.path != i || key.is_some() {
+        // A right-click on a selected key keeps the selection, so the menu
+        // acts on all of it.
+        let inside = key.is_some_and(|k| {
+            ed.sel.path == i
+                && ed.sel.shot.is_none()
+                && ed.doc.paths[i]
+                    .keys()
+                    .get(k)
+                    .is_some_and(|key| ed.sel.is_selected(k, key))
+        });
+        if !inside && (ed.sel.path != i || key.is_some()) {
             select(ed, i, key);
         }
         view.menu = Some(MenuTarget { path: i, key });
@@ -1642,12 +1986,15 @@ fn path_input(
 }
 
 /// The right-click menu on a path's rows.
+#[allow(clippy::too_many_arguments)]
 fn context_menu(
     resp: &egui::Response,
     i: usize,
     keys: &[f64],
     bindings: &Bindings,
     view: &TimelineView,
+    group: usize,
+    can_paste: bool,
     act: &mut Option<MenuAct>,
     pov: &mut PovMenu,
 ) {
@@ -1655,7 +2002,11 @@ fn context_menu(
     resp.context_menu(
         |ui| match target.and_then(|m| m.key).filter(|&k| k < keys.len()) {
             Some(k) => {
-                ui.weak(format!("Key {} · tick {:.0}", k + 1, keys[k]));
+                if group > 1 {
+                    ui.weak(format!("{group} keys selected"));
+                } else {
+                    ui.weak(format!("Key {} · tick {:.0}", k + 1, keys[k]));
+                }
                 if ui.button("Go to").clicked() {
                     *act = Some(MenuAct::GoTo(k));
                 }
@@ -1671,13 +2022,34 @@ fn context_menu(
                 ui.separator();
                 if ui
                     .button(with_chord(
-                        "Delete key",
+                        &if group > 1 {
+                            format!("Delete {group} keys")
+                        } else {
+                            "Delete key".to_owned()
+                        },
                         &bindings.chords_label(Action::DeleteKeyframe),
                     ))
                     .clicked()
                 {
                     *act = Some(MenuAct::Delete(k));
                 }
+                ui.separator();
+                if ui
+                    .button(with_chord(
+                        &if group > 1 {
+                            format!("Copy {group} keys")
+                        } else {
+                            "Copy key".to_owned()
+                        },
+                        &bindings.chords_label(Action::Copy),
+                    ))
+                    .clicked()
+                {
+                    *act = Some(MenuAct::Copy(k));
+                }
+                paste_item(ui, bindings, can_paste, act);
+                ui.separator();
+                path_items(ui, bindings, act);
             }
             None => {
                 if ui
@@ -1695,11 +2067,51 @@ fn context_menu(
                 {
                     *act = Some(MenuAct::FitPath);
                 }
+                paste_item(ui, bindings, can_paste, act);
+                path_items(ui, bindings, act);
                 ui.separator();
                 pov.show(ui);
             }
         },
     );
+}
+
+fn paste_item(ui: &mut egui::Ui, bindings: &Bindings, can_paste: bool, act: &mut Option<MenuAct>) {
+    if ui
+        .add_enabled(
+            can_paste,
+            egui::Button::new(with_chord(
+                "Paste at playhead",
+                &bindings.chords_label(Action::Paste),
+            )),
+        )
+        .clicked()
+    {
+        *act = Some(MenuAct::Paste);
+    }
+}
+
+/// The whole-path items of a path's right-click menu.
+fn path_items(ui: &mut egui::Ui, bindings: &Bindings, act: &mut Option<MenuAct>) {
+    if ui
+        .button("Move path to playhead")
+        .on_hover_text(
+            "Shift the whole path so its first key sits at the playhead, keeping the spacing",
+        )
+        .clicked()
+    {
+        *act = Some(MenuAct::MovePath);
+    }
+    if ui
+        .button(with_chord(
+            "Duplicate path",
+            &bindings.chords_label(Action::DuplicatePath),
+        ))
+        .on_hover_text("Copy the path with its keys, smoothing, hold and visuals")
+        .clicked()
+    {
+        *act = Some(MenuAct::Duplicate);
+    }
 }
 
 /// What a shot's right-click menu asks for.
@@ -2013,6 +2425,39 @@ mod tests {
     }
 
     #[test]
+    fn bracket_ends_are_taken_by_the_nearer_one_within_reach() {
+        assert_eq!(bracket_end(100.0, 300.0, 103.0), Some(false));
+        assert_eq!(bracket_end(100.0, 300.0, 297.0), Some(true));
+        assert_eq!(bracket_end(100.0, 300.0, 200.0), None);
+        // Close together: the nearer end wins.
+        assert_eq!(bracket_end(100.0, 104.0, 103.0), Some(true));
+        assert_eq!(bracket_end(100.0, 104.0, 101.0), Some(false));
+    }
+
+    #[test]
+    fn a_stretched_end_stays_a_tick_from_the_fixed_one_and_in_the_demo() {
+        const FULL: (f64, f64) = (0.0, 10_000.0);
+        assert_eq!(stretch_end(500.4, 0.0, 100, true, FULL), 500);
+        assert_eq!(stretch_end(50.0, 0.0, 100, true, FULL), 101);
+        assert_eq!(stretch_end(99_999.0, 0.0, 100, true, FULL), 10_000);
+        assert_eq!(stretch_end(50.0, 0.0, 400, false, FULL), 50);
+        assert_eq!(stretch_end(900.0, 0.0, 400, false, FULL), 399);
+        assert_eq!(stretch_end(-30.0, 0.0, 400, false, FULL), 0);
+        assert_eq!(stretch_end(510.0, 10.0, 100, true, FULL), 500);
+    }
+
+    #[test]
+    fn box_hit_takes_the_keys_in_the_tick_range_either_way_round() {
+        let ticks = [0.0, 10.0, 20.0, 30.0];
+        assert_eq!(box_hit(&ticks, 5.0, 25.0), vec![1, 2]);
+        assert_eq!(box_hit(&ticks, 25.0, 5.0), vec![1, 2], "dragged backwards");
+        assert_eq!(box_hit(&ticks, 10.0, 20.0), vec![1, 2], "ends included");
+        assert_eq!(box_hit(&ticks, -50.0, 100.0), vec![0, 1, 2, 3]);
+        assert!(box_hit(&ticks, 11.0, 19.0).is_empty());
+        assert!(box_hit(&[], 0.0, 10.0).is_empty());
+    }
+
+    #[test]
     fn axis_maps_both_ways_unclamped() {
         let a = axis();
         assert_eq!(a.x(200.0), 60.0);
@@ -2124,6 +2569,48 @@ mod tests {
         let labels: Vec<&str> = g.iter().map(|(_, l)| l.as_str()).collect();
         assert_eq!(labels, ["1:40", "1:42", "1:44", "1:46", "1:48", "1:50"]);
         assert_eq!(g[0].0, 6_400.0);
+    }
+
+    /// A key at an edge tick, a view at f64::MAX or NaN, a grab at i64::MIN:
+    /// none of the timeline's tick sums may panic or wrap.
+    #[test]
+    fn tick_arithmetic_holds_at_the_edges() {
+        for fixed in [i64::MIN, i64::MIN + 1, 0, i64::MAX - 1, i64::MAX] {
+            for right in [true, false] {
+                for pointer in [f64::MIN, -1e300, 0.0, 1e300, f64::MAX, f64::NAN] {
+                    let t = stretch_end(pointer, 0.0, fixed, right, FULL);
+                    // Never on the fixed end itself, whatever the clamp did
+                    // (the end is at least a tick away unless the demo's own
+                    // end is closer), and no panic getting there.
+                    let _ = t;
+                }
+            }
+        }
+        assert_eq!(stretch_end(f64::MAX, 0.0, i64::MAX, true, FULL), 10_000);
+        assert_eq!(stretch_end(f64::MIN, 0.0, i64::MIN, false, FULL), 0);
+        // Grid labels at the extremes of time.
+        let rate = TickRate::CS2_DEMO;
+        for range in [
+            (f64::MIN, f64::MAX),
+            (f64::MAX, f64::MAX),
+            (f64::NAN, f64::NAN),
+            (-1e300, -1e299),
+            (1e300, 1e301),
+        ] {
+            let a = Axis {
+                range,
+                x0: 0.0,
+                x1: 640.0,
+            };
+            let g = grid_lines(&a, rate, 0.0);
+            assert!(g.len() <= 200);
+        }
+        for s in [f64::MAX, f64::INFINITY, f64::NAN, -f64::MAX] {
+            let _ = clock(s, 0.5);
+            let _ = clock(s, 1.0);
+        }
+        let _ = drag_tick(f64::MAX, f64::MIN, FULL);
+        let _ = drag_tick(f64::NAN, 0.0, FULL);
     }
 
     #[test]

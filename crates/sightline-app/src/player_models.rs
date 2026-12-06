@@ -399,10 +399,8 @@ impl ExportJob {
         };
         if let Some(cli) = cli {
             let work = self.work_dir();
-            for (model, rel) in &missing {
-                if shared.cancel.load(Ordering::Relaxed) {
-                    bail!("cancelled");
-                }
+            shared.progress.set_total(missing.len());
+            export_each(&missing, &work, &shared.cancel, |(model, rel)| {
                 let clips = !weapon_models.contains(model);
                 match self.export_one(&cli, model, rel, &work, shared, clips) {
                     Ok(()) => out.exported += 1,
@@ -412,10 +410,8 @@ impl ExportJob {
                         failed.insert(asset_path(rel));
                     }
                 }
-            }
-            if let Err(e) = std::fs::remove_dir_all(&work) {
-                warn!("player models: could not remove {}: {e}", work.display());
-            }
+                shared.progress.tick();
+            })?;
         }
         out.by_agent.retain(|_, p| !failed.contains(p));
         out.team_default.retain(|_, p| !failed.contains(p));
@@ -436,10 +432,20 @@ impl ExportJob {
             std::fs::remove_dir_all(work)
                 .with_context(|| format!("removing an old {}", work.display()))?;
         }
+        // Same disk rule as the map import: the reserve free to start, the
+        // floor kept while the CLI runs (stopped like Cancel under it).
+        crate::collision_export::check_start_on(&self.models_dir, None)
+            .map_err(|why| anyhow::anyhow!(why))?;
         std::fs::create_dir_all(work).with_context(|| format!("creating {}", work.display()))?;
         let name = rel.file_name().context("a model has a file name")?;
         let made = work.join(name);
-        map_import::run_cli(cli, self.args(model, &made, clips), work, shared)?;
+        map_import::run_cli_watching(
+            cli,
+            self.args(model, &made, clips),
+            work,
+            shared,
+            Some((&self.models_dir, crate::collision_export::FLOOR)),
+        )?;
         if !made.is_file() {
             bail!(
                 "Source2Viewer-CLI finished but wrote no {}",
@@ -471,20 +477,33 @@ pub enum ModelsState {
 pub struct PlayerModels {
     pub state: ModelsState,
     running: Option<Running>,
+    /// Cancelled runs whose thread hasn't finished yet: it is still removing
+    /// its scratch folder or reaping its CLI. Kept so closing waits for them
+    /// and a new run doesn't start in the same folder.
+    retiring: Vec<Running>,
+    /// A run waiting for `retiring` to empty.
+    queued: Option<ExportJob>,
     /// Models still loading or spawning (drawn as capsules meanwhile).
     pending: usize,
+}
+
+type Outcome = Mutex<Option<Result<AgentModels, String>>>;
+
+fn outcome_slot(m: &Outcome) -> &Outcome {
+    m
 }
 
 struct Running {
     started: Instant,
     shared: Arc<Shared>,
-    outcome: Arc<Mutex<Option<Result<AgentModels, String>>>>,
+    outcome: Arc<Outcome>,
 }
 
 impl PlayerModels {
-    /// Exporting, or a model is still loading or spawning.
+    /// Exporting (or waiting to, or a cancelled run still cleaning up), or a
+    /// model is still loading or spawning.
     pub fn is_working(&self) -> bool {
-        self.running.is_some() || self.pending > 0
+        self.exporting() || self.queued.is_some() || self.pending > 0
     }
 
     /// Models still loading or spawning.
@@ -497,11 +516,112 @@ impl PlayerModels {
         self.running.as_ref().and_then(|r| r.shared.last_line())
     }
 
+    /// Models exported of those missing, while a run is going. Both 0 until
+    /// the run has worked out what's missing.
+    pub fn progress(&self) -> (usize, usize) {
+        self.running
+            .as_ref()
+            .map_or((0, 0), |r| r.shared.progress.get())
+    }
+
+    /// How long the run has been going.
+    pub fn elapsed(&self) -> Option<std::time::Duration> {
+        self.running.as_ref().map(|r| r.started.elapsed())
+    }
+
+    pub fn cancelling(&self) -> bool {
+        self.running
+            .as_ref()
+            .is_some_and(|r| r.shared.cancel.load(Ordering::Relaxed))
+    }
+
     pub fn cancel(&self) {
         if let Some(r) = &self.running {
             r.shared.cancel.store(true, Ordering::Relaxed);
         }
     }
+
+    /// Cancels the current run (a new demo opened) and keeps it in
+    /// `retiring` until its thread has published, which it does only after
+    /// removing its scratch folder and reaping its CLI. A run still waiting
+    /// to start is dropped.
+    fn retire(&mut self) {
+        self.cancel();
+        if let Some(r) = self.running.take() {
+            self.retiring.push(r);
+        }
+        self.queued = None;
+    }
+
+    /// Forgets the retired runs that have finished; true when none is left.
+    fn reap(&mut self) -> bool {
+        self.retiring
+            .retain(|r| map_import::lock_tolerant(&r.outcome).is_none());
+        self.retiring.is_empty()
+    }
+
+    /// A model export or its cleanup is going: its CLI may still be running,
+    /// so closing now would orphan it and leave its scratch folder behind.
+    pub fn exporting(&self) -> bool {
+        self.running.is_some()
+            || self
+                .retiring
+                .iter()
+                .any(|r| map_import::lock_tolerant(&r.outcome).is_none())
+    }
+
+    /// `job` back when it may start now, or `None` when it waits for a
+    /// cancelled run to finish ([`Self::next_queued`] starts it then).
+    fn start_or_queue(&mut self, job: ExportJob) -> Option<ExportJob> {
+        if self.reap() {
+            Some(job)
+        } else {
+            self.queued = Some(job);
+            self.state = ModelsState::Working;
+            None
+        }
+    }
+
+    /// The waiting job, once every cancelled run has finished.
+    fn next_queued(&mut self) -> Option<ExportJob> {
+        if self.reap() {
+            self.queued.take()
+        } else {
+            None
+        }
+    }
+}
+
+/// Removes a run's scratch folder when dropped, so it goes on every way out
+/// of the run: done, cancelled, an error or a panic.
+struct Scratch<'a>(&'a Path);
+
+impl Drop for Scratch<'_> {
+    fn drop(&mut self) {
+        if self.0.exists()
+            && let Err(e) = std::fs::remove_dir_all(self.0)
+        {
+            warn!("player models: could not remove {}: {e}", self.0.display());
+        }
+    }
+}
+
+/// Runs `one` on each item until `cancel` is set (then `Err("cancelled")`),
+/// and removes `work`, the run's scratch folder, however it ends.
+fn export_each<T>(
+    items: impl IntoIterator<Item = T>,
+    work: &Path,
+    cancel: &std::sync::atomic::AtomicBool,
+    mut one: impl FnMut(T),
+) -> Result<()> {
+    let _scratch = Scratch(work);
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        one(item);
+    }
+    Ok(())
 }
 
 /// The glb mesh names (`<stem>.<mesh>`) of a weapon model's embedded
@@ -552,14 +672,14 @@ fn prepare(
 }
 
 /// A demo just loaded: find its agents' models on a background thread. A
-/// run still going for the previous demo is cancelled and dropped.
+/// run still going for the previous demo is cancelled and kept until it has
+/// cleaned up; the new run waits for it ([`PlayerModels::start_or_queue`]).
 fn start_for_demo(
     cfg: Res<AppConfig>,
     timeline: Res<DemoTimeline>,
     mut models: ResMut<PlayerModels>,
 ) {
-    models.cancel();
-    models.running = None;
+    models.retire();
     let job = match prepare(&cfg.0, timeline.0.agents(), timeline.0.weapons()) {
         Ok(job) => job,
         Err(e) => {
@@ -568,14 +688,24 @@ fn start_for_demo(
             return;
         }
     };
+    if let Some(job) = models.start_or_queue(job) {
+        spawn_run(&mut models, job);
+    }
+}
+
+/// Starts `job` on its own thread.
+fn spawn_run(models: &mut PlayerModels, job: ExportJob) {
     let shared = Arc::new(Shared::default());
     let outcome = Arc::new(Mutex::new(None));
-    let (thread_shared, thread_outcome) = (Arc::clone(&shared), Arc::clone(&outcome));
+    let thread_shared = Arc::clone(&shared);
+    // A result is published on every way out, a panic included, so the run
+    // never stays "working" for good.
+    let done = map_import::Completion::new(Arc::clone(&outcome), outcome_slot, "the player models");
     let spawned = std::thread::Builder::new()
         .name("player-models".into())
         .spawn(move || {
             let out = job.run(&thread_shared).map_err(|e| format!("{e:#}"));
-            *thread_outcome.lock().expect("player models outcome") = Some(out);
+            done.finish(out);
         });
     match spawned {
         Ok(_) => {
@@ -591,10 +721,16 @@ fn start_for_demo(
 }
 
 fn poll_export(mut models: ResMut<PlayerModels>) {
+    // Read first, so a quiet frame doesn't mark the resource changed.
+    if (!models.retiring.is_empty() || models.queued.is_some())
+        && let Some(job) = models.next_queued()
+    {
+        spawn_run(&mut models, job);
+    }
     let Some(r) = &models.running else {
         return;
     };
-    let Some(outcome) = r.outcome.lock().expect("player models outcome").take() else {
+    let Some(outcome) = map_import::lock_tolerant(&r.outcome).take() else {
         return;
     };
     let secs = r.started.elapsed().as_secs_f64();
@@ -764,7 +900,7 @@ fn sync_models(
 ) {
     let ModelsState::Ready(agents) = &models.state else {
         for (e, _) in &spawned {
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
         }
         cache.broken.clear();
         models.pending = 0;
@@ -772,6 +908,10 @@ fn sync_models(
     };
     let agents = Arc::clone(agents);
     let mut pending = 0;
+    // Models despawned this frame: the query below still lists them (the
+    // commands apply after the system), and a scene queued onto one would
+    // be an insert into a despawned entity, which panics.
+    let mut dropped = Vec::new();
 
     demo.0.players_at(playback.tick, &mut poses);
     for pose in poses.iter().filter(|p| p.alive) {
@@ -783,7 +923,8 @@ fn sync_models(
             if want == Some(m.path.as_str()) && m.team == pose.team {
                 continue;
             }
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
+            dropped.push(e);
         }
         let Some(path) = want else {
             continue;
@@ -810,6 +951,9 @@ fn sync_models(
     }
 
     for (e, mut m) in &mut spawned {
+        if dropped.contains(&e) {
+            continue;
+        }
         match m.rig {
             Rig::Loading => {}
             Rig::Spawning(_) => {
@@ -822,7 +966,7 @@ fn sync_models(
             if let LoadState::Failed(err) = asset_server.load_state(&m.gltf) {
                 warn!("player models: {} did not load: {err}", m.path);
                 cache.broken.insert(m.path.clone());
-                commands.entity(e).despawn();
+                commands.entity(e).try_despawn();
             } else {
                 pending += 1;
             }
@@ -835,7 +979,7 @@ fn sync_models(
         else {
             warn!("player models: {} has no scene", m.path);
             cache.broken.insert(m.path.clone());
-            commands.entity(e).despawn();
+            commands.entity(e).try_despawn();
             continue;
         };
         let clips = match cache.clips.get(&m.path) {
@@ -847,7 +991,8 @@ fn sync_models(
             }
         };
         m.rig = Rig::Spawning(clips);
-        commands.entity(e).insert(WorldAssetRoot(scene));
+        // `try_insert`: never a panic if the entity went some other way.
+        commands.entity(e).try_insert(WorldAssetRoot(scene));
         pending += 1;
     }
     models.pending = pending;
@@ -904,7 +1049,7 @@ fn rig_model(
                 .clone();
                 commands
                     .entity(e)
-                    .insert(crate::model_textures::TeamPaint(paint.clone()));
+                    .try_insert(crate::model_textures::TeamPaint(paint.clone()));
             } else {
                 *vis = Visibility::Hidden;
             }
@@ -912,7 +1057,7 @@ fn rig_model(
         if animated.contains(e) {
             commands
                 .entity(e)
-                .insert(AnimationGraphHandle(clips.graph.clone()));
+                .try_insert(AnimationGraphHandle(clips.graph.clone()));
             players.push(e);
         }
     }
@@ -964,6 +1109,12 @@ fn sync_weapons(
         return;
     };
     let agents = Arc::clone(agents);
+    // Weapons dropped this frame (the player switched): the query below
+    // still lists them until the commands apply, and starting a scene on
+    // one queued an insert after its despawn, a panic (owner, 2026-12-05:
+    // scrubbing the timeline crashed when a weapon changed as its glb
+    // finished loading).
+    let mut dropped = Vec::new();
     demo.0.players_at(playback.tick, &mut poses);
     for mut model in &mut players {
         let Rig::Ready {
@@ -983,6 +1134,7 @@ fn sync_weapons(
         }
         if let Some((_, e)) = model.weapon.take() {
             commands.entity(e).try_despawn();
+            dropped.push(e);
         }
         let Some(path) = want else {
             continue;
@@ -1010,7 +1162,7 @@ fn sync_weapons(
 
     let mut pending = 0;
     for (e, mut w) in &mut weapons {
-        if w.spawning {
+        if w.spawning || dropped.contains(&e) {
             continue;
         }
         let Some(gltf) = gltfs.get(&w.gltf) else {
@@ -1035,7 +1187,8 @@ fn sync_weapons(
             continue;
         };
         w.spawning = true;
-        commands.entity(e).insert(WorldAssetRoot(scene));
+        // `try_insert`: never a panic if the entity went some other way.
+        commands.entity(e).try_insert(WorldAssetRoot(scene));
         pending += 1;
     }
     models.pending += pending;
@@ -1097,7 +1250,7 @@ fn rig_weapon(
                 .clone();
                 commands
                     .entity(e)
-                    .insert(crate::model_textures::TeamPaint(paint.clone()));
+                    .try_insert(crate::model_textures::TeamPaint(paint.clone()));
             }
             None => *vis = Visibility::Hidden,
         }
@@ -1200,6 +1353,110 @@ fn pose_models(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_job() -> ExportJob {
+        ExportJob {
+            models_dir: PathBuf::from("M"),
+            game: PathBuf::from("G"),
+            build: 1,
+            cli: None,
+            agents: BTreeSet::new(),
+            weapons: BTreeSet::new(),
+        }
+    }
+
+    fn fake_running() -> Running {
+        Running {
+            started: Instant::now(),
+            shared: Arc::new(Shared::default()),
+            outcome: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    #[test]
+    fn a_cancelled_run_stays_tracked_until_it_has_cleaned_up() {
+        let mut m = PlayerModels::default();
+        // Nothing running: a new demo's run starts at once.
+        assert!(m.start_or_queue(fake_job()).is_some());
+        m.running = Some(fake_running());
+        let old = m
+            .running
+            .as_ref()
+            .map(|r| (Arc::clone(&r.shared), Arc::clone(&r.outcome)));
+        let (shared, outcome) = old.unwrap();
+        // A second demo opens: the first run is cancelled but still tracked,
+        // so closing waits for it and its CLI isn't orphaned.
+        m.retire();
+        assert!(shared.cancel.load(Ordering::Relaxed));
+        assert!(m.exporting(), "a cancelled run still cleaning up");
+        // Its run waits: two runs never share the scratch folder.
+        assert!(m.start_or_queue(fake_job()).is_none());
+        assert!(m.is_working());
+        assert!(m.next_queued().is_none());
+        // A third demo replaces the waiting job, and still waits.
+        m.retire();
+        assert!(m.start_or_queue(fake_job()).is_none());
+        assert!(m.next_queued().is_none());
+        // The old thread publishes once its scratch folder is gone and its CLI
+        // reaped: only then does the new run start.
+        *map_import::lock_tolerant(&outcome) = Some(Err("cancelled".into()));
+        assert!(m.next_queued().is_some());
+        assert!(!m.exporting());
+        assert!(m.next_queued().is_none(), "started once");
+
+        // A cancelled run with nothing waiting after it (the next demo's
+        // models couldn't be prepared) stops blocking once it has finished,
+        // and a screenshot waits for it until then.
+        let mut m = PlayerModels {
+            running: Some(fake_running()),
+            ..Default::default()
+        };
+        let outcome = Arc::clone(&m.running.as_ref().unwrap().outcome);
+        m.retire();
+        assert!(m.exporting() && m.is_working());
+        *map_import::lock_tolerant(&outcome) = Some(Err("cancelled".into()));
+        assert!(!m.exporting() && !m.is_working());
+    }
+
+    #[test]
+    fn the_scratch_folder_is_removed_on_every_way_out() {
+        use std::sync::atomic::AtomicBool;
+        let root =
+            std::env::temp_dir().join(format!("sightline-models-scratch-{}", std::process::id()));
+        let work = root.join(".export");
+        let make = |w: &Path| std::fs::create_dir_all(w.join("x")).unwrap();
+        // Done.
+        let cancel = AtomicBool::new(false);
+        let mut seen = 0;
+        export_each([1, 2], &work, &cancel, |_| {
+            make(&work);
+            seen += 1;
+        })
+        .unwrap();
+        assert_eq!(seen, 2);
+        assert!(!work.exists(), "after a whole run");
+        // Cancelled part way.
+        let mut seen = 0;
+        let r = export_each([1, 2, 3], &work, &cancel, |_| {
+            make(&work);
+            seen += 1;
+            cancel.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(seen, 1);
+        assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
+        assert!(!work.exists(), "after a cancel");
+        // A panic.
+        let cancel = AtomicBool::new(false);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            export_each([1], &work, &cancel, |_| {
+                make(&work);
+                panic!("boom");
+            })
+        }));
+        assert!(r.is_err());
+        assert!(!work.exists(), "after a panic");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn model_paths_must_be_plain() {

@@ -260,12 +260,20 @@ pub fn parse_release(json: &str) -> Result<Release> {
 }
 
 /// `sha256:<64 hex>`.
+///
+/// Read as bytes: anything but 64 hex digits (either case), such as a sign or
+/// a non-ASCII character, is an error, never a panic.
 pub(crate) fn parse_sha256(d: &str) -> Result<[u8; 32]> {
-    let hex = d.strip_prefix("sha256:").context("not a sha256 digest")?;
+    let hex = d
+        .strip_prefix("sha256:")
+        .context("not a sha256 digest")?
+        .as_bytes();
     ensure!(hex.len() == 64, "bad sha256 length");
+    let digit = |b: u8| char::from(b).to_digit(16).context("bad hex");
     let mut out = [0; 32];
-    for (i, b) in out.iter_mut().enumerate() {
-        *b = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).context("bad hex")?;
+    let (pairs, _) = hex.as_chunks::<2>();
+    for (o, &[hi, lo]) in out.iter_mut().zip(pairs) {
+        *o = u8::try_from((digit(hi)? << 4) | digit(lo)?)?;
     }
     Ok(out)
 }
@@ -479,6 +487,32 @@ pub fn run_setup(verified: &Verified) -> Result<Option<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_digest_that_is_not_64_hex_digits_is_an_error_never_a_panic() {
+        let ok = "ab".repeat(32);
+        assert_eq!(parse_sha256(&format!("sha256:{ok}")).unwrap(), [0xab; 32]);
+        let upper = ok.to_ascii_uppercase();
+        assert_eq!(
+            parse_sha256(&format!("sha256:{upper}")).unwrap(),
+            [0xab; 32]
+        );
+        let zeros = |n: usize| "0".repeat(n);
+        // Each is 64 bytes after the prefix.
+        for hex in [
+            format!("\u{20ac}{}", zeros(61)),
+            format!("0\u{20ac}{}", zeros(60)),
+            "\u{e9}".repeat(32),
+            format!("+f{}", zeros(62)),
+            format!("{} f", zeros(62)),
+            format!("{}0g", zeros(62)),
+        ] {
+            assert_eq!(hex.len(), 64, "{hex}");
+            assert!(parse_sha256(&format!("sha256:{hex}")).is_err(), "{hex}");
+        }
+        assert!(parse_sha256(&format!("sha256:{}", zeros(63))).is_err());
+        assert!(parse_sha256(&format!("sha512:{ok}")).is_err());
+    }
 
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()

@@ -39,11 +39,20 @@ pub enum Action {
     OpenDemo,
     SaveAs,
     Settings,
+    SelectAll,
+    ClearSelection,
+    NudgeBack,
+    NudgeForward,
+    NudgeSecondBack,
+    NudgeSecondForward,
+    Copy,
+    Paste,
+    DuplicatePath,
 }
 
 impl Action {
     /// Every action, in the order the Keys page lists them.
-    pub const ALL: [Action; 21] = [
+    pub const ALL: [Action; 30] = [
         Self::PlayPause,
         Self::TickBack,
         Self::TickForward,
@@ -65,6 +74,15 @@ impl Action {
         Self::SaveAs,
         Self::Settings,
         Self::DebugOverlay,
+        Self::SelectAll,
+        Self::ClearSelection,
+        Self::NudgeBack,
+        Self::NudgeForward,
+        Self::NudgeSecondBack,
+        Self::NudgeSecondForward,
+        Self::Copy,
+        Self::Paste,
+        Self::DuplicatePath,
     ];
 
     pub fn label(self) -> &'static str {
@@ -90,6 +108,15 @@ impl Action {
             Self::OpenDemo => "Open demo",
             Self::SaveAs => "Save project as",
             Self::Settings => "Settings",
+            Self::SelectAll => "Select all keys of the path",
+            Self::ClearSelection => "Clear key selection",
+            Self::NudgeBack => "Move selected keys back 1 tick",
+            Self::NudgeForward => "Move selected keys forward 1 tick",
+            Self::NudgeSecondBack => "Move selected keys back 1 second",
+            Self::NudgeSecondForward => "Move selected keys forward 1 second",
+            Self::Copy => "Copy selected keys",
+            Self::Paste => "Paste keys at the playhead",
+            Self::DuplicatePath => "Duplicate path",
         }
     }
 }
@@ -104,6 +131,9 @@ pub struct Chord {
     pub shift: bool,
     #[serde(default)]
     pub ctrl: bool,
+    /// Added with multi-key editing; chords saved before it read as no Alt.
+    #[serde(default)]
+    pub alt: bool,
 }
 
 impl Chord {
@@ -112,6 +142,7 @@ impl Chord {
             key,
             shift: false,
             ctrl: false,
+            alt: false,
         }
     }
 
@@ -120,6 +151,7 @@ impl Chord {
             key,
             shift: true,
             ctrl: false,
+            alt: false,
         }
     }
 
@@ -128,6 +160,7 @@ impl Chord {
             key,
             shift: false,
             ctrl: true,
+            alt: false,
         }
     }
 
@@ -136,6 +169,25 @@ impl Chord {
             key,
             shift: true,
             ctrl: true,
+            alt: false,
+        }
+    }
+
+    pub const fn alt(key: KeyCode) -> Self {
+        Self {
+            key,
+            shift: false,
+            ctrl: false,
+            alt: true,
+        }
+    }
+
+    pub const fn alt_shift(key: KeyCode) -> Self {
+        Self {
+            key,
+            shift: true,
+            ctrl: false,
+            alt: true,
         }
     }
 }
@@ -227,6 +279,21 @@ impl Default for Bindings {
                 (Action::OpenDemo, Chord::ctrl_shift(KeyCode::KeyO)),
                 (Action::SaveAs, Chord::ctrl_shift(KeyCode::KeyS)),
                 (Action::Settings, Chord::ctrl(KeyCode::Comma)),
+                (Action::SelectAll, Chord::ctrl(KeyCode::KeyA)),
+                (Action::ClearSelection, Chord::key(KeyCode::Escape)),
+                (Action::Copy, Chord::ctrl(KeyCode::KeyC)),
+                (Action::Paste, Chord::ctrl(KeyCode::KeyV)),
+                (Action::DuplicatePath, Chord::ctrl(KeyCode::KeyD)),
+                (Action::NudgeBack, Chord::alt(KeyCode::ArrowLeft)),
+                (Action::NudgeForward, Chord::alt(KeyCode::ArrowRight)),
+                (
+                    Action::NudgeSecondBack,
+                    Chord::alt_shift(KeyCode::ArrowLeft),
+                ),
+                (
+                    Action::NudgeSecondForward,
+                    Chord::alt_shift(KeyCode::ArrowRight),
+                ),
             ],
         }
     }
@@ -256,7 +323,7 @@ impl Bindings {
                 .filter(|(a, _)| *a == action)
                 .map(|&(_, c)| c)
                 .collect();
-            v.sort_by_key(|c| (key_name::name(c.key), c.shift, c.ctrl));
+            v.sort_by_key(|c| (key_name::name(c.key), c.shift, c.ctrl, c.alt));
             v
         };
         let actions: Vec<(Action, Vec<Chord>)> = Action::ALL
@@ -306,19 +373,23 @@ impl Bindings {
     }
 
     /// Actions whose chord was just pressed. `just_pressed(key)`,
-    /// `shift_held` and `ctrl_held` come from the input state; kept as plain
-    /// values so the rules are testable without an `App`.
+    /// `shift_held`, `ctrl_held` and `alt_held` come from the input state;
+    /// kept as plain values so the rules are testable without an `App`.
+    /// Alt matches exactly like the other modifiers, so Alt+Left is not
+    /// Back 1 tick.
     pub fn fired(
         &self,
         just_pressed: impl Fn(KeyCode) -> bool,
         shift_held: bool,
         ctrl_held: bool,
+        alt_held: bool,
     ) -> Vec<Action> {
         let mut out = Vec::new();
         for &(a, c) in &self.actions {
             if !self.is_shadowed(c)
                 && c.shift == shift_held
                 && c.ctrl == ctrl_held
+                && c.alt == alt_held
                 && just_pressed(c.key)
                 && !out.contains(&a)
             {
@@ -372,6 +443,9 @@ pub fn chord_label(c: Chord) -> String {
     let mut s = String::new();
     if c.ctrl {
         s.push_str("Ctrl+");
+    }
+    if c.alt {
+        s.push_str("Alt+");
     }
     if c.shift {
         s.push_str("Shift+");
@@ -427,10 +501,10 @@ mod tests {
     fn shift_must_match() {
         let b = Bindings::default();
         let left = |k| k == KeyCode::ArrowLeft;
-        assert_eq!(b.fired(left, false, false), vec![Action::TickBack]);
-        assert_eq!(b.fired(left, true, false), vec![Action::SecondBack]);
-        assert_eq!(b.fired(left, false, true), vec![Action::PrevRound]);
-        assert!(b.fired(left, true, true).is_empty());
+        assert_eq!(b.fired(left, false, false, false), vec![Action::TickBack]);
+        assert_eq!(b.fired(left, true, false, false), vec![Action::SecondBack]);
+        assert_eq!(b.fired(left, false, true, false), vec![Action::PrevRound]);
+        assert!(b.fired(left, true, true, false).is_empty());
         assert!(b.shadowed().is_empty());
     }
 
@@ -438,11 +512,11 @@ mod tests {
     fn ctrl_must_match() {
         let b = Bindings::default();
         let z = |k| k == KeyCode::KeyZ;
-        assert!(b.fired(z, false, false).is_empty());
-        assert_eq!(b.fired(z, false, true), vec![Action::Undo]);
-        assert_eq!(b.fired(z, true, true), vec![Action::Redo]);
+        assert!(b.fired(z, false, false, false).is_empty());
+        assert_eq!(b.fired(z, false, true, false), vec![Action::Undo]);
+        assert_eq!(b.fired(z, true, true, false), vec![Action::Redo]);
         assert_eq!(
-            b.fired(|k| k == KeyCode::KeyY, false, true),
+            b.fired(|k| k == KeyCode::KeyY, false, true, false),
             vec![Action::Redo]
         );
     }
@@ -453,10 +527,13 @@ mod tests {
         b.actions
             .push((Action::PlayPause, Chord::key(KeyCode::KeyW)));
         assert_eq!(b.shadowed(), vec![Action::PlayPause]);
-        assert!(b.fired(|k| k == KeyCode::KeyW, false, false).is_empty());
+        assert!(
+            b.fired(|k| k == KeyCode::KeyW, false, false, false)
+                .is_empty()
+        );
         // The Space binding still works.
         assert_eq!(
-            b.fired(|k| k == KeyCode::Space, false, false),
+            b.fired(|k| k == KeyCode::Space, false, false, false),
             vec![Action::PlayPause]
         );
     }
@@ -466,10 +543,13 @@ mod tests {
         // S is a movement key, but Ctrl+S saves.
         let b = Bindings::default();
         assert_eq!(
-            b.fired(|k| k == KeyCode::KeyS, false, true),
+            b.fired(|k| k == KeyCode::KeyS, false, true, false),
             vec![Action::Save]
         );
-        assert!(b.fired(|k| k == KeyCode::KeyS, false, false).is_empty());
+        assert!(
+            b.fired(|k| k == KeyCode::KeyS, false, false, false)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -481,11 +561,14 @@ mod tests {
         assert_eq!(b.chords_label(Action::PlayPause), "K");
         assert_eq!(b.chords_label(Action::AddKeyframe), "");
         assert_eq!(
-            b.fired(|k| k == KeyCode::KeyK, false, false),
+            b.fired(|k| k == KeyCode::KeyK, false, false, false),
             vec![Action::PlayPause]
         );
         // Space no longer plays: a rebind replaces every chord of the action.
-        assert!(b.fired(|k| k == KeyCode::Space, false, false).is_empty());
+        assert!(
+            b.fired(|k| k == KeyCode::Space, false, false, false)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -503,8 +586,14 @@ mod tests {
         let mut b = Bindings::default();
         b.unbind(Action::Redo);
         assert_eq!(b.chords_label(Action::Redo), "");
-        assert!(b.fired(|k| k == KeyCode::KeyY, false, true).is_empty());
-        assert!(b.fired(|k| k == KeyCode::KeyZ, true, true).is_empty());
+        assert!(
+            b.fired(|k| k == KeyCode::KeyY, false, true, false)
+                .is_empty()
+        );
+        assert!(
+            b.fired(|k| k == KeyCode::KeyZ, true, true, false)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -536,10 +625,13 @@ mod tests {
         let r = reloaded(&b);
         assert_eq!(r.chords_label(Action::AddKeyframe), "");
         assert_eq!(
-            r.fired(|k| k == KeyCode::KeyK, false, false),
+            r.fired(|k| k == KeyCode::KeyK, false, false, false),
             vec![Action::PlayPause]
         );
-        assert!(r.fired(|k| k == KeyCode::Space, false, false).is_empty());
+        assert!(
+            r.fired(|k| k == KeyCode::Space, false, false, false)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -567,5 +659,84 @@ mod tests {
         assert_eq!(key_label(KeyCode::F3), "F3");
         let b = Bindings::default();
         assert_eq!(b.chords_label(Action::Redo), "Ctrl+Y / Ctrl+Shift+Z");
+        assert_eq!(chord_label(Chord::alt(KeyCode::ArrowLeft)), "Alt+Left");
+        assert_eq!(
+            chord_label(Chord::alt_shift(KeyCode::ArrowRight)),
+            "Alt+Shift+Right"
+        );
+    }
+
+    #[test]
+    fn no_two_default_chords_clash() {
+        let b = Bindings::default();
+        for (i, (a, c)) in b.actions.iter().enumerate() {
+            for (a2, c2) in &b.actions[i + 1..] {
+                assert!(c != c2 || a == a2, "{a:?} and {a2:?} share {c:?}");
+            }
+        }
+        assert!(b.shadowed().is_empty(), "{:?}", b.shadowed());
+        // Every action is listed and has a default chord.
+        for a in Action::ALL {
+            assert!(!b.chords_label(a).is_empty(), "{a:?} has no default chord");
+        }
+    }
+
+    #[test]
+    fn alt_must_match() {
+        let b = Bindings::default();
+        let left = |k| k == KeyCode::ArrowLeft;
+        // Alt+Left is the nudge, not Back 1 tick, and Left is not a nudge.
+        assert_eq!(b.fired(left, false, false, true), vec![Action::NudgeBack]);
+        assert_eq!(b.fired(left, false, false, false), vec![Action::TickBack]);
+        assert!(b.fired(left, false, true, true).is_empty());
+    }
+
+    #[test]
+    fn alt_chord_saves_and_old_chords_read_without_alt() {
+        let mut b = Bindings::default();
+        b.rebind(Action::Save, Chord::alt(KeyCode::KeyS));
+        let r = reloaded(&b);
+        assert_eq!(r.chords_label(Action::Save), "Alt+S");
+        // A file written before Alt existed has no `alt` field.
+        let old: Option<KeyOverrides> =
+            ron::from_str("Some((actions: [(Save, [(key: \"F5\", shift: true)])]))").unwrap();
+        let c = old.unwrap().actions[0].1[0];
+        assert_eq!(c.key, KeyCode::F5);
+        assert!(c.shift && !c.ctrl && !c.alt);
+    }
+
+    #[test]
+    fn copy_paste_and_duplicate_have_their_chords() {
+        let b = Bindings::default();
+        let only = |key| move |k| k == key;
+        assert_eq!(
+            b.fired(only(KeyCode::KeyC), false, true, false),
+            vec![Action::Copy]
+        );
+        assert_eq!(
+            b.fired(only(KeyCode::KeyV), false, true, false),
+            vec![Action::Paste]
+        );
+        assert_eq!(
+            b.fired(only(KeyCode::KeyD), false, true, false),
+            vec![Action::DuplicatePath]
+        );
+        // Without Ctrl they are free for flying (D) or nothing (C, V).
+        assert!(b.fired(only(KeyCode::KeyC), false, false, false).is_empty());
+        assert!(b.fired(only(KeyCode::KeyV), false, false, false).is_empty());
+        assert_eq!(Action::ALL.len(), 30);
+    }
+
+    #[test]
+    fn selection_keys_serialise() {
+        for k in [
+            KeyCode::Escape,
+            KeyCode::KeyA,
+            KeyCode::KeyC,
+            KeyCode::KeyV,
+            KeyCode::KeyD,
+        ] {
+            assert_eq!(key_name::parse(key_name::name(k)), Some(k));
+        }
     }
 }

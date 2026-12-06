@@ -145,6 +145,11 @@ struct Ground(Option<f64>);
 #[derive(Component)]
 struct DemoEntity;
 
+/// The map's scene, despawned when a map that failed to load is looked for
+/// again.
+#[derive(Component)]
+struct MapScene;
+
 #[derive(Component)]
 pub(crate) struct PlayerBody(pub(crate) u16);
 
@@ -246,15 +251,30 @@ fn reload_map(
     cfg: Res<AppConfig>,
     asset_server: Res<AssetServer>,
     mut map_status: ResMut<MapStatus>,
+    failed: Query<Entity, With<MapScene>>,
 ) {
     if reload.read().count() == 0 {
         return;
     }
     if let Some(demo) = demo
-        && matches!(*map_status, MapStatus::NotFound { .. })
+        && reloads(&map_status)
     {
+        // The failed load's scene goes, with its handle, so the file is read
+        // afresh and nothing is spawned twice.
+        for e in &failed {
+            commands.entity(e).despawn();
+        }
         *map_status = load_map(&mut commands, &cfg.0, &demo.0.info.map_name, &asset_server);
     }
+}
+
+/// Whether a reload looks for the map again: when it was missing, or its
+/// file failed to load (Sightline may have put a new one there). Pure.
+fn reloads(status: &MapStatus) -> bool {
+    matches!(
+        status,
+        MapStatus::NotFound { .. } | MapStatus::Failed { .. }
+    )
 }
 
 /// Find the demo's map in the map folder and start loading it.
@@ -279,7 +299,7 @@ fn load_map(
                     s.load_meshes = bevy::asset::RenderAssetUsages::RENDER_WORLD;
                 })
                 .load(GltfAssetLabel::Scene(0).from_asset(map_asset_path(&rel)));
-            commands.spawn((DemoEntity, WorldAssetRoot(handle.clone())));
+            commands.spawn((DemoEntity, MapScene, WorldAssetRoot(handle.clone())));
             MapStatus::Loading { path: rel, handle }
         }
         None if cfg.map_root.is_some() => MapStatus::NotFound {
@@ -517,6 +537,22 @@ fn draw_ground(status: Res<MapStatus>, ground: Res<Ground>, mut gizmos: Gizmos) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reload_looks_again_for_a_missing_or_failed_map_only() {
+        assert!(reloads(&MapStatus::NotFound {
+            map_name: "de_x".into()
+        }));
+        assert!(reloads(&MapStatus::Failed {
+            path: "de_x.glb".into(),
+            error: String::new()
+        }));
+        assert!(!reloads(&MapStatus::NoDemo));
+        assert!(!reloads(&MapStatus::NotConfigured));
+        assert!(!reloads(&MapStatus::Loaded {
+            path: "de_x.glb".into()
+        }));
+    }
 
     fn round(start: Option<i32>, end: i32, official: Option<i32>) -> RoundSpan {
         RoundSpan {

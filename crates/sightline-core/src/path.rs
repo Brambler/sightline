@@ -226,6 +226,54 @@ impl PathEvaluator {
     pub fn eval_tick(&self, tick: Tick) -> Option<CamPose> {
         self.eval_seconds(self.rate.seconds(tick))
     }
+
+    /// Campath time (seconds) of a demo tick, as [`Self::eval_tick`] uses.
+    pub fn seconds(&self, tick: Tick) -> f64 {
+        self.rate.seconds(tick)
+    }
+
+    /// The keys' campath times (seconds), in order.
+    pub fn key_seconds(&self) -> &[f64] {
+        self.x.times()
+    }
+
+    /// Every key's time, position and FOV (and the cubic spline built from
+    /// them) is a finite number. The wall check refuses to call a path with
+    /// a non-finite key clear.
+    pub fn is_finite(&self) -> bool {
+        [&self.x, &self.y, &self.z, &self.fov]
+            .iter()
+            .all(|c| c.is_finite())
+            && self.lower.is_finite()
+            && self.upper.is_finite()
+    }
+
+    /// How far the position curve between ticks `a` and `b` (both inside the
+    /// keys) can stray from the straight chord joining its two ends, Source
+    /// units. Per axis the linear-interpolation error of a C² curve is at
+    /// most `h²/8 · max|p''|` (`h` in seconds); the three axes combine as a
+    /// vector. Infinite when no bound is known (a linear path's key strictly
+    /// inside, non-finite values). The wall check uses it to prove a piece
+    /// of curve stays off every surface (research §26.7).
+    pub fn chord_deviation(&self, a: Tick, b: Tick) -> f64 {
+        self.chord_deviation_seconds(self.rate.seconds(a), self.rate.seconds(b))
+    }
+
+    /// [`Self::chord_deviation`] between campath times `sa` and `sb`
+    /// (seconds).
+    pub fn chord_deviation_seconds(&self, sa: f64, sb: f64) -> f64 {
+        let h = sb - sa;
+        let s = h * h / 8.0;
+        let d2: f64 = [&self.x, &self.y, &self.z]
+            .iter()
+            .map(|c| {
+                let e = c.curvature_bound(sa, sb) * s;
+                e * e
+            })
+            .sum();
+        let d = d2.sqrt();
+        if d.is_nan() { f64::INFINITY } else { d }
+    }
 }
 
 #[cfg(test)]
@@ -281,6 +329,53 @@ mod tests {
         p.rotation_interp = QuatInterp::SLinear;
         p.fov_interp = DoubleInterp::Linear;
         assert!(p.evaluator(TickRate::CS2_DEMO).is_some());
+    }
+
+    #[test]
+    fn chord_deviation_bounds_the_curve() {
+        let mut p = CameraPath::new("a");
+        let xs = [120.0, 20.0, 20.0, 120.0, -300.0, 50.0];
+        for (i, x) in xs.iter().enumerate() {
+            let mut k = key(i as i32 * 3, *x);
+            k.pos[1] = (i as f64 * 1.7).sin() * 80.0;
+            p.insert(k);
+        }
+        let rate = TickRate::CS2_DEMO;
+        let e = p.evaluator(rate).unwrap();
+        let at = |t: f64| e.eval_tick(Tick::new(t)).unwrap().pos;
+        // Pieces of every size, inside one key gap and across keys.
+        for (a, b) in [
+            (0.0, 15.0),
+            (2.0, 4.0),
+            (3.1, 3.4),
+            (7.5, 13.25),
+            (0.0, 0.5),
+        ] {
+            let dev = e.chord_deviation(Tick::new(a), Tick::new(b));
+            assert!(dev.is_finite(), "{a}..{b}");
+            let (pa, pb) = (at(a), at(b));
+            for k in 0..=1000 {
+                let s = f64::from(k) / 1000.0;
+                let q = at(a + (b - a) * s);
+                let off: f64 = (0..3)
+                    .map(|i| (q[i] - (pa[i] + (pb[i] - pa[i]) * s)).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                assert!(off <= dev + 1e-9, "{a}..{b} at {s}: {off} > {dev}");
+            }
+        }
+        // Linear: straight between keys, a kink at a key strictly inside.
+        p.position_interp = DoubleInterp::Linear;
+        let e = p.evaluator(rate).unwrap();
+        assert_eq!(e.chord_deviation(Tick::new(1.0), Tick::new(3.0)), 0.0);
+        assert!(
+            e.chord_deviation(Tick::new(1.0), Tick::new(4.0))
+                .is_infinite()
+        );
+        assert!(
+            e.chord_deviation(Tick::new(f64::NAN), Tick::new(4.0))
+                .is_infinite()
+        );
     }
 
     #[test]

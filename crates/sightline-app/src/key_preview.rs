@@ -71,6 +71,18 @@ pub struct KeyPreview {
     /// The player the preview is looking out of (a POV shot's), whose body
     /// the scene hides.
     pub eyes: Option<u16>,
+    /// The wall check's fix under the mouse: the preview shows its camera
+    /// instead of the key's (`wall_check`, which sets and clears it).
+    pub fix: Option<FixPreview>,
+}
+
+/// What the wall check's hovered fix shows in the preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FixPreview {
+    /// The fixed path's camera at the spot the check found worst.
+    pub pose: CamPose,
+    pub tick: Tick,
+    pub label: &'static str,
 }
 
 /// The image size for a preview `width` points wide at `aspect` (width /
@@ -195,6 +207,7 @@ fn spawn_preview(
         want: UVec2::ZERO,
         hidden: false,
         eyes: None,
+        fix: None,
     });
 }
 
@@ -219,7 +232,11 @@ fn update_preview(
     let subject = demo
         .as_ref()
         .and_then(|d| subject(&doc, &sel, &d.0, playback.tick));
-    let pose = subject.and_then(|s| s.pose());
+    let fix = preview.fix;
+    let pose = fix
+        .map(|f| f.pose)
+        .or_else(|| subject.and_then(|s| s.pose()));
+    let subject = subject.filter(|_| fix.is_none());
     let on = showing(demo.is_some(), pose.is_some(), &view, preview.hidden)
         && preview.want.min_element() > 0;
     if camera.is_active != on {
@@ -273,6 +290,57 @@ pub fn header(index: usize, key: &CameraKey, first: Tick, rate: TickRate) -> Str
     )
 }
 
+/// The panel while a wall-check fix is hovered: its camera at the worst spot.
+#[allow(clippy::too_many_arguments)]
+fn fix_panel(
+    ctx: &egui::Context,
+    rest: egui::Rect,
+    view: &PathView,
+    preview: &mut KeyPreview,
+    fix: FixPreview,
+    rate: TickRate,
+    doc: &Document,
+    sel: &Selection,
+) {
+    let aspect = view.frame_aspect();
+    let width = PREVIEW_WIDTH.min((rest.width() - 20.0).max(80.0));
+    preview.want = image_size(width, aspect, ctx.pixels_per_point());
+    let secs = doc
+        .paths
+        .get(sel.path)
+        .and_then(|p| p.keys().first())
+        .map(|k| rate.seconds(Tick::new(fix.tick.0 - k.tick.0)));
+    let title = match secs {
+        Some(s) => format!("{} · tick {} · +{s:.2} s", fix.label, fix.tick.0.round()),
+        None => format!("{} · tick {}", fix.label, fix.tick.0.round()),
+    };
+    let corner = egui::pos2(rest.min.x + 10.0, rest.max.y - 10.0);
+    egui::Area::new(egui::Id::new("key-preview"))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .fixed_pos(corner)
+        .order(egui::Order::Middle)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(theme::tint(theme::S1, 235))
+                .stroke(egui::Stroke::new(1.0, theme::egui_rgb(theme::LINE)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    ui.label(egui::RichText::new(title).color(theme::egui_rgb(theme::TEXT)));
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        preview.texture,
+                        egui::vec2(width, width / aspect),
+                    )));
+                    ui.label(
+                        egui::RichText::new("If you pick this fix; players as at the playhead")
+                            .small()
+                            .color(theme::egui_rgb(theme::MUTED)),
+                    );
+                });
+        });
+}
+
 /// Draw the preview panel (or, when hidden, the button that brings it back)
 /// at the bottom-left of the viewport `rest`.
 #[allow(clippy::too_many_arguments)]
@@ -287,6 +355,13 @@ pub fn panel(
     preview: &mut KeyPreview,
     hud: bool,
 ) {
+    if let Some(fix) = preview.fix
+        && !preview.hidden
+        && view.pose.is_none()
+    {
+        fix_panel(ctx, rest, view, preview, fix, tl.tick_rate(), doc, sel);
+        return;
+    }
     let Some(subject) = subject(doc, sel, tl, playback.tick) else {
         return;
     };

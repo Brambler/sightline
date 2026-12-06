@@ -76,12 +76,18 @@ fn settings_window(
     if let Some(action) = state.capturing {
         let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
         let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+        let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
         if let Some(&key) = keys.get_just_pressed().find(|k| !MODIFIERS.contains(k)) {
             state.capturing = None;
             if key == KeyCode::Escape {
                 state.note = None;
             } else {
-                let chord = Chord { key, shift, ctrl };
+                let chord = Chord {
+                    key,
+                    shift,
+                    ctrl,
+                    alt,
+                };
                 let lost = bindings.rebind(action, chord);
                 state.note = Some(if lost.is_empty() {
                     format!("{} is now {}.", action.label(), chord_label(chord))
@@ -522,6 +528,15 @@ fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
         )
         .changed();
     save |= ui
+        .checkbox(
+            &mut user.settings.always_replace_paste,
+            "Replace keys without asking when pasting onto taken ticks",
+        )
+        .on_hover_text(
+            "Off: pasting onto ticks that already hold keys asks first. On: they are replaced, a toast says so, and Undo puts them back.",
+        )
+        .changed();
+    save |= ui
         .add_enabled(
             !user.settings.reduce_motion,
             egui::Checkbox::new(
@@ -538,9 +553,26 @@ fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
         )
         .changed();
     ui.horizontal(|ui| {
+        ui.label("When a demo's map is missing");
+        let before = user.settings.missing_map;
+        egui::ComboBox::from_id_salt("missing_map")
+            .selected_text(user.settings.missing_map.label())
+            .show_ui(ui, |ui| {
+                for choice in crate::settings::MissingMap::ALL {
+                    ui.selectable_value(&mut user.settings.missing_map, choice, choice.label());
+                }
+            })
+            .response
+            .on_hover_text(
+                "Import runs Source2Viewer-CLI on CS2's own files; it still asks if the CLI or CS2 can't be found.",
+            );
+        save |= user.settings.missing_map != before;
+    });
+    ui.horizontal(|ui| {
         ui.label("UI scale");
         let r = ui.add(
             egui::Slider::new(&mut user.settings.ui_scale, 0.75..=2.0)
+                .clamping(egui::SliderClamping::Edits)
                 .step_by(0.05)
                 .fixed_decimals(2),
         );

@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -89,6 +90,8 @@ pub struct MapTextures {
     job: Option<JoinHandle<Result<Read_>>>,
     started: Option<Instant>,
     by_primitive: HashMap<MapPrimitive, Handle<StandardMaterial>>,
+    /// Meshes resolved of the glb's meshes, for the loading panel.
+    pub progress: Arc<crate::loading::Counter>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -295,9 +298,11 @@ fn start_reading(
         }
     };
     let formats = support.map_or(CompressedImageFormats::NONE, |s| s.0);
+    tex.progress = Arc::new(crate::loading::Counter::default());
+    let progress = Arc::clone(&tex.progress);
     let job = std::thread::Builder::new()
         .name("sightline-map-textures".into())
-        .spawn(move || read_textures(&glb, &vpks, &map_name, formats));
+        .spawn(move || read_textures(&glb, &vpks, &map_name, formats, &progress));
     match job {
         Ok(job) => {
             tex.job = Some(job);
@@ -466,6 +471,7 @@ fn read_textures(
     vpks: &[PathBuf; 2],
     map: &str,
     formats: CompressedImageFormats,
+    progress: &crate::loading::Counter,
 ) -> Result<Read_> {
     let json = gltf_json(glb)?;
     let doc = gltf::Gltf::from_slice_without_validation(&json)
@@ -482,7 +488,9 @@ fn read_textures(
         Ok(n) => out.coverage.aggregates = n,
         Err(e) => warn!("map textures: reading the world of {map}: {e}"),
     }
+    progress.set_total(doc.meshes().len());
     for mesh in doc.meshes() {
+        progress.tick();
         let count = mesh.primitives().len();
         let c = &mut out.coverage;
         c.primitives += count;
@@ -533,22 +541,48 @@ fn read_textures(
     Ok(out)
 }
 
+/// The largest glTF JSON read: a `.gltf` file, or a `.glb`'s JSON chunk.
+/// Real map exports' JSON is a few MB; this keeps a corrupt header from
+/// asking for gigabytes.
+const MAX_JSON: u64 = 256 << 20;
+
 /// The glTF JSON: a `.glb`'s first chunk (glTF 2.0 §4.4), or a whole
-/// `.gltf`. The binary chunk is never read.
+/// `.gltf`. The binary chunk is never read. Everything is read through the one
+/// open handle, never by reopening the path, and no more than [`MAX_JSON`] is
+/// ever taken from it, so a file replaced, grown or truncated while this runs
+/// is an error, not a bypass of the cap or a panic.
 pub fn gltf_json(path: &Path) -> Result<Vec<u8>> {
-    let mut f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
-    let mut head = [0u8; 20];
-    let n = f.read(&mut head)?;
-    if n < 4 || &head[..4] != b"glTF" {
-        return Ok([&head[..n], &std::fs::read(path)?[n..]].concat());
+    let f = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let size = f.metadata()?.len();
+    read_gltf_json(f, size, MAX_JSON).with_context(|| format!("reading {}", path.display()))
+}
+
+/// [`gltf_json`] over any reader: `size` is what the source claimed (a file's
+/// length) and `max` the cap.
+fn read_gltf_json<R: Read>(mut f: R, size: u64, max: u64) -> Result<Vec<u8>> {
+    let mut head = Vec::with_capacity(20);
+    (&mut f).take(20).read_to_end(&mut head)?;
+    if !head.starts_with(b"glTF") {
+        // A `.gltf`: the whole file, but never more than `max` of it.
+        (&mut f)
+            .take(max.saturating_add(1).saturating_sub(head.len() as u64))
+            .read_to_end(&mut head)?;
+        if head.len() as u64 > max {
+            bail!("too large to be glTF JSON (over {max} bytes)");
+        }
+        return Ok(head);
     }
-    glb_json_len(&head)
-        .and_then(|len| {
-            let mut json = vec![0; len];
-            f.read_exact(&mut json).ok()?;
-            Some(json)
-        })
-        .with_context(|| format!("{} is not a glTF 2.0 binary", path.display()))
+    let len = <&[u8; 20]>::try_from(head.as_slice())
+        .ok()
+        .and_then(glb_json_len)
+        .filter(|&len| len as u64 <= max && len as u64 <= size.saturating_sub(20))
+        .context("not a glTF 2.0 binary")?;
+    let mut json = Vec::new();
+    (&mut f).take(len as u64).read_to_end(&mut json)?;
+    if json.len() != len {
+        bail!("not a glTF 2.0 binary: cut short");
+    }
+    Ok(json)
 }
 
 /// The JSON chunk's length from a glb's first 20 bytes: magic, version 2,
@@ -607,6 +641,68 @@ fn read_texture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
+
+    /// A glb's first 20 bytes claiming a JSON chunk of `len`, then `body`.
+    fn glb_head(len: u32, body: &[u8]) -> Vec<u8> {
+        let mut v = b"glTF".to_vec();
+        v.extend_from_slice(&2u32.to_le_bytes());
+        v.extend_from_slice(&(20 + len).to_le_bytes());
+        v.extend_from_slice(&len.to_le_bytes());
+        v.extend_from_slice(b"JSON");
+        v.extend_from_slice(body);
+        v
+    }
+
+    #[test]
+    fn gltf_json_reads_through_one_handle_and_never_past_the_cap() {
+        // A .gltf: all of it, up to the cap, and no more.
+        let text = br#"{"asset":{"version":"2.0"}}"#;
+        let got = read_gltf_json(Cursor::new(&text[..]), text.len() as u64, 64).unwrap();
+        assert_eq!(got, text);
+        let at_cap = vec![b' '; 64];
+        assert_eq!(
+            read_gltf_json(Cursor::new(&at_cap), 64, 64).unwrap().len(),
+            64
+        );
+        // The file grew after its size was read: still stopped at the cap, and
+        // never reads more than cap + 1 of an endless source.
+        let endless = std::io::repeat(b' ');
+        let err = read_gltf_json(endless, 10, 64).unwrap_err();
+        assert!(format!("{err:#}").contains("too large"), "{err:#}");
+        // Short or empty files are fine to read; the parser rejects them later.
+        assert!(
+            read_gltf_json(Cursor::new(&b""[..]), 0, 64)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            read_gltf_json(Cursor::new(&b"{}"[..]), 2, 64).unwrap(),
+            b"{}"
+        );
+    }
+
+    #[test]
+    fn a_glb_json_chunk_that_lies_is_an_error_not_a_panic() {
+        let json = br#"{"asset":{"version":"2.0"}}"#;
+        let ok = glb_head(json.len() as u32, json);
+        let got = read_gltf_json(Cursor::new(&ok), ok.len() as u64, 1 << 20).unwrap();
+        assert_eq!(got, json);
+        // The file was cut after its size was read: fewer bytes than the header says.
+        let cut = &ok[..ok.len() - 5];
+        assert!(read_gltf_json(Cursor::new(cut), ok.len() as u64, 1 << 20).is_err());
+        // A length past the file's end, or over the cap.
+        let long = glb_head(1000, json);
+        assert!(read_gltf_json(Cursor::new(&long), long.len() as u64, 1 << 20).is_err());
+        assert!(read_gltf_json(Cursor::new(&ok), ok.len() as u64, 8).is_err());
+        // Magic with a header cut short, and a wrong version or chunk type.
+        for n in 4..20 {
+            assert!(read_gltf_json(Cursor::new(&ok[..n]), n as u64, 1 << 20).is_err());
+        }
+        let mut v1 = ok.clone();
+        v1[4] = 1;
+        assert!(read_gltf_json(Cursor::new(&v1), v1.len() as u64, 1 << 20).is_err());
+    }
 
     #[test]
     fn glb_header_gives_json_length() {

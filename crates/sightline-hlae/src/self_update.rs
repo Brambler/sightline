@@ -354,6 +354,20 @@ pub fn start_install(msi: &Path, log: &Path, exe: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_sha_file_whose_hash_is_not_hex_is_an_error_never_a_panic() {
+        let name = "Sightline-9.9.9-x64.msi";
+        for hash in [
+            format!("\u{20ac}{}", "0".repeat(61)),
+            format!("+f{}", "0".repeat(62)),
+        ] {
+            assert!(
+                parse_sha_file(&format!("{hash}  {name}\n"), name).is_err(),
+                "{hash}"
+            );
+        }
+    }
+
     fn v(s: &str) -> Version {
         Version::parse(s).unwrap()
     }

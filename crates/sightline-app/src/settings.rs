@@ -22,6 +22,13 @@
 //!   (`last_update_check`, Unix seconds). `skipped_version` is a release the
 //!   user chose to skip; `installing_update` is the version handed to the
 //!   installer, checked on the next start (`app_update`).
+//! - `missing_map` (`Ask`, `Import` or `Grid`; Settings > Interface, default
+//!   `Ask`): what to do when a loaded demo's map isn't in the map folder
+//!   (`loading`).
+//! - `always_replace_paste` (Settings > Interface, default off): pasting
+//!   keys onto ticks that already hold keys replaces them without asking
+//!   (the toast says so and Undo puts them back). The paste prompt's
+//!   "Always replace" box, offered from the second Replace, turns it on.
 //! - `paths`: install and folder paths set in Settings > Paths. The command
 //!   line and `sightline.local.ron` win over them.
 //! - `keys`: the actions rebound or unbound in Settings > Keys, each with
@@ -51,6 +58,8 @@
 //!     last_update_check: 1764500000,
 //!     skipped_version: None,
 //!     installing_update: None,
+//!     missing_map: Ask,
+//!     always_replace_paste: false,
 //!     paths: (hlae_dir: Some("D:\\HLAE")),
 //!     keys: Some((actions: [(Redo, []), (Save, [(key: "F5")])])),
 //! )
@@ -113,8 +122,38 @@ pub struct UserSettings {
     /// The version handed to the installer before Sightline closed; the
     /// next start says whether it installed, then clears it.
     pub installing_update: Option<String>,
+    /// What to do when a demo's map isn't in the map folder (`loading`).
+    pub missing_map: MissingMap,
+    /// Paste keys over keys already on those ticks without asking
+    /// (`editor::paste`; the toast says so and Undo puts them back).
+    pub always_replace_paste: bool,
     pub paths: UserPaths,
     pub keys: Option<crate::bindings::KeyOverrides>,
+}
+
+/// What Sightline does when a loaded demo's map has no `.glb` yet.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MissingMap {
+    /// Show the missing-map prompt.
+    #[default]
+    Ask,
+    /// Import it from CS2 without asking (the prompt still shows when the
+    /// CLI or CS2 can't be found).
+    Import,
+    /// Draw the ground grid, with no prompt.
+    Grid,
+}
+
+impl MissingMap {
+    pub const ALL: [MissingMap; 3] = [Self::Ask, Self::Import, Self::Grid];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask me",
+            Self::Import => "Import it from CS2",
+            Self::Grid => "Use the grid",
+        }
+    }
 }
 
 impl Default for UserSettings {
@@ -136,6 +175,8 @@ impl Default for UserSettings {
             last_update_check: 0,
             skipped_version: None,
             installing_update: None,
+            missing_map: MissingMap::Ask,
+            always_replace_paste: false,
             paths: UserPaths::default(),
             keys: None,
         }
@@ -466,6 +507,19 @@ mod tests {
     }
 
     #[test]
+    fn always_replace_paste_round_trips_and_old_files_lack_it() {
+        let s = UserSettings::from_ron("(always_replace_paste: true)").unwrap();
+        assert!(s.always_replace_paste);
+        let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
+        assert!(back.always_replace_paste);
+        assert_eq!(back, s);
+        // A file written before the setting existed asks, as before.
+        let old = UserSettings::from_ron("(version: 1)").unwrap();
+        assert!(!old.always_replace_paste);
+        assert!(!UserSettings::default().always_replace_paste);
+    }
+
+    #[test]
     fn short_files_fill_in_defaults() {
         let s = UserSettings::from_ron(
             r#"(presets: [(name: "1440p 120", settings: (fps: 120.0, width: 2560, height: 1440))])"#,
@@ -502,8 +556,42 @@ mod tests {
         assert!(s.check_for_updates, "older files check for updates");
         assert_eq!(s.last_update_check, 0);
         assert!(s.skipped_version.is_none() && s.installing_update.is_none());
+        assert!(
+            !s.always_replace_paste,
+            "older files still ask before replacing"
+        );
         assert!(s.recent.is_empty() && s.demo_folders.is_empty() && s.keys.is_none());
         assert_eq!(s.paths, UserPaths::default());
+        assert_eq!(
+            s.missing_map,
+            MissingMap::Ask,
+            "older files get the prompt, not a silent import"
+        );
+    }
+
+    #[test]
+    fn missing_map_round_trips_and_old_files_still_load() {
+        for choice in MissingMap::ALL {
+            let s = UserSettings {
+                missing_map: choice,
+                ..UserSettings::default()
+            };
+            let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
+            assert_eq!(back.missing_map, choice);
+            assert_eq!(back, s);
+        }
+        let s = UserSettings::from_ron("(version: 1, missing_map: Grid)").unwrap();
+        assert_eq!(s.missing_map, MissingMap::Grid);
+        let s = UserSettings::from_ron("(version: 1, missing_map: Import)").unwrap();
+        assert_eq!(s.missing_map, MissingMap::Import);
+        // A file from before the setting existed parses and keeps its data.
+        let s = UserSettings::from_ron("(version: 1, ui_scale: 1.5, show_start_screen: false)")
+            .unwrap();
+        assert_eq!(s.missing_map, MissingMap::Ask);
+        assert_eq!(s.ui_scale, 1.5);
+        assert!(!s.show_start_screen);
+        // A newer file is still refused (so it is never overwritten).
+        assert!(UserSettings::from_ron("(version: 2, missing_map: Grid)").is_err());
     }
 
     #[test]

@@ -95,6 +95,22 @@ pub enum DoubleChannel {
 }
 
 impl DoubleChannel {
+    /// The key times.
+    pub fn times(&self) -> &[f64] {
+        match self {
+            Self::Linear { t, .. } | Self::Cubic { t, .. } => t,
+        }
+    }
+
+    /// Every key time, value and second derivative is a finite number.
+    pub fn is_finite(&self) -> bool {
+        let all = |s: &[f64]| s.iter().all(|x| x.is_finite());
+        match self {
+            Self::Linear { t, v } => all(t) && all(v),
+            Self::Cubic { t, v, y2 } => all(t) && all(v) && all(y2),
+        }
+    }
+
     /// `None` when HLAE's `CanEval()` would be false (too few keys).
     /// `t` must be strictly increasing.
     pub fn new(mode: DoubleInterp, t: Vec<f64>, v: Vec<f64>) -> Option<Self> {
@@ -128,6 +144,42 @@ impl DoubleChannel {
                 (1.0 - (x - lower_t) / delta_t) * lower_v + ((x - lower_t) / delta_t) * upper_v
             }
             Self::Cubic { t, v, y2 } => spline::splint(t, v, y2, x),
+        }
+    }
+
+    /// An upper bound on `|v''|` (per second²) anywhere in `[a, b]`, for the
+    /// wall check's chord bound. A cubic's second derivative is linear
+    /// between keys, `y2[i]` at key `i`, and continuous across keys (the
+    /// spline is C²), so the largest `|y2|` of the pieces `[a, b]` touches
+    /// bounds it; `splint` extends the end pieces outside the keys, and so do
+    /// those pieces' `y2`. A linear channel is straight between keys (0) but
+    /// kinks at a key strictly inside `(a, b)`: infinite then. Non-finite
+    /// values give infinity, never a small bound.
+    pub fn curvature_bound(&self, a: f64, b: f64) -> f64 {
+        if !(a.is_finite() && b.is_finite()) {
+            return f64::INFINITY;
+        }
+        let (a, b) = (a.min(b), a.max(b));
+        match self {
+            Self::Linear { t, .. } => {
+                if t.iter().any(|&k| a < k && k < b) {
+                    f64::INFINITY
+                } else {
+                    0.0
+                }
+            }
+            Self::Cubic { t, y2, .. } => {
+                let lo = spline::bisect(t, a);
+                let hi = (spline::bisect(t, b) + 1).min(y2.len() - 1);
+                let mut m: f64 = 0.0;
+                for v in &y2[lo..=hi] {
+                    if !v.is_finite() {
+                        return f64::INFINITY;
+                    }
+                    m = m.max(v.abs());
+                }
+                m
+            }
         }
     }
 }

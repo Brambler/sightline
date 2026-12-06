@@ -114,6 +114,27 @@ fn parse_cache_and_seek_a_real_demo() {
         pct(airborne),
         pct(body_differs),
     );
+    // The highlight finder (research §19.11): counts by kind, no names.
+    let t = Instant::now();
+    let moments = sightline_demo::highlights::find(tl);
+    let mut by_tag = std::collections::BTreeMap::new();
+    for m in &moments {
+        for tag in &m.tags {
+            *by_tag.entry(tag.label()).or_insert(0u32) += 1;
+        }
+    }
+    println!(
+        "{} highlight moments in {:.3}s; by tag {by_tag:?}",
+        moments.len(),
+        t.elapsed().as_secs_f64()
+    );
+    assert!(moments.windows(2).all(|w| w[0].score >= w[1].score));
+    for m in &moments {
+        assert!(!m.kills.is_empty() && !m.tags.is_empty());
+        let first = tl.kills[m.first_kill()].tick;
+        assert!(m.start <= first && first <= m.end, "moment range");
+    }
+
     assert!(max_players >= 2);
     assert!(
         with_agent * 100 >= poses * 95,

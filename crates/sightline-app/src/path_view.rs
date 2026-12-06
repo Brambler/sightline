@@ -367,8 +367,14 @@ pub fn draw_paths(
             }
         }
         for (ki, key) in path.keys().iter().enumerate() {
-            let selected = active && sel.key == Some(ki);
-            let c = if selected { start } else { color };
+            // The active key is amber, the other selected keys paler.
+            let c = if active && sel.key == Some(ki) {
+                start
+            } else if active && sel.is_selected(ki, key) {
+                start.with_alpha(0.6)
+            } else {
+                color
+            };
             draw_frustum(&mut gizmos, key, aspect, c);
         }
     }

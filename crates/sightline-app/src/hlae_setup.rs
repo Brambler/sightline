@@ -25,6 +25,7 @@ use sightline_hlae::launch::DEFAULT_HLAE_DIR;
 use sightline_hlae::update::{self, Offer, Release, Version};
 
 use crate::demo::AppConfig;
+use crate::map_import;
 use crate::menu::Windows;
 use crate::settings::UserSettingsFile;
 use crate::start_screen::DemoScan;
@@ -99,7 +100,7 @@ pub struct HlaeSetup {
 
 impl HlaeSetup {
     fn snapshot(&self) -> Shared {
-        self.shared.lock().map(|s| s.clone()).unwrap_or_default()
+        map_import::lock_tolerant(&self.shared).clone()
     }
 
     /// Checking, downloading or running setup, or reading the installed
@@ -119,39 +120,84 @@ impl HlaeSetup {
 
     /// Read the installed version and FFmpeg (registry and files only).
     fn read_local(&self, hlae_dir: PathBuf) {
-        let shared = self.shared.clone();
-        if let Ok(mut s) = shared.lock() {
+        self.read_local_with(move || local_state(&hlae_dir));
+    }
+
+    /// `read_local`, with the reading passed in (for tests). `reading_local`
+    /// always ends false, a panic included.
+    fn read_local_with(&self, read: impl FnOnce() -> Local + Send + 'static) {
+        {
+            let mut s = map_import::lock_tolerant(&self.shared);
             if s.reading_local {
                 return;
             }
             s.reading_local = true;
         }
-        std::thread::spawn(move || {
-            let local = local_state(&hlae_dir);
-            if let Ok(mut s) = shared.lock() {
-                s.local = Some(local);
-                s.reading_local = false;
+        let shared = self.shared.clone();
+        map_import::spawn_worker("HLAE install check", read, move |out| {
+            let mut s = map_import::lock_tolerant(&shared);
+            match out {
+                Ok(local) => s.local = Some(local),
+                Err(e) => bevy::log::warn!("{e}"),
             }
+            s.reading_local = false;
         });
     }
 
     fn check(&self, hlae_dir: PathBuf) {
+        self.check_with(move || (local_state(&hlae_dir), update::fetch_latest()));
+    }
+
+    /// `check`, with the local state and the latest release's reading
+    /// passed in (for tests). The step always ends `Checked` or `Failed`, a
+    /// panic included.
+    fn check_with(
+        &self,
+        fetch: impl FnOnce() -> (Local, anyhow::Result<Release>) + Send + 'static,
+    ) {
         self.set_step(Step::Checking);
         let shared = self.shared.clone();
-        std::thread::spawn(move || {
-            let local = local_state(&hlae_dir);
-            let step = match update::fetch_latest() {
-                Ok(r) => Step::Checked(Box::new(r)),
-                Err(e) => Step::Failed(format!("{e:#}")),
+        map_import::spawn_worker("HLAE update check", fetch, move |out| {
+            let mut s = map_import::lock_tolerant(&shared);
+            let step = match out {
+                Ok((local, latest)) => {
+                    s.local = Some(local);
+                    match latest {
+                        Ok(r) => Step::Checked(Box::new(r)),
+                        Err(e) => Step::Failed(format!("{e:#}")),
+                    }
+                }
+                Err(e) => Step::Failed(e),
             };
-            if let Ok(mut s) = shared.lock() {
-                s.local = Some(local);
-                s.step = step;
-            }
+            s.step = step;
         });
     }
 
     fn install(&mut self, release: Release, hlae_dir: PathBuf) {
+        self.install_with(
+            release,
+            hlae_dir,
+            update::download_and_verify,
+            update::run_setup,
+        );
+    }
+
+    /// `install`, with the download and the setup passed in (for tests).
+    /// The step always ends `Finished` or `Failed`, a panic included.
+    fn install_with(
+        &mut self,
+        release: Release,
+        hlae_dir: PathBuf,
+        get: impl FnOnce(
+            &Release,
+            &Path,
+            update::Progress<'_>,
+            &AtomicBool,
+        ) -> anyhow::Result<update::Verified>
+        + Send
+        + 'static,
+        setup: impl FnOnce(&update::Verified) -> anyhow::Result<Option<i32>> + Send + 'static,
+    ) {
         self.cancel.store(false, Ordering::Relaxed);
         self.rescanned = false;
         let release = Box::new(release);
@@ -161,30 +207,26 @@ impl HlaeSetup {
             total: release.setup.size,
         });
         let shared = self.shared.clone();
+        let progress_to = self.shared.clone();
         let cancel = self.cancel.clone();
-        std::thread::spawn(move || {
+        let work = move || {
             let before = update::installed_version(&hlae_dir);
             let dir = update::download_dir(&release.version);
             let mut progress = |got, total| {
-                if let Ok(mut s) = shared.lock()
-                    && let Step::Downloading {
-                        got: g, total: t, ..
-                    } = &mut s.step
+                if let Step::Downloading {
+                    got: g, total: t, ..
+                } = &mut map_import::lock_tolerant(&progress_to).step
                 {
                     *g = got;
                     *t = total;
                 }
             };
-            let verified = match update::download_and_verify(&release, &dir, &mut progress, &cancel)
-            {
+            let verified = match get(&release, &dir, &mut progress, &cancel) {
                 Ok(v) => v,
-                Err(e) => {
-                    set_step(&shared, Step::Failed(format!("{e:#}")));
-                    return;
-                }
+                Err(e) => return (None, Step::Failed(format!("{e:#}"))),
             };
-            set_step(&shared, Step::Installing(release.clone()));
-            let step = match update::run_setup(&verified) {
+            set_step(&progress_to, Step::Installing(release.clone()));
+            let step = match setup(&verified) {
                 Ok(exit) => Step::Finished {
                     release,
                     before,
@@ -192,19 +234,26 @@ impl HlaeSetup {
                 },
                 Err(e) => Step::Failed(format!("{e:#}")),
             };
-            let local = local_state(&hlae_dir);
-            if let Ok(mut s) = shared.lock() {
-                s.local = Some(local);
-                s.step = step;
-            }
+            (Some(local_state(&hlae_dir)), step)
+        };
+        map_import::spawn_worker("HLAE install", work, move |out| {
+            let mut s = map_import::lock_tolerant(&shared);
+            let step = match out {
+                Ok((local, step)) => {
+                    if let Some(local) = local {
+                        s.local = Some(local);
+                    }
+                    step
+                }
+                Err(e) => Step::Failed(e),
+            };
+            s.step = step;
         });
     }
 }
 
 fn set_step(shared: &Mutex<Shared>, step: Step) {
-    if let Ok(mut s) = shared.lock() {
-        s.step = step;
-    }
+    map_import::lock_tolerant(shared).step = step;
 }
 
 fn local_state(hlae_dir: &Path) -> Local {
@@ -476,6 +525,75 @@ fn step_ui(ui: &mut egui::Ui, setup: &mut HlaeSetup, state: &Shared, dir: &Path)
 mod tests {
     use super::*;
     use sightline_hlae::update::Asset;
+
+    /// The state once no worker runs (waits up to 10 s).
+    fn settled(setup: &HlaeSetup) -> Shared {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while setup.is_working() {
+            assert!(std::time::Instant::now() < until, "still working");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        setup.snapshot()
+    }
+
+    #[test]
+    fn an_hlae_worker_that_panics_ends_failed_never_working() {
+        let failed = |s: &Shared| matches!(&s.step, Step::Failed(e) if e.contains("boom"));
+        let setup = HlaeSetup::default();
+        setup.check_with(|| panic!("boom"));
+        let s = settled(&setup);
+        assert!(failed(&s), "{:?}", s.step);
+
+        let mut setup = HlaeSetup::default();
+        setup.install_with(
+            release("9.9.9"),
+            PathBuf::from("no HLAE here"),
+            |_, _, progress, _| {
+                progress(1, 2);
+                panic!("boom")
+            },
+            |_| Ok(Some(0)),
+        );
+        let s = settled(&setup);
+        assert!(failed(&s), "{:?}", s.step);
+
+        let mut setup = HlaeSetup::default();
+        setup.install_with(
+            release("9.9.9"),
+            PathBuf::from("no HLAE here"),
+            |_, dir, _, _| {
+                Ok(update::Verified {
+                    setup: dir.join("HLAE_Setup.exe"),
+                    key: String::new(),
+                })
+            },
+            |_| panic!("boom"),
+        );
+        let s = settled(&setup);
+        assert!(failed(&s), "{:?}", s.step);
+
+        let setup = HlaeSetup::default();
+        setup.read_local_with(|| panic!("boom"));
+        let s = settled(&setup);
+        assert!(!s.reading_local && s.local.is_none());
+    }
+
+    #[test]
+    fn a_lock_poisoned_by_a_worker_still_shows_the_real_state() {
+        let setup = HlaeSetup::default();
+        setup.set_step(Step::Failed("kept".into()));
+        let shared = setup.shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _held = shared.lock();
+            panic!("poison");
+        })
+        .join();
+        assert!(
+            matches!(&setup.snapshot().step, Step::Failed(e) if e == "kept"),
+            "{:?}",
+            setup.snapshot().step
+        );
+    }
 
     fn release(v: &str) -> Release {
         let asset = |name: &str| Asset {

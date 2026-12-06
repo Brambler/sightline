@@ -95,6 +95,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
+use sightline_core::visuals::Visuals;
 use sightline_core::{CameraPath, PovShot};
 use sightline_hlae::render::RenderSettings;
 
@@ -188,6 +189,8 @@ impl ProjectFile {
             );
         }
         let mut p: Self = ron::from_str(text)?;
+        p.check_ticks()?;
+        p.check_numbers()?;
         for path in &mut p.paths {
             path.normalize();
         }
@@ -196,6 +199,130 @@ impl ProjectFile {
         }
         p.version = FORMAT_VERSION;
         Ok(p)
+    }
+
+    /// A file can hold any `f64` as a tick (NaN, infinity, 1e300). Tick
+    /// arithmetic everywhere else assumes a whole tick inside `i32`, so the
+    /// file is refused here instead of reaching it: every key and shot tick
+    /// must be finite and within [`crate::editor::TICK_LIMIT`]. The saved
+    /// playhead is only a hint for where to look, so a bad one is dropped.
+    fn check_ticks(&mut self) -> Result<()> {
+        use crate::editor::tick_in_range;
+        // Every edit writes whole key ticks, and no released version wrote
+        // anything else, so a key between two ticks is a hand-edited file.
+        // It is refused, not rounded: rounding could put two keys on one
+        // tick and silently drop one. (A shot's ends are rounded by
+        // `PovShot::normalize`: a shot is one range, so nothing can merge.)
+        let whole = |t: f64| t.fract() == 0.0;
+        for path in &self.paths {
+            if let Some(k) = path.keys().iter().find(|k| !tick_in_range(k.tick.0)) {
+                bail!(
+                    "camera path {:?} has a key at tick {}, which is not a usable tick",
+                    path.name,
+                    k.tick.0
+                );
+            }
+            if let Some(k) = path.keys().iter().find(|k| !whole(k.tick.0)) {
+                bail!(
+                    "camera path {:?} has a key at tick {}, between two ticks; \
+                     keys must sit on whole ticks",
+                    path.name,
+                    k.tick.0
+                );
+            }
+        }
+        for shot in &self.shots {
+            for t in [shot.start.0, shot.end.0] {
+                if !tick_in_range(t) {
+                    bail!(
+                        "POV shot {:?} has a tick {t}, which is not a usable tick",
+                        shot.name
+                    );
+                }
+            }
+        }
+        if let Some(v) = &mut self.view
+            && v.tick.is_some_and(|t| !tick_in_range(t))
+        {
+            v.tick = None;
+        }
+        Ok(())
+    }
+
+    /// A file can also hold NaN or infinity as a key's position, rotation or
+    /// FOV, or a POV shot's frame rate or FOV. The wall check, the preview
+    /// and renders use them as numbers, so the file is refused, naming the
+    /// path and the key's tick, or the shot. (A follow camera's values are
+    /// replaced by their defaults on load, `FollowCamera::normalize`.)
+    ///
+    /// The visual settings' numbers (a path's, a shot's, the render
+    /// settings') and the render frame rate are refused too: undo, the
+    /// unsaved mark and the path preview compare the document with `==`
+    /// every frame, and NaN never equals itself.
+    fn check_numbers(&self) -> Result<()> {
+        fn visuals_ok(v: Option<&Visuals>) -> bool {
+            v.is_none_or(|v| {
+                let s = &v.settings;
+                let m = &s.viewmodel;
+                s.kill_feed
+                    .lifetime
+                    .iter()
+                    .chain(&m.offset)
+                    .all(|x| x.is_finite())
+                    && [m.fov, s.sky_brightness]
+                        .iter()
+                        .chain(&[s.grade.brightness, s.grade.contrast, s.grade.saturation])
+                        .all(|x| x.is_finite())
+            })
+        }
+        for path in &self.paths {
+            if !visuals_ok(path.visuals.as_ref()) {
+                bail!(
+                    "camera path {:?} has a visual setting that is not a number",
+                    path.name
+                );
+            }
+        }
+        for shot in &self.shots {
+            if !visuals_ok(shot.visuals.as_ref()) {
+                bail!(
+                    "POV shot {:?} has a visual setting that is not a number",
+                    shot.name
+                );
+            }
+        }
+        if !self.render.fps.is_finite() || !visuals_ok(Some(&self.render.visuals)) {
+            bail!("the render settings hold a frame rate or visual setting that is not a number");
+        }
+        for path in &self.paths {
+            if let Some(k) = path.keys().iter().find(|k| {
+                let r = k.rot;
+                !k.pos
+                    .iter()
+                    .chain(&[r.w, r.x, r.y, r.z, k.fov])
+                    .all(|v| v.is_finite())
+            }) {
+                bail!(
+                    "camera path {:?} has a key at tick {} whose position, rotation or FOV \
+                     is not a number",
+                    path.name,
+                    k.tick.0
+                );
+            }
+        }
+        for shot in &self.shots {
+            if [shot.fps, shot.fov]
+                .iter()
+                .flatten()
+                .any(|v| !v.is_finite())
+            {
+                bail!(
+                    "POV shot {:?} has a frame rate or FOV that is not a number",
+                    shot.name
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Read a project file, resolving relative paths against its folder.
@@ -428,6 +555,233 @@ mod tests {
         assert_eq!(keys.len(), 2);
         assert_eq!(keys[0].tick, Tick::new(10.0));
         assert_eq!(keys[1].pos[0], 2.0);
+    }
+
+    #[test]
+    fn a_key_or_shot_between_ticks_is_refused_on_load() {
+        // The reviewer's file: keys at 0.25, 0.4 and 10. Every edit writes
+        // whole ticks, so only a hand-edited file holds these; it is refused
+        // rather than rounded (0.25 and 0.4 would both become tick 0).
+        let keys = |ticks: &[&str]| {
+            let keys: String = ticks
+                .iter()
+                .map(|t| {
+                    format!(
+                        "(tick: {t}, pos: (0.0, 0.0, 0.0), rot: (w: 1.0, x: 0.0, y: 0.0, z: 0.0), fov: 90.0),"
+                    )
+                })
+                .collect();
+            format!(
+                r#"(version: 4, paths: [(name: "P", keys: [{keys}], position_interp: Linear, rotation_interp: SLinear, fov_interp: Linear, hold: false)])"#
+            )
+        };
+        for bad in [
+            &["0.25", "0.4", "10.0"][..],
+            &["0.5"],
+            &["-3.000001", "4.0"],
+        ] {
+            let err = ProjectFile::from_ron(&keys(bad))
+                .err()
+                .unwrap_or_else(|| panic!("{bad:?} was accepted"));
+            assert!(
+                err.to_string().contains("between two ticks"),
+                "{bad:?}: {err}"
+            );
+        }
+        assert!(ProjectFile::from_ron(&keys(&["0.0", "10.0", "-64.0"])).is_ok());
+        // A POV shot's ends are rounded instead (one range, nothing to
+        // merge), as released versions did.
+        let mut f = ProjectFile::new(None, None, Vec::new());
+        f.shots
+            .push(PovShot::new("S", 7, Tick::new(0.0), Tick::new(64.0)));
+        f.shots[0].start = Tick::new(0.4);
+        f.shots[0].end = Tick::new(63.6);
+        let p = ProjectFile::from_ron(&f.to_ron().unwrap()).unwrap();
+        assert_eq!(
+            (p.shots[0].start, p.shots[0].end),
+            (Tick::new(0.0), Tick::new(64.0))
+        );
+        // The playhead may sit between ticks.
+        let p = ProjectFile::from_ron("(version: 4, view: Some((tick: Some(12.5))))").unwrap();
+        assert_eq!(p.view.unwrap().tick, Some(12.5));
+    }
+
+    #[test]
+    fn a_file_with_a_tick_nothing_can_use_is_refused() {
+        let path = |tick: &str| {
+            format!(
+                r#"(version: 4, paths: [(name: "P", keys: [
+                (tick: {tick}, pos: (0.0, 0.0, 0.0), rot: (w: 1.0, x: 0.0, y: 0.0, z: 0.0), fov: 90.0),
+            ], position_interp: Linear, rotation_interp: SLinear, fov_interp: Linear, hold: false)])"#
+            )
+        };
+        for bad in [
+            "1e300",
+            "-1e300",
+            "NaN",
+            "inf",
+            "-inf",
+            "2147483649.0",
+            "-2147483649.0",
+        ] {
+            let err = ProjectFile::from_ron(&path(bad))
+                .err()
+                .unwrap_or_else(|| panic!("tick {bad} was accepted"));
+            assert!(
+                err.to_string().contains("not a usable tick"),
+                "{bad}: {err}"
+            );
+        }
+        // The edges of the range still open.
+        for ok in ["2147483647.0", "-2147483647.0", "0.0"] {
+            assert!(ProjectFile::from_ron(&path(ok)).is_ok(), "tick {ok}");
+        }
+        // A POV shot's ends are checked too.
+        for (a, b) in [(0.0, 1e300), (f64::NAN, 5.0), (f64::NEG_INFINITY, 5.0)] {
+            let mut f = ProjectFile::new(None, None, Vec::new());
+            f.shots
+                .push(PovShot::new("S", 7, Tick::new(0.0), Tick::new(64.0)));
+            f.shots[0].start = Tick::new(a);
+            f.shots[0].end = Tick::new(b);
+            let err = ProjectFile::from_ron(&f.to_ron().unwrap())
+                .err()
+                .unwrap_or_else(|| panic!("shot {a}..{b} was accepted"));
+            assert!(
+                err.to_string().contains("not a usable tick"),
+                "{a}..{b}: {err}"
+            );
+        }
+        // The saved playhead is a hint: a bad one is dropped, not fatal.
+        for bad in ["1e300", "NaN", "-inf"] {
+            let p =
+                ProjectFile::from_ron(&format!("(version: 4, view: Some((tick: Some({bad}))))"))
+                    .unwrap();
+            assert_eq!(p.view.unwrap().tick, None, "{bad}");
+        }
+    }
+
+    /// A key's position, rotation and FOV, and a POV shot's frame rate and
+    /// FOV, are used as numbers by the wall check, the preview and renders:
+    /// one that isn't a number (NaN, infinity) refuses the file on load,
+    /// naming the path and the key's tick, or the shot.
+    #[test]
+    fn a_key_or_shot_value_that_is_not_a_number_is_refused_on_load() {
+        type Spoil = fn(&mut CameraKey, f64);
+        let spoils: [(&str, Spoil); 8] = [
+            ("x", |k, v| k.pos[0] = v),
+            ("y", |k, v| k.pos[1] = v),
+            ("z", |k, v| k.pos[2] = v),
+            ("rot w", |k, v| k.rot.w = v),
+            ("rot x", |k, v| k.rot.x = v),
+            ("rot y", |k, v| k.rot.y = v),
+            ("rot z", |k, v| k.rot.z = v),
+            ("fov", |k, v| k.fov = v),
+        ];
+        for (what, spoil) in spoils {
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                // A valid path, then one whose key at tick 164 is spoiled,
+                // written and read back as a file would be.
+                let mut f = sample();
+                let mut keys = f.paths[0].keys().to_vec();
+                spoil(&mut keys[1], v);
+                let mut bad = CameraPath::new("Bad");
+                for k in keys {
+                    bad.insert(k);
+                }
+                f.paths.push(bad);
+                let text = f.to_ron().unwrap();
+                let err = ProjectFile::from_ron(&text)
+                    .err()
+                    .unwrap_or_else(|| panic!("{what} = {v} was accepted"));
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("\"Bad\"") && msg.contains("164") && msg.contains("not a number"),
+                    "{what} = {v}: {msg}"
+                );
+            }
+        }
+        // A shot's frame rate and FOV too.
+        for v in [f64::NAN, f64::INFINITY] {
+            for fov in [false, true] {
+                let mut f = sample();
+                if fov {
+                    f.shots[0].fov = Some(v);
+                } else {
+                    f.shots[0].fps = Some(v);
+                }
+                let err = ProjectFile::from_ron(&f.to_ron().unwrap())
+                    .err()
+                    .unwrap_or_else(|| panic!("shot fov {fov}, {v} was accepted"));
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("\"POV 1\"") && msg.contains("not a number"),
+                    "{msg}"
+                );
+            }
+        }
+        // The sample itself still opens.
+        assert!(ProjectFile::from_ron(&sample().to_ron().unwrap()).is_ok());
+    }
+
+    /// Undo (`History::commit`), the unsaved mark and the path preview's
+    /// samples compare the document with `==` every frame. NaN never equals
+    /// itself, so one anywhere in a path, a shot or the render settings would
+    /// make every frame an edit. Every such number is refused on load, naming
+    /// where it is.
+    #[test]
+    fn a_visual_or_render_value_that_is_not_a_number_is_refused_on_load() {
+        use sightline_core::visuals::VisualSettings;
+        type Spoil = fn(&mut VisualSettings, f64);
+        let spoils: [(&str, Spoil); 9] = [
+            ("kill feed lifetime", |s, v| s.kill_feed.lifetime = Some(v)),
+            ("viewmodel x", |s, v| s.viewmodel.offset[0] = v),
+            ("viewmodel y", |s, v| s.viewmodel.offset[1] = v),
+            ("viewmodel z", |s, v| s.viewmodel.offset[2] = v),
+            ("viewmodel fov", |s, v| s.viewmodel.fov = v),
+            ("sky brightness", |s, v| s.sky_brightness = v),
+            ("brightness", |s, v| s.grade.brightness = v),
+            ("contrast", |s, v| s.grade.contrast = v),
+            ("saturation", |s, v| s.grade.saturation = v),
+        ];
+        let refused = |f: &ProjectFile, name: &str, what: &str| {
+            let err = ProjectFile::from_ron(&f.to_ron().unwrap())
+                .err()
+                .unwrap_or_else(|| panic!("{name}: {what} was accepted"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(name) && msg.contains("not a number"),
+                "{name}: {what}: {msg}"
+            );
+        };
+        for (what, spoil) in spoils {
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut s = VisualSettings::default();
+                spoil(&mut s, v);
+                let own = Some(Visuals {
+                    preset: None,
+                    settings: s.clone(),
+                });
+                let mut f = sample();
+                f.paths[0].visuals = own.clone();
+                refused(&f, &format!("{:?}", f.paths[0].name), what);
+                let mut f = sample();
+                f.shots[0].visuals = own;
+                refused(&f, "\"POV 1\"", what);
+                let mut f = sample();
+                f.render.visuals.settings = s;
+                refused(&f, "render settings", what);
+            }
+        }
+        for v in [f64::NAN, f64::INFINITY] {
+            let mut f = sample();
+            f.render.fps = v;
+            refused(&f, "render settings", "fps");
+        }
+        // Valid visuals still open.
+        let mut f = sample();
+        f.paths[0].visuals = Some(Visuals::default());
+        f.shots[0].visuals = Some(Visuals::default());
+        assert!(ProjectFile::from_ron(&f.to_ron().unwrap()).is_ok());
     }
 
     #[test]

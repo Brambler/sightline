@@ -8,6 +8,7 @@
 //! coordinates itself: positions go through `sightline_core::coords` (via
 //! `scene::world_pos` and `coords::world_to_source`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use bevy::prelude::*;
@@ -41,6 +42,7 @@ impl Plugin for EditorPlugin {
             .init_resource::<PathPreview>()
             .init_resource::<KeyDrag>()
             .init_resource::<CurveHover>()
+            .init_resource::<Clipboard>()
             .init_resource::<crate::path_view::PathSamples>()
             .init_resource::<crate::key_gizmo::KeyGizmo>()
             .add_message::<OpenProject>()
@@ -121,15 +123,42 @@ pub fn recent_entry(file: &Path, map: Option<&Path>, paths: usize) -> RecentProj
     }
 }
 
-/// The active path, the selected key on it, and the selected POV shot.
-/// A selected shot replaces the key: selecting one clears the other
+/// The active path, the selected keys on it, and the selected POV shot.
+/// A selected shot replaces the keys: selecting one clears the other
 /// ([`Selection::path_key`], [`Selection::shot`]). The active path stays,
 /// so the path camera and Render keep working while a shot is selected.
-#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+///
+/// Several keys of the active path can be selected at once (multi-key
+/// editing). `key` is the *active* key (the one the Key card and the gizmo
+/// show; the only one a project file saves) and `others` holds the whole
+/// ticks of the remaining selected keys. Ticks, not indices, so keys that
+/// are added, moved or re-sorted don't shift the group. Invariants (kept by
+/// the helpers and by [`Selection::clamp`]): `others` never holds the active
+/// key's own tick, only keys that exist, and is empty when `key` is `None`.
+#[derive(Resource, Clone, Debug, Default, PartialEq)]
 pub struct Selection {
     pub path: usize,
     pub key: Option<usize>,
     pub shot: Option<usize>,
+    others: BTreeSet<i64>,
+}
+
+/// A key's whole tick, the way the selection names it. A cast that
+/// saturates (and sends NaN to 0), so a hostile project's tick never panics
+/// here; sums of these go through the saturating helpers below.
+pub fn key_tick(key: &CameraKey) -> i64 {
+    key.tick.0.round() as i64
+}
+
+/// The furthest from tick 0 an edit may put a key: the range `Tick::round`
+/// speaks (an `i32`). A demo is nowhere near it; the limit exists so no sum
+/// of ticks can overflow an `i64` or wrap in a cast, and no key can be given
+/// a NaN or infinite tick by a stretch.
+pub const TICK_LIMIT: i64 = i32::MAX as i64;
+
+/// A tick an edit may write: finite and within [`TICK_LIMIT`].
+pub fn tick_in_range(t: f64) -> bool {
+    t.is_finite() && t.abs() <= TICK_LIMIT as f64
 }
 
 impl Selection {
@@ -139,20 +168,24 @@ impl Selection {
             path,
             key,
             shot: None,
+            others: BTreeSet::new(),
         }
     }
 
     /// Select POV shot `i`, keeping the active path.
     pub fn select_shot(&mut self, i: usize) {
         self.key = None;
+        self.others.clear();
         self.shot = Some(i);
     }
 
-    /// Keep the indices valid after the document changed under them.
+    /// Keep the indices valid after the document changed under them. Keys
+    /// that no longer exist drop out of the selection; if the active key is
+    /// gone, another selected key takes its place.
     pub fn clamp(&mut self, doc: &Document) {
         self.path = self.path.min(doc.paths.len().saturating_sub(1));
-        let keys = doc.paths.get(self.path).map_or(0, |p| p.keys().len());
-        if self.key.is_some_and(|k| k >= keys) {
+        let keys = doc.paths.get(self.path).map_or(&[][..], |p| p.keys());
+        if self.key.is_some_and(|k| k >= keys.len()) {
             self.key = None;
         }
         if self.shot.is_some_and(|s| s >= doc.shots.len()) {
@@ -160,6 +193,20 @@ impl Selection {
         }
         if self.shot.is_some() {
             self.key = None;
+        }
+        if self.others.is_empty() {
+            return;
+        }
+        if self.shot.is_some() {
+            self.others.clear();
+            return;
+        }
+        self.others
+            .retain(|t| keys.iter().any(|k| key_tick(k) == *t));
+        if let Some(k) = self.key {
+            self.others.remove(&key_tick(&keys[k]));
+        } else if let Some(t) = self.others.pop_last() {
+            self.key = keys.iter().position(|k| key_tick(k) == t);
         }
     }
 
@@ -170,6 +217,719 @@ impl Selection {
     pub fn active_shot<'a>(&self, doc: &'a Document) -> Option<&'a PovShot> {
         self.shot.and_then(|s| doc.shots.get(s))
     }
+
+    /// How many keys are selected on the active path.
+    pub fn count(&self) -> usize {
+        usize::from(self.key.is_some()) + self.others.len()
+    }
+
+    /// The other selected keys (not the active one) number this many.
+    pub fn more(&self) -> usize {
+        self.others.len()
+    }
+
+    /// Key `index` (which is `key` on the active path) is selected: it is
+    /// the active key or one of the others.
+    pub fn is_selected(&self, index: usize, key: &CameraKey) -> bool {
+        self.key == Some(index) || self.others.contains(&key_tick(key))
+    }
+
+    /// The whole ticks of every selected key on the active path, the active
+    /// key's included.
+    pub fn selected_ticks(&self, doc: &Document) -> BTreeSet<i64> {
+        let mut ticks = self.others.clone();
+        if let Some(k) = self
+            .key
+            .and_then(|k| doc.paths.get(self.path)?.keys().get(k))
+        {
+            ticks.insert(key_tick(k));
+        }
+        ticks
+    }
+
+    /// The indices of the selected keys on the active path, ascending.
+    pub fn selected_indices(&self, doc: &Document) -> Vec<usize> {
+        let Some(path) = doc.paths.get(self.path) else {
+            return Vec::new();
+        };
+        path.keys()
+            .iter()
+            .enumerate()
+            .filter(|(i, k)| self.is_selected(*i, k))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Select only key `index` of path `path`.
+    pub fn select_only(&mut self, path: usize, index: usize) {
+        *self = Self::path_key(path, Some(index));
+    }
+
+    /// Make `path` the active path with no key and no shot selected.
+    pub fn select_path(&mut self, path: usize) {
+        *self = Self::path_key(path, None);
+    }
+
+    /// Select nothing on the path (the path and a selected shot stay).
+    pub fn clear_keys(&mut self) {
+        self.key = None;
+        self.others.clear();
+    }
+
+    /// Add key `index` of path `path` to the selection, or take it out if
+    /// it is selected (Ctrl+click on the timeline, Shift+click in the
+    /// viewport). A key added becomes the active one. On another path it
+    /// selects just that key.
+    pub fn toggle(&mut self, doc: &Document, path: usize, index: usize) {
+        let Some(keys) = doc.paths.get(path).map(|p| p.keys()) else {
+            return;
+        };
+        let Some(tick) = keys.get(index).map(key_tick) else {
+            return;
+        };
+        if path != self.path || self.shot.is_some() {
+            self.select_only(path, index);
+            return;
+        }
+        if self.key == Some(index) {
+            // Take the active key out; another selected key takes over.
+            self.key = None;
+            if let Some(t) = self.others.pop_last() {
+                self.key = keys.iter().position(|k| key_tick(k) == t);
+            }
+        } else if !self.others.remove(&tick) {
+            if let Some(k) = self.key.and_then(|k| keys.get(k)) {
+                self.others.insert(key_tick(k));
+            }
+            self.key = Some(index);
+        }
+    }
+
+    /// Select every key from the active key to `index` (Shift+click on the
+    /// timeline), keeping the active key as the anchor. With no active key
+    /// on the path it selects just `index`.
+    pub fn select_range(&mut self, doc: &Document, path: usize, index: usize) {
+        let anchor = self
+            .key
+            .filter(|_| path == self.path && self.shot.is_none());
+        let Some(keys) = doc.paths.get(path).map(|p| p.keys()) else {
+            return;
+        };
+        if index >= keys.len() {
+            return;
+        }
+        let Some(anchor) = anchor.filter(|a| *a < keys.len()) else {
+            self.select_only(path, index);
+            return;
+        };
+        let (lo, hi) = (anchor.min(index), anchor.max(index));
+        self.others = keys[lo..=hi]
+            .iter()
+            .map(key_tick)
+            .filter(|t| *t != key_tick(&keys[anchor]))
+            .collect();
+        self.key = Some(anchor);
+    }
+
+    /// Select every key of the active path (Ctrl+A). The active key stays if
+    /// there is one, else the first key becomes it.
+    pub fn select_all(&mut self, doc: &Document) {
+        let Some(keys) = doc.paths.get(self.path).map(|p| p.keys()) else {
+            return;
+        };
+        if keys.is_empty() {
+            return;
+        }
+        self.shot = None;
+        let active = self.key.filter(|k| *k < keys.len()).unwrap_or(0);
+        self.key = Some(active);
+        let own = key_tick(&keys[active]);
+        self.others = keys.iter().map(key_tick).filter(|t| *t != own).collect();
+    }
+
+    /// Select the keys `indices` of path `path` (a box drag on the
+    /// timeline). With `add` they join the keys already selected on that
+    /// path, which keep their active key; else they replace them and the
+    /// first becomes active.
+    pub fn select_set(&mut self, doc: &Document, path: usize, indices: &[usize], add: bool) {
+        let Some(keys) = doc.paths.get(path).map(|p| p.keys()) else {
+            return;
+        };
+        let mut ticks: BTreeSet<i64> = indices
+            .iter()
+            .filter_map(|i| keys.get(*i))
+            .map(key_tick)
+            .collect();
+        let mut active = ticks.first().copied();
+        if add && path == self.path && self.shot.is_none() {
+            if let Some(a) = self.key.and_then(|k| keys.get(k)).map(key_tick) {
+                active = Some(a);
+            }
+            ticks.extend(self.selected_ticks(doc));
+        }
+        self.path = path;
+        self.set_ticks(doc, active, &ticks);
+    }
+
+    /// Select exactly the keys at `ticks` of the active path, `active`
+    /// among them the active one (used after keys were moved or pasted).
+    fn set_ticks(&mut self, doc: &Document, active: Option<i64>, ticks: &BTreeSet<i64>) {
+        let keys = doc.paths.get(self.path).map_or(&[][..], |p| p.keys());
+        self.shot = None;
+        self.key = active.and_then(|a| keys.iter().position(|k| key_tick(k) == a));
+        self.others = ticks
+            .iter()
+            .copied()
+            .filter(|t| Some(*t) != active)
+            .collect();
+        self.clamp(doc);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Several keys at once: move, nudge and stretch in time, copy and paste.
+
+/// Replace every key of `path` with `keys` (sorted, unique ticks, as given).
+/// `CameraPath` keeps its keys private, so this empties it and puts them
+/// back; the interpolators, `hold` and `visuals` stay.
+fn set_keys(path: &mut CameraPath, keys: &[CameraKey]) {
+    while !path.keys().is_empty() {
+        path.remove(path.keys().len() - 1);
+    }
+    for k in keys {
+        path.insert(*k);
+    }
+}
+
+/// A path's keys and which of them are selected, as they were when a group
+/// edit began. A drag retimes from the snapshot every frame, never from the
+/// previous frame, so rounding doesn't build up and a refused frame (two
+/// keys on one tick) doesn't lose the group's shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KeySnapshot {
+    path: usize,
+    keys: Vec<CameraKey>,
+    /// The ticks that move.
+    selected: BTreeSet<i64>,
+    /// The selection as it was: the active key's tick and every selected
+    /// tick (it can be fewer than `selected`: a whole-path edit).
+    sel_active: Option<i64>,
+    sel_ticks: BTreeSet<i64>,
+}
+
+impl KeySnapshot {
+    /// The selected keys of the active path; `None` with nothing selected.
+    pub fn take(doc: &Document, sel: &Selection) -> Option<Self> {
+        let path = doc.paths.get(sel.path)?;
+        let selected = sel.selected_ticks(doc);
+        if selected.is_empty() {
+            return None;
+        }
+        Some(Self {
+            path: sel.path,
+            keys: path.keys().to_vec(),
+            sel_active: sel.key.and_then(|k| path.keys().get(k)).map(key_tick),
+            sel_ticks: selected.clone(),
+            selected,
+        })
+    }
+
+    /// Every key of path `path` moves; the selection stays what it is.
+    pub fn whole_path(doc: &Document, sel: &Selection, path: usize) -> Option<Self> {
+        let keys = doc.paths.get(path)?.keys().to_vec();
+        if keys.is_empty() {
+            return None;
+        }
+        let mine = sel.path == path;
+        Some(Self {
+            path,
+            selected: keys.iter().map(key_tick).collect(),
+            sel_active: mine
+                .then(|| sel.key.and_then(|k| keys.get(k)).map(key_tick))
+                .flatten(),
+            sel_ticks: if mine {
+                sel.selected_ticks(doc)
+            } else {
+                BTreeSet::new()
+            },
+            keys,
+        })
+    }
+
+    /// The first and last tick that moves.
+    pub fn span(&self) -> (i64, i64) {
+        (
+            self.selected.first().copied().unwrap_or(0),
+            self.selected.last().copied().unwrap_or(0),
+        )
+    }
+
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.selected.len()
+    }
+
+    /// The move nearest `shift` (in ticks) that keeps the whole group within
+    /// `lo..=hi`, or `None` when no move does (the group is wider than the
+    /// range): a refusal, never a clamp that leaves one end outside.
+    pub fn clamp_shift(&self, shift: i64, lo: i64, hi: i64) -> Option<i64> {
+        let (first, last) = self.span();
+        let least = i128::from(lo) - i128::from(first);
+        let most = i128::from(hi) - i128::from(last);
+        if least > most {
+            return None;
+        }
+        i64::try_from(i128::from(shift).clamp(least, most)).ok()
+    }
+
+    /// Whether stretching `from` onto `to` keeps every selected key inside
+    /// `lo..=hi`, each rounded to a whole tick as `retime` does. A key that is
+    /// already outside may stay where it is, never move further out; a tick
+    /// that isn't finite never fits. A span that would reach or pass its
+    /// other end (`to.1 <= to.0`, or NaN) never fits either, whatever the
+    /// caller asked for: a stretch never turns the keys round or puts them on
+    /// one tick (round 6: keys past the demo's end could ask for that).
+    pub fn stretch_fits(&self, from: (f64, f64), to: (f64, f64), lo: i64, hi: i64) -> bool {
+        if from.1 > from.0 && to.1.partial_cmp(&to.0) != Some(std::cmp::Ordering::Greater) {
+            return false;
+        }
+        self.selected.iter().all(|&old| {
+            let t = stretched(old as f64, from, to).round();
+            t.is_finite() && t >= lo.min(old) as f64 && t <= hi.max(old) as f64
+        })
+    }
+}
+
+/// Stretch the snapshot's selected keys from the span `from` onto `to`, each
+/// rounded to a whole tick. The one stretch write path (the timeline's
+/// bracket and [`set_length`]). Refused, with nothing written, when
+/// [`KeySnapshot::stretch_fits`] says no for `range` (none: no demo limit) or
+/// two keys would share a tick.
+pub fn stretch(
+    doc: &mut Document,
+    sel: &mut Selection,
+    snap: &KeySnapshot,
+    from: (f64, f64),
+    to: (f64, f64),
+    range: Option<(i64, i64)>,
+) -> bool {
+    let (lo, hi) = range.unwrap_or((i64::MIN, i64::MAX));
+    snap.stretch_fits(from, to, lo, hi) && retime(doc, sel, snap, |t| stretched(t, from, to))
+}
+
+/// Where tick `t` goes when the span `from` is stretched onto `to`
+/// (both `(first, last)`); a span of no length just moves.
+pub fn stretched(t: f64, from: (f64, f64), to: (f64, f64)) -> f64 {
+    if from.1 > from.0 {
+        to.0 + (t - from.0) * (to.1 - to.0) / (from.1 - from.0)
+    } else {
+        t + (to.0 - from.0)
+    }
+}
+
+/// Retime the snapshot's selected keys with `f` (old tick to new tick, each
+/// rounded to a whole tick) and write the result to the document. The
+/// selection follows the keys. Returns false, with the keys back as the
+/// snapshot had them, when two keys would share a tick (a selected key
+/// landing on another selected or an unselected one).
+pub fn retime(
+    doc: &mut Document,
+    sel: &mut Selection,
+    snap: &KeySnapshot,
+    f: impl Fn(f64) -> f64,
+) -> bool {
+    let Some(path) = doc.paths.get_mut(snap.path) else {
+        return false;
+    };
+    let mut keys = snap.keys.clone();
+    let mut moved = BTreeMap::new();
+    let mut used = BTreeSet::new();
+    let mut clash = false;
+    for k in &mut keys {
+        let old = key_tick(k);
+        if snap.selected.contains(&old) {
+            let t = f(k.tick.0).round();
+            // A tick that isn't finite or is out of range (a stretch of
+            // f64::MAX, a NaN) is a refusal, not a key at tick 0.
+            if !tick_in_range(t) {
+                clash = true;
+                continue;
+            }
+            k.tick = Tick::new(t);
+            moved.insert(old, key_tick(k));
+        }
+        clash |= !used.insert(key_tick(k));
+    }
+    let follow = |t: i64| moved.get(&t).copied().unwrap_or(t);
+    if clash {
+        if path.keys() != snap.keys.as_slice() {
+            set_keys(path, &snap.keys);
+        }
+        if sel.path == snap.path {
+            sel.set_ticks(doc, snap.sel_active, &snap.sel_ticks);
+        }
+        return false;
+    }
+    keys.sort_by(|a, b| a.tick.0.total_cmp(&b.tick.0));
+    if path.keys() != keys.as_slice() {
+        set_keys(path, &keys);
+    }
+    if sel.path == snap.path {
+        let ticks = snap.sel_ticks.iter().map(|t| follow(*t)).collect();
+        sel.set_ticks(doc, snap.sel_active.map(follow), &ticks);
+    }
+    true
+}
+
+/// How far a nudge action moves the keys: one tick, or one second of demo
+/// time as whole ticks.
+pub fn nudge_ticks(action: Action, rate: TickRate) -> i64 {
+    // A rate from a hostile project can be anything: a second is at least a
+    // tick and at most the tick limit, whatever the float says.
+    let second = (rate.ticks_in(1.0).round() as i64).clamp(1, TICK_LIMIT);
+    match action {
+        Action::NudgeBack => -1,
+        Action::NudgeForward => 1,
+        Action::NudgeSecondBack => -second,
+        Action::NudgeSecondForward => second,
+        _ => 0,
+    }
+}
+
+/// Move the selected keys by `ticks` (negative = earlier), within the demo's
+/// ticks `range` when it is known. False when a key would leave the range or
+/// land on another.
+pub fn nudge(
+    doc: &mut Document,
+    sel: &mut Selection,
+    ticks: i64,
+    range: Option<(Tick, Tick)>,
+) -> bool {
+    let Some(snap) = KeySnapshot::take(doc, sel) else {
+        return false;
+    };
+    if let Some((lo, hi)) = range {
+        let (first, last) = snap.span();
+        if first.saturating_add(ticks) < i64::from(lo.round())
+            || last.saturating_add(ticks) > i64::from(hi.round())
+        {
+            return false;
+        }
+    }
+    retime(doc, sel, &snap, |t| t + ticks as f64)
+}
+
+/// Move path `path` so its first key sits on `tick`, keeping the spacing
+/// (right-click > Move path to playhead).
+pub fn move_path_to(
+    doc: &mut Document,
+    sel: &mut Selection,
+    path: usize,
+    tick: Tick,
+    range: Option<(Tick, Tick)>,
+) -> bool {
+    let Some(snap) = KeySnapshot::whole_path(doc, sel, path) else {
+        return false;
+    };
+    let (first, last) = snap.span();
+    let shift = i64::from(tick.round()).saturating_sub(first);
+    if let Some((lo, hi)) = range
+        && (first.saturating_add(shift) < i64::from(lo.round())
+            || last.saturating_add(shift) > i64::from(hi.round()))
+    {
+        return false;
+    }
+    retime(doc, sel, &snap, |t| t + shift as f64)
+}
+
+/// Stretch the selected keys (or, with fewer than two selected, the whole
+/// active path) to `length` ticks, the first key staying where it is. False
+/// when the length isn't positive, a key would leave `range` or two keys
+/// would end up on one tick.
+pub fn set_length(
+    doc: &mut Document,
+    sel: &mut Selection,
+    length: i64,
+    range: Option<(Tick, Tick)>,
+) -> bool {
+    let snap = if sel.count() >= 2 {
+        KeySnapshot::take(doc, sel)
+    } else {
+        KeySnapshot::whole_path(doc, sel, sel.path)
+    };
+    let Some(snap) = snap else {
+        return false;
+    };
+    let (first, last) = snap.span();
+    if length <= 0 || last == first {
+        return false;
+    }
+    if first.saturating_add(length).unsigned_abs() > TICK_LIMIT as u64 {
+        return false;
+    }
+    let from = (first as f64, last as f64);
+    let to = (first as f64, (first + length) as f64);
+    // Every key, not just the last, must stay inside the demo (or no
+    // further out than it already was).
+    let range = range.map(|(lo, hi)| (i64::from(lo.round()), i64::from(hi.round())));
+    stretch(doc, sel, &snap, from, to, range)
+}
+
+/// Keys copied with Ctrl+C. Lives as long as the app is open, so it carries
+/// into another path or project. `pending` is a paste waiting for the user's
+/// answer to "Replace those keys?".
+#[derive(Resource, Default, Debug)]
+pub struct Clipboard {
+    keys: Vec<CameraKey>,
+    /// The map of the demo the keys were copied on.
+    map: Option<String>,
+    pub pending: Option<PendingPaste>,
+    /// How many times the user chose Replace in the prompt this session; the
+    /// prompt offers "Always replace" from the second.
+    pub replaced: u32,
+}
+
+impl Clipboard {
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Put `keys` (sorted by tick) on the clipboard.
+    pub fn set(&mut self, keys: Vec<CameraKey>, map: Option<String>) {
+        self.keys = keys;
+        self.map = map;
+    }
+}
+
+/// The gizmo's group move: put each key of `group` (whole tick, Source
+/// position when the drag began) at its start plus `step`, leaving its time,
+/// rotation and FOV alone. Ticks no longer on the path are skipped. Moving a
+/// key in space never changes its tick, so this can't collide.
+pub fn move_keys_by(path: &mut CameraPath, group: &[(i64, [f64; 3])], step: [f64; 3]) {
+    for (tick, start) in group {
+        if let Some(i) = path.keys().iter().position(|k| key_tick(k) == *tick) {
+            let mut k = path.keys()[i];
+            k.pos = [start[0] + step[0], start[1] + step[1], start[2] + step[2]];
+            path.replace(i, k);
+        }
+    }
+}
+
+/// A paste that landed on taken ticks and waits for the user.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingPaste {
+    /// The tick of the first pasted key.
+    pub tick: i64,
+    /// How many existing keys it would replace.
+    pub taken: usize,
+    /// The path it would paste onto (an index into the document's paths).
+    pub path: usize,
+    /// That path's key ticks when the prompt opened. If they differ later the
+    /// question is about keys that no longer exist, so the prompt is dropped.
+    pub fingerprint: Vec<i64>,
+}
+
+/// The key ticks of path `i`, or `None` if there is no such path.
+pub fn key_fingerprint(doc: &Document, i: usize) -> Option<Vec<i64>> {
+    doc.paths
+        .get(i)
+        .map(|p| p.keys().iter().map(key_tick).collect())
+}
+
+/// Whether `pending` still describes the document: its target path exists,
+/// is still the one a paste would go onto, and has the same keys' ticks.
+pub fn pending_valid(pending: &PendingPaste, doc: &Document, sel: &Selection) -> bool {
+    let target = sel.path.min(doc.paths.len().saturating_sub(1));
+    target == pending.path
+        && key_fingerprint(doc, pending.path).is_some_and(|f| f == pending.fingerprint)
+}
+
+/// What [`paste`] did.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Paste {
+    /// `count` keys went in, `replaced` of them over existing keys.
+    Done {
+        count: usize,
+        replaced: usize,
+    },
+    /// `n` pasted keys would land on existing keys; nothing changed.
+    Taken(usize),
+    /// A pasted key would fall outside the demo; nothing changed.
+    OutOfDemo,
+    /// Two copied keys would land on one whole tick; nothing changed.
+    Overlap,
+    Empty,
+}
+
+/// The selected keys of the active path, in tick order (Ctrl+C). Empty with
+/// a POV shot selected.
+pub fn copy_selected(doc: &Document, sel: &Selection) -> Vec<CameraKey> {
+    if sel.shot.is_some() {
+        return Vec::new();
+    }
+    let Some(path) = doc.paths.get(sel.path) else {
+        return Vec::new();
+    };
+    sel.selected_indices(doc)
+        .into_iter()
+        .map(|i| path.keys()[i])
+        .collect()
+}
+
+/// Both maps are known and differ.
+pub fn other_map(copied_on: Option<&str>, now: Option<&str>) -> bool {
+    matches!((copied_on, now), (Some(a), Some(b)) if !a.eq_ignore_ascii_case(b))
+}
+
+/// Paste `keys` (sorted) on the active path (a new one if there is none) with
+/// the first key on whole tick `at`, keeping the spacing; the pasted keys
+/// become the selection. Refuses, changing nothing, when a key would leave
+/// `range` or, unless `replace`, when a key would land on an existing one.
+pub fn paste(
+    doc: &mut Document,
+    sel: &mut Selection,
+    keys: &[CameraKey],
+    at: i64,
+    range: Option<(Tick, Tick)>,
+    replace: bool,
+) -> Paste {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else {
+        return Paste::Empty;
+    };
+    let shift = at.saturating_sub(key_tick(first));
+    let moved = |k: &CameraKey| key_tick(k).saturating_add(shift);
+    // No pasted key may land outside the tick limit (with or without a demo's
+    // range), so the sums above never wrap and nothing is cast down.
+    if keys
+        .iter()
+        .any(|k| moved(k).unsigned_abs() > TICK_LIMIT as u64)
+    {
+        return Paste::OutOfDemo;
+    }
+    if let Some((lo, hi)) = range
+        && (moved(first) < i64::from(lo.round()) || moved(last) > i64::from(hi.round()))
+    {
+        return Paste::OutOfDemo;
+    }
+    // Each key keeps its own tick: two that round onto one would merge.
+    // (Checked after the range, where `moved` can no longer saturate.)
+    let mut landing = BTreeSet::new();
+    if !keys.iter().all(|k| landing.insert(moved(k))) {
+        return Paste::Overlap;
+    }
+    let target = sel.path.min(doc.paths.len().saturating_sub(1));
+    let taken = doc.paths.get(target).map_or(0, |p| {
+        keys.iter()
+            .filter(|k| {
+                let t = moved(k);
+                p.keys().iter().any(|e| key_tick(e) == t)
+            })
+            .count()
+    });
+    if taken > 0 && !replace {
+        return Paste::Taken(taken);
+    }
+    if doc.paths.is_empty() {
+        new_path(doc, sel);
+    } else {
+        sel.path = target;
+    }
+    let path = &mut doc.paths[sel.path];
+    let mut ticks = BTreeSet::new();
+    for k in keys {
+        let mut k = *k;
+        k.tick = Tick::new(moved(&k) as f64);
+        ticks.insert(key_tick(&k));
+        path.insert(k);
+    }
+    sel.set_ticks(doc, ticks.first().copied(), &ticks);
+    Paste::Done {
+        count: ticks.len(),
+        replaced: taken,
+    }
+}
+
+/// Paste the clipboard at `at` and report it (a toast through `state`).
+/// Taken ticks without `replace` leave a [`PendingPaste`] for the prompt.
+/// `auto` is a replace nobody was asked about (the setting): the toast then
+/// says how to undo it, `undo_hint` being the Undo chord.
+#[allow(clippy::too_many_arguments)] // one call from the keys, one from the prompt
+pub fn paste_clipboard(
+    doc: &mut Document,
+    sel: &mut Selection,
+    clip: &mut Clipboard,
+    state: &mut ProjectState,
+    at: i64,
+    range: Option<(Tick, Tick)>,
+    replace: bool,
+    auto: bool,
+    now_map: Option<&str>,
+    undo_hint: &str,
+) {
+    clip.pending = None;
+    let keys = clip.keys.clone();
+    match paste(doc, sel, &keys, at, range, replace) {
+        Paste::Done { count, replaced } => {
+            let s = if count == 1 { "" } else { "s" };
+            let mut text = format!("Pasted {count} key{s} at tick {at}.");
+            if replaced > 0 {
+                let r = if replaced == 1 { "" } else { "s" };
+                text = format!("Pasted {count} key{s} at tick {at}, replacing {replaced} key{r}.");
+                if auto {
+                    text.push_str(&format!(" {undo_hint} puts them back."));
+                }
+            }
+            if other_map(clip.map.as_deref(), now_map) {
+                text.push_str(&format!(
+                    " Careful: they were copied on {}, this demo is {}.",
+                    clip.map.as_deref().unwrap_or("another map"),
+                    now_map.unwrap_or("another map")
+                ));
+            }
+            state.info(text);
+        }
+        Paste::Taken(taken) => {
+            let path = sel.path.min(doc.paths.len().saturating_sub(1));
+            clip.pending = Some(PendingPaste {
+                tick: at,
+                taken,
+                path,
+                fingerprint: key_fingerprint(doc, path).unwrap_or_default(),
+            });
+        }
+        Paste::OutOfDemo => state.info("Can't paste there: the keys would run past the demo."),
+        Paste::Overlap => state.info("Can't paste: two of the copied keys would land on one tick."),
+        Paste::Empty => state.info("Nothing copied yet: select keys and copy them first."),
+    }
+}
+
+/// "<name> copy", then "<name> copy 2", … not used by any path yet.
+fn copy_name(doc: &Document, name: &str) -> String {
+    let taken = |n: &str| doc.paths.iter().any(|p| p.name == n);
+    let first = format!("{name} copy");
+    if !taken(&first) {
+        return first;
+    }
+    (2..)
+        .map(|n| format!("{first} {n}"))
+        .find(|n| !taken(n))
+        .expect("unbounded")
+}
+
+/// Copy path `i` (keys, the three interpolators, `hold` and `visuals`) as
+/// "<name> copy", right after it, and make the copy the active path. The
+/// copy is queued for rendering. Returns its index.
+pub fn duplicate_path(doc: &mut Document, sel: &mut Selection, i: usize) -> Option<usize> {
+    let mut copy = doc.paths.get(i)?.clone();
+    copy.name = copy_name(doc, &copy.name);
+    copy.left_out = false;
+    doc.paths.insert(i + 1, copy);
+    sel.select_path(i + 1);
+    Some(i + 1)
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -285,8 +1045,8 @@ pub fn add_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool 
     sel.clamp(doc);
     let path = &mut doc.paths[sel.path];
     let replaced = path.keys().iter().any(|k| k.tick == key.tick);
-    sel.key = Some(path.insert(key));
-    sel.shot = None;
+    let i = path.insert(key);
+    sel.select_only(sel.path, i);
     replaced
 }
 
@@ -311,19 +1071,20 @@ pub fn insert_on_curve(path: &CameraPath, tick: f64, rate: TickRate) -> Option<C
     })
 }
 
-/// Remove the selected key. Returns false if nothing was selected.
+/// Remove every selected key in one edit (one undo step). Returns false if
+/// nothing was selected.
 pub fn delete_selected(doc: &mut Document, sel: &mut Selection) -> bool {
-    let Some(k) = sel.key else {
-        return false;
-    };
+    let indices = sel.selected_indices(doc);
     let Some(path) = doc.paths.get_mut(sel.path) else {
         return false;
     };
-    if k >= path.keys().len() {
+    if indices.is_empty() {
         return false;
     }
-    path.remove(k);
-    sel.key = None;
+    for i in indices.into_iter().rev() {
+        path.remove(i);
+    }
+    sel.clear_keys();
     true
 }
 
@@ -332,7 +1093,7 @@ pub fn delete_path(doc: &mut Document, sel: &mut Selection) {
     if sel.path < doc.paths.len() {
         doc.paths.remove(sel.path);
     }
-    sel.key = None;
+    sel.clear_keys();
     sel.clamp(doc);
 }
 
@@ -606,6 +1367,66 @@ fn of_kill(
     add_shot(doc, sel, tl, steamid, (start, end), end, follow)
 }
 
+/// The shot through the eyes of the player in a highlight `m`
+/// ([`sightline_demo::highlights`]) over the moment's own range, cut to
+/// their life around the first kill.
+pub fn shot_of_moment(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    m: &sightline_demo::highlights::Moment,
+) -> Result<usize, String> {
+    of_moment(doc, sel, tl, m, None)
+}
+
+/// [`shot_of_moment`] as a follow shot over the player's shoulder.
+pub fn follow_of_moment(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    m: &sightline_demo::highlights::Moment,
+) -> Result<usize, String> {
+    of_moment(doc, sel, tl, m, Some(FollowCamera::default()))
+}
+
+fn of_moment(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    m: &sightline_demo::highlights::Moment,
+    follow: Option<FollowCamera>,
+) -> Result<usize, String> {
+    let steamid = tl
+        .players
+        .get(usize::from(m.player))
+        .ok_or("No such player.")?
+        .steamid
+        .ok_or("Bots can't be a POV or follow shot (no SteamID to lock to).")?;
+    let anchor = tl
+        .kills
+        .get(m.first_kill())
+        .map_or(Tick::from_int(m.start), |k| Tick::from_int(k.tick));
+    let range = (Tick::from_int(m.start), Tick::from_int(m.end));
+    add_shot(doc, sel, tl, steamid, range, anchor, follow)
+}
+
+/// A new camera path, selected, with its first key at the start of
+/// highlight `m` through its player's eyes there (no SteamID needed). The
+/// key is the whole-tick start of the moment; add the rest by flying.
+pub fn path_of_moment(
+    doc: &mut Document,
+    sel: &mut Selection,
+    tl: &Timeline,
+    m: &sightline_demo::highlights::Moment,
+) -> Result<(), String> {
+    let at = Tick::from_int(m.start);
+    let pose = eye_pose(tl, m.player, at, PLAYER_FOV)
+        .ok_or("That player isn't alive at the start of the moment.")?;
+    new_path(doc, sel);
+    add_key(doc, sel, key_at(at, pose));
+    Ok(())
+}
+
 /// Delete the selected shot. False if none was selected.
 pub fn delete_shot(doc: &mut Document, sel: &mut Selection) -> bool {
     let Some(i) = sel.shot.filter(|&i| i < doc.shots.len()) else {
@@ -819,6 +1640,7 @@ pub fn apply_selection(v: &ViewState, doc: &Document, sel: &mut Selection, view:
         path: v.path,
         key: v.key,
         shot: v.shot,
+        ..Selection::default()
     };
     sel.clamp(doc);
     view.set_path(v.path_camera);
@@ -906,6 +1728,7 @@ fn open_project(
     mut view: ResMut<PathView>,
     mut open_demo: MessageWriter<OpenDemo>,
     mut events: MessageWriter<ProjectEvent>,
+    mut clip: ResMut<Clipboard>,
 ) {
     let Some(OpenProject(file)) = requests.read().last().cloned() else {
         return;
@@ -925,6 +1748,7 @@ fn open_project(
     doc.paths = project.paths;
     doc.shots = project.shots;
     doc.render = project.render.clone();
+    clip.pending = None; // a "Replace those keys?" about the old document
     history.reset(&doc);
     let v = view_to_restore(project.view.as_ref(), &doc);
     apply_selection(&v, &doc, &mut sel, &mut view);
@@ -973,10 +1797,12 @@ fn new_project(
     mut history: ResMut<History>,
     mut sel: ResMut<Selection>,
     mut state: ResMut<ProjectState>,
+    mut clip: ResMut<Clipboard>,
 ) {
     if requests.read().last().is_none() {
         return;
     }
+    clip.pending = None;
     *doc = Document::default();
     history.reset(&doc);
     *sel = Selection::default();
@@ -1071,13 +1897,22 @@ fn hotkeys(
     mut history: ResMut<History>,
     mut sel: ResMut<Selection>,
     mut state: ResMut<ProjectState>,
+    mut clip: ResMut<Clipboard>,
+    user: Res<crate::settings::UserSettingsFile>,
 ) {
+    // The "Replace those keys?" prompt is modal: nothing edits the document
+    // behind it (a delete or nudge would make its question stale).
+    if clip.pending.is_some() {
+        invoked.clear();
+        return;
+    }
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let ctrl = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let mut actions = if wants.wants_any_keyboard_input() {
         Vec::new()
     } else {
-        bindings.fired(|k| keys.just_pressed(k), shift, ctrl)
+        bindings.fired(|k| keys.just_pressed(k), shift, ctrl, alt)
     };
     actions.extend(invoked.read().map(|i| i.0));
     for action in actions {
@@ -1098,6 +1933,67 @@ fn hotkeys(
                     delete_shot(&mut doc, &mut sel);
                 } else {
                     delete_selected(&mut doc, &mut sel);
+                }
+            }
+            Action::SelectAll => {
+                sel.shot = None;
+                sel.select_all(&doc);
+            }
+            Action::ClearSelection => sel.clear_keys(),
+            Action::NudgeBack
+            | Action::NudgeForward
+            | Action::NudgeSecondBack
+            | Action::NudgeSecondForward => {
+                if sel.shot.is_some() || sel.count() == 0 {
+                    continue;
+                }
+                let rate = demo
+                    .as_ref()
+                    .map_or(TickRate::CS2_DEMO, |d| d.0.tick_rate());
+                let range = demo.as_ref().and_then(|d| d.0.tick_range());
+                let ticks = nudge_ticks(action, rate);
+                if !nudge(&mut doc, &mut sel, ticks, range) {
+                    state.info("Can't move the keys there: one would leave the demo or land on another key.");
+                }
+            }
+            Action::Copy => {
+                let keys = copy_selected(&doc, &sel);
+                if keys.is_empty() {
+                    state.info("Select keys to copy first.");
+                    continue;
+                }
+                let n = keys.len();
+                let map = demo.as_ref().map(|d| d.0.info.map_name.clone());
+                clip.set(keys, map);
+                state.info(format!("Copied {n} key{}.", if n == 1 { "" } else { "s" }));
+            }
+            Action::Paste => {
+                let Some(demo) = &demo else {
+                    state.error("Open a demo before pasting keys.");
+                    continue;
+                };
+                if clip.is_empty() {
+                    state.info("Nothing copied yet: select keys and copy them first.");
+                    continue;
+                }
+                let always = user.settings.always_replace_paste;
+                paste_clipboard(
+                    &mut doc,
+                    &mut sel,
+                    &mut clip,
+                    &mut state,
+                    i64::from(playback.tick.round()),
+                    demo.0.tick_range(),
+                    always,
+                    always,
+                    Some(demo.0.info.map_name.as_str()),
+                    &bindings.chords_label(Action::Undo),
+                );
+            }
+            Action::DuplicatePath => {
+                let i = sel.path;
+                if duplicate_path(&mut doc, &mut sel, i).is_none() {
+                    state.info("Add a path to duplicate first.");
                 }
             }
             Action::ToggleCamera => {
@@ -1394,12 +2290,22 @@ fn pick_and_drag(
             (path, key, w)
         })
     };
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let Some((path, key, w)) = picked else {
-        sel.key = None;
-        sel.shot = None;
+        // Shift+click on nothing keeps the selection (a slip must not lose it).
+        if !shift {
+            sel.clear_keys();
+            sel.shot = None;
+        }
         return;
     };
-    *sel = Selection::path_key(path, Some(key));
+    // Shift+click adds the key to the selection or takes it out. It doesn't
+    // start a drag.
+    if shift && !ctrl_held(&keys) {
+        sel.toggle(&doc, path, key);
+        return;
+    }
+    sel.select_only(path, key);
     let alt = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
     let normal = if alt {
         let [x, y, z] = coords::source_dir_to_world([0.0, 0.0, 1.0]);
@@ -1737,6 +2643,807 @@ mod tests {
         assert_eq!(sel.key, None);
     }
 
+    /// One path "p" with keys at `ticks`, nothing selected.
+    fn path_doc(ticks: &[i32]) -> (Document, Selection) {
+        let mut doc = Document::default();
+        let mut p = CameraPath::new("p");
+        for (i, &t) in ticks.iter().enumerate() {
+            p.insert(key(t, i as f64));
+        }
+        doc.paths.push(p);
+        (doc, Selection::path_key(0, None))
+    }
+
+    fn ticks_of(doc: &Document) -> Vec<i32> {
+        doc.paths[0].keys().iter().map(|k| k.tick.round()).collect()
+    }
+
+    fn selected(doc: &Document, sel: &Selection) -> Vec<i64> {
+        sel.selected_ticks(doc).into_iter().collect()
+    }
+
+    #[test]
+    fn toggle_adds_and_removes_and_the_newest_is_active() {
+        let (doc, mut sel) = path_doc(&[0, 10, 20, 30]);
+        sel.select_only(0, 1);
+        sel.toggle(&doc, 0, 3);
+        assert_eq!(selected(&doc, &sel), vec![10, 30]);
+        assert_eq!(sel.key, Some(3));
+        assert_eq!((sel.count(), sel.more()), (2, 1));
+        // Taking out a non-active key leaves the active one.
+        sel.toggle(&doc, 0, 1);
+        assert_eq!(selected(&doc, &sel), vec![30]);
+        assert_eq!(sel.key, Some(3));
+        // Taking out the last one leaves nothing, and no stray active key.
+        sel.toggle(&doc, 0, 3);
+        assert_eq!(sel.count(), 0);
+        assert_eq!(sel.key, None);
+        // Taking out the active key hands over to another selected key.
+        sel.select_only(0, 0);
+        sel.toggle(&doc, 0, 2);
+        sel.toggle(&doc, 0, 2);
+        assert_eq!((sel.key, sel.count()), (Some(0), 1));
+        sel.toggle(&doc, 0, 2);
+        sel.toggle(&doc, 0, 2);
+        assert_eq!(selected(&doc, &sel), vec![0]);
+    }
+
+    #[test]
+    fn toggle_on_another_path_or_with_a_shot_starts_over() {
+        let (mut doc, mut sel) = path_doc(&[0, 10]);
+        let mut q = CameraPath::new("q");
+        q.insert(key(5, 0.0));
+        doc.paths.push(q);
+        sel.select_all(&doc);
+        sel.toggle(&doc, 1, 0);
+        assert_eq!((sel.path, sel.key, sel.count()), (1, Some(0), 1));
+    }
+
+    #[test]
+    fn range_runs_from_the_active_key() {
+        let (doc, mut sel) = path_doc(&[0, 10, 20, 30, 40]);
+        sel.select_only(0, 1);
+        sel.select_range(&doc, 0, 3);
+        assert_eq!(selected(&doc, &sel), vec![10, 20, 30]);
+        assert_eq!(sel.key, Some(1), "the anchor stays active");
+        // Backwards, and a second range from the same anchor replaces the first.
+        sel.select_range(&doc, 0, 0);
+        assert_eq!(selected(&doc, &sel), vec![0, 10]);
+        // With nothing selected a range is just the clicked key.
+        sel.clear_keys();
+        sel.select_range(&doc, 0, 4);
+        assert_eq!(selected(&doc, &sel), vec![40]);
+    }
+
+    #[test]
+    fn nudge_sizes_follow_the_tick_rate() {
+        let rate = TickRate::CS2_DEMO;
+        assert_eq!(nudge_ticks(Action::NudgeBack, rate), -1);
+        assert_eq!(nudge_ticks(Action::NudgeForward, rate), 1);
+        assert_eq!(nudge_ticks(Action::NudgeSecondForward, rate), 64);
+        assert_eq!(nudge_ticks(Action::NudgeSecondBack, rate), -64);
+        assert_eq!(nudge_ticks(Action::Undo, rate), 0);
+    }
+
+    #[test]
+    fn select_set_replaces_or_adds() {
+        let (doc, mut sel) = path_doc(&[0, 10, 20, 30, 40]);
+        sel.select_only(0, 4);
+        sel.select_set(&doc, 0, &[1, 2], false);
+        assert_eq!(selected(&doc, &sel), vec![10, 20]);
+        assert_eq!(sel.key, Some(1), "the first becomes active");
+        sel.select_set(&doc, 0, &[3, 4], true);
+        assert_eq!(selected(&doc, &sel), vec![10, 20, 30, 40]);
+        assert_eq!(sel.key, Some(1), "the active key stays");
+        // An empty box without add clears.
+        sel.select_set(&doc, 0, &[], false);
+        assert_eq!((sel.key, sel.count()), (None, 0));
+    }
+
+    #[test]
+    fn select_all_keeps_the_active_key() {
+        let (doc, mut sel) = path_doc(&[0, 10, 20]);
+        sel.select_all(&doc);
+        assert_eq!((sel.key, sel.count()), (Some(0), 3));
+        sel.select_only(0, 2);
+        sel.select_all(&doc);
+        assert_eq!((sel.key, sel.count()), (Some(2), 3));
+        sel.clear_keys();
+        assert_eq!((sel.key, sel.count()), (None, 0));
+        let (empty, mut none) = path_doc(&[]);
+        none.select_all(&empty);
+        assert_eq!(none.count(), 0);
+    }
+
+    #[test]
+    fn selection_drops_keys_that_are_gone() {
+        let (mut doc, mut sel) = path_doc(&[0, 10, 20, 30]);
+        sel.select_all(&doc);
+        // The active key (0) and 20 disappear, as after an undo.
+        doc.paths[0].remove(2);
+        doc.paths[0].remove(0);
+        sel.clamp(&doc);
+        assert_eq!(selected(&doc, &sel), vec![10, 30]);
+        assert!(sel.key.is_some(), "another selected key became active");
+        doc.paths[0].remove(1);
+        doc.paths[0].remove(0);
+        sel.clamp(&doc);
+        assert_eq!((sel.key, sel.count()), (None, 0));
+    }
+
+    #[test]
+    fn deleting_several_keys_is_one_edit() {
+        let (mut doc, mut sel) = path_doc(&[0, 10, 20, 30]);
+        let mut history = History::default();
+        history.commit(&doc);
+        sel.select_only(0, 0);
+        sel.toggle(&doc, 0, 2);
+        assert!(delete_selected(&mut doc, &mut sel));
+        assert_eq!(ticks_of(&doc), vec![10, 30]);
+        assert_eq!(sel.count(), 0);
+        history.commit(&doc);
+        history.undo(&mut doc);
+        assert_eq!(ticks_of(&doc), vec![0, 10, 20, 30]);
+        history.redo(&mut doc);
+        assert_eq!(ticks_of(&doc), vec![10, 30]);
+        assert!(!delete_selected(&mut doc, &mut sel), "nothing selected");
+    }
+
+    #[test]
+    fn nudge_moves_the_group_and_the_selection_follows() {
+        let (mut doc, mut sel) = path_doc(&[0, 10, 20, 30]);
+        sel.select_only(0, 1);
+        sel.toggle(&doc, 0, 2);
+        assert!(nudge(&mut doc, &mut sel, 5, None));
+        assert_eq!(ticks_of(&doc), vec![0, 15, 25, 30]);
+        assert_eq!(selected(&doc, &sel), vec![15, 25]);
+        assert_eq!(doc.paths[0].keys()[sel.key.unwrap()].tick.round(), 25);
+        // Into an unselected key: refused, nothing moved.
+        assert!(!nudge(&mut doc, &mut sel, 5, None));
+        assert_eq!(ticks_of(&doc), vec![0, 15, 25, 30]);
+        assert_eq!(selected(&doc, &sel), vec![15, 25]);
+        // Past the demo's ticks: refused.
+        let range = Some((Tick::from_int(0), Tick::from_int(30)));
+        assert!(!nudge(&mut doc, &mut sel, 10, range));
+        // Onto the unselected key at 0: refused.
+        assert!(!nudge(&mut doc, &mut sel, -15, range));
+        assert!(nudge(&mut doc, &mut sel, -5, range));
+        assert_eq!(ticks_of(&doc), vec![0, 10, 20, 30]);
+    }
+
+    #[test]
+    fn retime_from_a_snapshot_rounds_and_refuses_without_losing_the_shape() {
+        let (mut doc, mut sel) = path_doc(&[0, 10, 20, 30]);
+        sel.select_only(0, 1);
+        sel.toggle(&doc, 0, 2);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        assert_eq!((snap.span(), snap.count()), ((10, 20), 2));
+        // Each frame of a drag retimes from the snapshot: 10/20 -> 10.5/20.5
+        // rounds to 11/21 (ties away from zero), and back again exactly.
+        assert!(retime(&mut doc, &mut sel, &snap, |t| t + 0.5));
+        assert_eq!(ticks_of(&doc), vec![0, 11, 21, 30]);
+        // A frame that lands 20 on the key at 30 is refused: the keys and the
+        // selection are the snapshot's again.
+        assert!(!retime(&mut doc, &mut sel, &snap, |t| t + 10.0));
+        assert_eq!(ticks_of(&doc), vec![0, 10, 20, 30]);
+        assert_eq!(selected(&doc, &sel), vec![10, 20]);
+        assert_eq!(doc.paths[0].keys()[sel.key.unwrap()].tick.round(), 20);
+        // The next frame can be fine again.
+        assert!(retime(&mut doc, &mut sel, &snap, |t| t + 3.0));
+        assert_eq!(ticks_of(&doc), vec![0, 13, 23, 30]);
+        // Moving past the unselected keys re-sorts and the selection follows.
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        assert!(retime(&mut doc, &mut sel, &snap, |t| t + 30.0));
+        assert_eq!(ticks_of(&doc), vec![0, 30, 43, 53]);
+        assert_eq!(selected(&doc, &sel), vec![43, 53]);
+        // The keys carry their data with them (x was the original index).
+        let xs: Vec<f64> = doc.paths[0].keys().iter().map(|k| k.pos[0]).collect();
+        assert_eq!(xs, vec![0.0, 3.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_paste_never_merges_two_copied_keys() {
+        // Keys the clipboard could hold only from a file that slipped past
+        // the load check: 0.25 and 0.4 would both land on one whole tick.
+        let mut doc = Document::default();
+        let mut sel = Selection::default();
+        new_path(&mut doc, &mut sel);
+        let at = |t: f64| {
+            CameraKey::from_euler(Tick::new(t), [t, 0.0, 0.0], QEulerAngles::default(), 90.0)
+        };
+        let keys = [at(0.25), at(0.4), at(10.0)];
+        let before = format!("{doc:?}");
+        assert_eq!(
+            paste(&mut doc, &mut sel, &keys, 100, None, true),
+            Paste::Overlap
+        );
+        assert_eq!(format!("{doc:?}"), before, "nothing changed");
+        // Whole ticks paste as before, every key kept.
+        let keys = [at(0.0), at(1.0), at(10.0)];
+        assert_eq!(
+            paste(&mut doc, &mut sel, &keys, 100, None, true),
+            Paste::Done {
+                count: 3,
+                replaced: 0
+            }
+        );
+        assert_eq!(doc.paths[0].keys().len(), 3);
+    }
+
+    #[test]
+    fn a_group_wider_than_the_demo_is_refused_never_clamped_past_an_end() {
+        // The reviewer's case: keys spanning 0..20 in a demo of 0..10.
+        let (doc, mut sel) = path_doc(&[0, 20]);
+        sel.select_all(&doc);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        for wanted in [-10, -1, 0, 5, 20] {
+            assert_eq!(snap.clamp_shift(wanted, 0, 10), None, "{wanted}");
+        }
+        // Exactly as wide as the demo: only no move fits.
+        assert_eq!(snap.clamp_shift(-7, 0, 20), Some(0));
+        assert_eq!(snap.clamp_shift(7, 0, 20), Some(0));
+        // A backwards range fits nothing.
+        assert_eq!(snap.clamp_shift(0, 10, 0), None);
+    }
+
+    #[test]
+    fn clamp_shift_keeps_a_dragged_group_inside_the_demo() {
+        let (doc, mut sel) = path_doc(&[100, 110, 150]);
+        sel.select_all(&doc);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        assert_eq!(snap.clamp_shift(-500, 0, 1000), Some(-100));
+        assert_eq!(snap.clamp_shift(900, 0, 1000), Some(850));
+        assert_eq!(snap.clamp_shift(7, 0, 1000), Some(7));
+    }
+
+    #[test]
+    fn stretching_scales_around_the_first_key_and_rounds() {
+        let (mut doc, mut sel) = path_doc(&[100, 110, 125, 200]);
+        sel.select_only(0, 0);
+        sel.select_range(&doc, 0, 2);
+        // 100..125 (25 ticks) to 50 ticks: 110 -> 120, 125 -> 150.
+        assert!(set_length(&mut doc, &mut sel, 50, None));
+        assert_eq!(ticks_of(&doc), vec![100, 120, 150, 200]);
+        assert_eq!(selected(&doc, &sel), vec![100, 120, 150]);
+        // Rounding to the nearest tick: 100..150 to 30 ticks puts 120 on 112.
+        assert!(set_length(&mut doc, &mut sel, 30, None));
+        assert_eq!(ticks_of(&doc), vec![100, 112, 130, 200]);
+        // Squeezing two keys onto one tick is refused and changes nothing.
+        let (mut doc2, mut sel2) = path_doc(&[0, 1, 2, 100]);
+        sel2.select_only(0, 0);
+        sel2.select_range(&doc2, 0, 2);
+        assert!(!set_length(&mut doc2, &mut sel2, 1, None));
+        assert_eq!(ticks_of(&doc2), vec![0, 1, 2, 100]);
+        assert_eq!(selected(&doc2, &sel2), vec![0, 1, 2]);
+        // A stretch onto an unselected key is refused too.
+        assert!(!set_length(&mut doc, &mut sel, 100, None));
+        assert_eq!(ticks_of(&doc), vec![100, 112, 130, 200]);
+        // Not positive, or past the demo's last tick.
+        assert!(!set_length(&mut doc, &mut sel, 0, None));
+        let range = Some((Tick::from_int(0), Tick::from_int(150)));
+        assert!(!set_length(&mut doc, &mut sel, 60, range));
+    }
+
+    /// A stretch is refused when any key it moves would land outside the
+    /// demo, at either end; a key already outside may stay, never go further.
+    #[test]
+    fn a_stretch_never_moves_a_key_out_of_the_demo_at_either_end() {
+        let range = Some((Tick::from_int(100), Tick::from_int(200)));
+        // 90..150 to 30 ticks would put 105 on 98, before the demo's start.
+        let (mut doc, mut sel) = path_doc(&[90, 105, 150]);
+        assert!(!set_length(&mut doc, &mut sel, 30, range));
+        assert_eq!(ticks_of(&doc), vec![90, 105, 150]);
+        // A key already before the start stays there; the rest stretch.
+        let (mut doc, mut sel) = path_doc(&[90, 120]);
+        assert!(set_length(&mut doc, &mut sel, 60, range));
+        assert_eq!(ticks_of(&doc), vec![90, 150]);
+        // The timeline's bracket uses the same check, for either handle.
+        let (doc, mut sel) = path_doc(&[105, 120, 150]);
+        sel.select_all(&doc);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        let from = (105.0, 150.0);
+        assert!(snap.stretch_fits(from, (100.0, 150.0), 100, 200));
+        assert!(!snap.stretch_fits(from, (95.0, 150.0), 100, 200));
+        assert!(snap.stretch_fits(from, (105.0, 200.0), 100, 200));
+        assert!(!snap.stretch_fits(from, (105.0, 201.0), 100, 200));
+        assert!(!snap.stretch_fits(from, (105.0, f64::NAN), 100, 200));
+        assert!(!snap.stretch_fits(from, (105.0, f64::INFINITY), 100, 200));
+    }
+
+    /// A stretch never turns the stretched keys round or puts two on one
+    /// tick, whatever span the caller asks for: a moving end that reaches or
+    /// passes the fixed end is refused. Keys outside the demo (a hand-edited
+    /// project) are the way the timeline's handle could ask for that.
+    #[test]
+    fn a_stretch_never_reverses_or_merges_the_keys() {
+        // Keys 210..230 on a demo ending at 200: the right handle's end is
+        // pulled back to 200, before the fixed end 210.
+        let (doc, mut sel) = path_doc(&[210, 220, 230]);
+        sel.select_all(&doc);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        let from = (210.0, 230.0);
+        let end = crate::timeline::stretch_end(500.0, 0.0, 210, true, (0.0, 200.0));
+        assert!(end <= 210, "{end}");
+        assert!(!snap.stretch_fits(from, (210.0, end as f64), 0, 200));
+        // Onto the fixed end itself, or past it, without any demo limit.
+        assert!(!snap.stretch_fits(from, (210.0, 210.0), i64::MIN, i64::MAX));
+        assert!(!snap.stretch_fits(from, (210.0, 150.0), i64::MIN, i64::MAX));
+        assert!(!snap.stretch_fits(from, (240.0, 230.0), i64::MIN, i64::MAX));
+        assert!(!snap.stretch_fits(from, (231.0, 230.0), i64::MIN, i64::MAX));
+        // The left handle on a demo that starts after the keys.
+        let (doc, mut sel) = path_doc(&[10, 20, 30]);
+        sel.select_all(&doc);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        let start = crate::timeline::stretch_end(-50.0, 0.0, 30, false, (40.0, 1000.0));
+        assert!(start >= 30, "{start}");
+        assert!(!snap.stretch_fits((10.0, 30.0), (start as f64, 30.0), 40, 1000));
+        // The write path refuses it too and leaves the keys as they were.
+        let (mut doc, mut sel) = path_doc(&[210, 220, 230]);
+        sel.select_all(&doc);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        assert!(!stretch(
+            &mut doc,
+            &mut sel,
+            &snap,
+            from,
+            (210.0, 200.0),
+            None
+        ));
+        assert!(!stretch(
+            &mut doc,
+            &mut sel,
+            &snap,
+            from,
+            (210.0, 200.0),
+            Some((0, 200))
+        ));
+        assert_eq!(ticks_of(&doc), vec![210, 220, 230]);
+        // A forward stretch still works, in order.
+        assert!(stretch(
+            &mut doc,
+            &mut sel,
+            &snap,
+            from,
+            (210.0, 250.0),
+            None
+        ));
+        assert_eq!(ticks_of(&doc), vec![210, 230, 250]);
+        // set_length keeps the same guarantee with or without a demo range.
+        let (mut doc, mut sel) = path_doc(&[210, 220, 230]);
+        sel.select_all(&doc);
+        for range in [None, Some((Tick::from_int(0), Tick::from_int(200)))] {
+            for len in [-30, -20, -1, 0] {
+                assert!(!set_length(&mut doc, &mut sel, len, range), "{len}");
+            }
+            assert_eq!(ticks_of(&doc), vec![210, 220, 230]);
+        }
+    }
+
+    /// One path with keys at exactly these (possibly hostile) ticks.
+    fn hostile_doc(ticks: &[f64]) -> (Document, Selection) {
+        let mut doc = Document::default();
+        let mut p = CameraPath::new("p");
+        for (i, &t) in ticks.iter().enumerate() {
+            let mut k = key(0, i as f64);
+            k.tick = Tick::new(t);
+            p.insert(k);
+        }
+        doc.paths.push(p);
+        (doc, Selection::path_key(0, None))
+    }
+
+    /// A project file can hold any f64 as a tick, and the edit boxes take any
+    /// i64. None of these may panic (debug) or wrap (release), and a refusal
+    /// changes nothing.
+    #[test]
+    fn tick_arithmetic_holds_at_the_edges() {
+        let lo = f64::from(i32::MIN);
+        let hi = f64::from(i32::MAX);
+        let edge_sets: [&[f64]; 4] = [
+            &[lo, 0.0, hi],
+            &[-f64::MAX, 0.0, f64::MAX],
+            &[f64::MAX, f64::INFINITY],
+            &[f64::NAN, 5.0],
+        ];
+        let range = Some((Tick::from_int(0), Tick::from_int(i32::MAX)));
+        for ticks in edge_sets {
+            for (r, name) in [(None, "no range"), (range, "range")] {
+                let (mut doc, mut sel) = hostile_doc(ticks);
+                sel.select_all(&doc);
+                for n in [i64::MIN, i64::MIN + 1, -1, 1, i64::MAX - 1, i64::MAX] {
+                    // Each is allowed to be refused; none to panic, and a
+                    // refusal leaves the document as it was.
+                    // (Compared as text: a NaN tick is never equal to itself.)
+                    let before = format!("{doc:?}");
+                    if !nudge(&mut doc, &mut sel, n, r) {
+                        assert_eq!(format!("{doc:?}"), before, "{ticks:?} nudge {n} {name}");
+                    }
+                    let before = format!("{doc:?}");
+                    if !set_length(&mut doc, &mut sel, n, r) {
+                        assert_eq!(format!("{doc:?}"), before, "{ticks:?} length {n} {name}");
+                    }
+                }
+                for at in [i32::MIN, -1, 0, i32::MAX] {
+                    let before = format!("{doc:?}");
+                    if !move_path_to(&mut doc, &mut sel, 0, Tick::from_int(at), r) {
+                        assert_eq!(format!("{doc:?}"), before, "{ticks:?} move {at} {name}");
+                    }
+                }
+                let (doc, mut sel) = hostile_doc(ticks);
+                sel.select_all(&doc);
+                let snap = KeySnapshot::take(&doc, &sel).unwrap();
+                let _ = snap.clamp_shift(i64::MIN, i64::MIN, i64::MAX);
+                let _ = snap.clamp_shift(i64::MAX, i64::MIN, i64::MAX);
+                assert_eq!(snap.clamp_shift(0, i64::MAX, i64::MIN), None);
+            }
+        }
+        // Nothing in range may become a NaN, an infinity or an out-of-range
+        // tick: a stretch to f64::MAX is a refusal, never a key at tick 0.
+        let (mut doc, mut sel) = path_doc(&[0, 10, 20]);
+        sel.select_all(&doc);
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        for bad in [f64::MAX, -f64::MAX, f64::INFINITY, f64::NAN, hi + 1.0] {
+            assert!(!retime(&mut doc, &mut sel, &snap, |_| bad), "{bad}");
+            assert_eq!(ticks_of(&doc), vec![0, 10, 20]);
+        }
+        assert!(retime(&mut doc, &mut sel, &snap, |t| t + hi - 20.0));
+        assert_eq!(ticks_of(&doc), vec![i32::MAX - 20, i32::MAX - 10, i32::MAX]);
+        // The stretch's own arithmetic can overflow f64 to NaN: refused.
+        assert!(!set_length(&mut doc, &mut sel, i64::MAX, None));
+        assert!(stretched(1.0, (0.0, 1.0), (0.0, f64::MAX)).is_finite());
+        assert!(!stretched(f64::MAX, (0.0, 1.0), (0.0, f64::MAX)).is_finite());
+        // The nudge size, from a rate nobody should have: at least 1 tick.
+        for hz in [f64::MAX, 1e-300, 1.0, 64.0] {
+            let rate = TickRate::new(hz).unwrap();
+            let s = nudge_ticks(Action::NudgeSecondForward, rate);
+            assert!((1..=TICK_LIMIT).contains(&s), "{hz}: {s}");
+            assert_eq!(nudge_ticks(Action::NudgeSecondBack, rate), -s);
+        }
+        // Paste: a shift past i32 either way, with and without a demo range.
+        let (clip, _, _) = copied(&[100, 110, 140]);
+        for at in [
+            i64::MIN,
+            i64::MIN + 1,
+            i64::from(i32::MIN) - 1,
+            i64::MAX,
+            i64::from(i32::MAX) - 10,
+        ] {
+            for r in [None, range] {
+                let (mut doc, mut sel) = path_doc(&[]);
+                let got = paste(&mut doc, &mut sel, &clip.keys, at, r, true);
+                assert_eq!(got, Paste::OutOfDemo, "at {at}");
+                assert!(doc.paths[0].keys().is_empty());
+            }
+        }
+        // A paste that fits exactly at the limit lands where it says.
+        let (mut doc, mut sel) = path_doc(&[]);
+        let at = i64::from(i32::MAX) - 40;
+        assert_eq!(
+            paste(&mut doc, &mut sel, &clip.keys, at, None, false),
+            Paste::Done {
+                count: 3,
+                replaced: 0
+            }
+        );
+        assert_eq!(ticks_of(&doc), vec![i32::MAX - 40, i32::MAX - 30, i32::MAX]);
+    }
+
+    #[test]
+    fn length_with_less_than_two_keys_selected_stretches_the_whole_path() {
+        let (mut doc, mut sel) = path_doc(&[0, 10, 40]);
+        sel.select_only(0, 1);
+        assert!(set_length(&mut doc, &mut sel, 80, None));
+        assert_eq!(ticks_of(&doc), vec![0, 20, 80]);
+        // The selection is what it was, on the key that moved.
+        assert_eq!(selected(&doc, &sel), vec![20]);
+        // A single key has no length to set.
+        let (mut one, mut sel1) = path_doc(&[5]);
+        assert!(!set_length(&mut one, &mut sel1, 10, None));
+    }
+
+    #[test]
+    fn move_path_to_puts_the_first_key_on_the_tick() {
+        let (mut doc, mut sel) = path_doc(&[100, 110, 140]);
+        sel.select_only(0, 2);
+        assert!(move_path_to(
+            &mut doc,
+            &mut sel,
+            0,
+            Tick::from_int(500),
+            None
+        ));
+        assert_eq!(ticks_of(&doc), vec![500, 510, 540]);
+        assert_eq!(selected(&doc, &sel), vec![540], "the selection is kept");
+        let range = Some((Tick::from_int(0), Tick::from_int(520)));
+        assert!(!move_path_to(
+            &mut doc,
+            &mut sel,
+            0,
+            Tick::from_int(10),
+            Some((Tick::from_int(0), Tick::from_int(30)))
+        ));
+        assert!(!move_path_to(
+            &mut doc,
+            &mut sel,
+            0,
+            Tick::from_int(500),
+            range
+        ));
+        assert!(move_path_to(
+            &mut doc,
+            &mut sel,
+            0,
+            Tick::from_int(0),
+            range
+        ));
+        assert_eq!(ticks_of(&doc), vec![0, 10, 40]);
+        // An empty path has nothing to move.
+        let (mut empty, mut es) = path_doc(&[]);
+        assert!(!move_path_to(
+            &mut empty,
+            &mut es,
+            0,
+            Tick::from_int(5),
+            None
+        ));
+    }
+
+    /// Keys 0..n of `path_doc(ticks)` selected and copied on "de_dust2".
+    fn copied(ticks: &[i32]) -> (Clipboard, Document, Selection) {
+        let (doc, mut sel) = path_doc(ticks);
+        sel.select_all(&doc);
+        let mut clip = Clipboard::default();
+        clip.set(copy_selected(&doc, &sel), Some("de_dust2".into()));
+        (clip, doc, sel)
+    }
+
+    #[test]
+    fn group_move_starts_from_the_start_positions_and_touches_only_the_group() {
+        let (mut doc, _) = path_doc(&[10, 20, 30, 40]);
+        let start: Vec<[f64; 3]> = doc.paths[0].keys().iter().map(|k| k.pos).collect();
+        let group = [(20, start[1]), (40, start[3]), (99, [5.0; 3])];
+        move_keys_by(&mut doc.paths[0], &group, [10.0, -2.0, 4.0]);
+        // A second frame of the same drag with a bigger step doesn't add up.
+        move_keys_by(&mut doc.paths[0], &group, [30.0, -6.0, 12.0]);
+        let keys = doc.paths[0].keys();
+        assert_eq!(keys[0].pos, start[0], "unselected keys stay put");
+        assert_eq!(keys[2].pos, start[2]);
+        assert_eq!(keys[1].pos, [start[1][0] + 30.0, -6.0, 12.0]);
+        assert_eq!(keys[3].pos, [start[3][0] + 30.0, -6.0, 12.0]);
+        assert_eq!(ticks_of(&doc), vec![10, 20, 30, 40], "ticks don't change");
+        assert_eq!(keys.len(), 4, "a tick no longer there is skipped");
+        let before = key(20, 1.0);
+        assert_eq!((keys[1].rot, keys[1].fov), (before.rot, before.fov));
+    }
+
+    #[test]
+    fn pasting_with_a_shot_selected_selects_the_keys_not_the_shot() {
+        let (clip, _, _) = copied(&[0, 20]);
+        let (mut doc, mut sel) = path_doc(&[]);
+        sel.shot = Some(0);
+        paste(&mut doc, &mut sel, &clip.keys, 64, None, false);
+        assert_eq!(sel.shot, None);
+        assert_eq!(selected(&doc, &sel), vec![64, 84]);
+    }
+
+    #[test]
+    fn copy_takes_the_selected_keys_in_order_and_nothing_with_a_shot() {
+        let (mut doc, mut sel) = path_doc(&[10, 20, 30, 40]);
+        sel.select_only(0, 3);
+        sel.toggle(&doc, 0, 1);
+        let ticks: Vec<i32> = copy_selected(&doc, &sel)
+            .iter()
+            .map(|k| k.tick.round())
+            .collect();
+        assert_eq!(ticks, vec![20, 40]);
+        sel.shot = Some(0);
+        assert!(copy_selected(&doc, &sel).is_empty());
+        doc.paths.clear();
+        sel.shot = None;
+        assert!(copy_selected(&doc, &sel).is_empty());
+    }
+
+    #[test]
+    fn paste_puts_the_first_key_at_the_playhead_and_keeps_the_spacing() {
+        let (clip, _, _) = copied(&[100, 110, 140]);
+        let (mut doc, mut sel) = path_doc(&[1000]);
+        let r = paste(&mut doc, &mut sel, &clip.keys, 500, None, false);
+        assert_eq!(
+            r,
+            Paste::Done {
+                count: 3,
+                replaced: 0
+            }
+        );
+        assert_eq!(ticks_of(&doc), vec![500, 510, 540, 1000]);
+        assert_eq!(selected(&doc, &sel), vec![500, 510, 540]);
+        assert_eq!(
+            sel.key.map(|i| doc.paths[0].keys()[i].tick.round()),
+            Some(500)
+        );
+    }
+
+    #[test]
+    fn paste_onto_taken_ticks_is_refused_until_replace() {
+        let (clip, _, _) = copied(&[100, 110, 140]);
+        let (mut doc, mut sel) = path_doc(&[510, 700]);
+        let before = doc.clone();
+        assert_eq!(
+            paste(&mut doc, &mut sel, &clip.keys, 500, None, false),
+            Paste::Taken(1)
+        );
+        assert_eq!(doc, before, "a refusal changes nothing");
+        let x_before = doc.paths[0].keys()[0].pos[0];
+        assert_eq!(
+            paste(&mut doc, &mut sel, &clip.keys, 500, None, true),
+            Paste::Done {
+                count: 3,
+                replaced: 1
+            }
+        );
+        assert_eq!(ticks_of(&doc), vec![500, 510, 540, 700]);
+        let at_510 = doc.paths[0].keys()[1].pos[0];
+        assert_ne!(at_510, x_before, "the pasted key replaced the old one");
+    }
+
+    #[test]
+    fn paste_outside_the_demo_is_refused_and_an_empty_clipboard_says_so() {
+        let (clip, _, _) = copied(&[100, 110, 140]);
+        let (mut doc, mut sel) = path_doc(&[]);
+        let range = Some((Tick::from_int(0), Tick::from_int(530)));
+        assert_eq!(
+            paste(&mut doc, &mut sel, &clip.keys, 500, range, false),
+            Paste::OutOfDemo
+        );
+        assert_eq!(
+            paste(&mut doc, &mut sel, &clip.keys, 480, range, false),
+            Paste::Done {
+                count: 3,
+                replaced: 0
+            }
+        );
+        let before = doc.clone();
+        assert_eq!(paste(&mut doc, &mut sel, &[], 5, None, false), Paste::Empty);
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn paste_without_a_path_makes_one() {
+        let (clip, _, _) = copied(&[0, 20]);
+        let mut doc = Document::default();
+        let mut sel = Selection::default();
+        let r = paste(&mut doc, &mut sel, &clip.keys, 64, None, false);
+        assert_eq!(
+            r,
+            Paste::Done {
+                count: 2,
+                replaced: 0
+            }
+        );
+        assert_eq!(doc.paths.len(), 1);
+        assert_eq!(ticks_of(&doc), vec![64, 84]);
+        assert_eq!(selected(&doc, &sel), vec![64, 84]);
+    }
+
+    #[test]
+    fn other_map_needs_two_known_different_maps() {
+        assert!(other_map(Some("de_dust2"), Some("de_inferno")));
+        assert!(!other_map(Some("de_dust2"), Some("DE_DUST2")));
+        assert!(!other_map(None, Some("de_inferno")));
+        assert!(!other_map(Some("de_dust2"), None));
+    }
+
+    #[test]
+    fn paste_clipboard_reports_waits_and_warns() {
+        let (mut clip, _, _) = copied(&[100, 110]);
+        let (mut doc, mut sel) = path_doc(&[210]);
+        let mut state = ProjectState::default();
+        // Taken: nothing changes, the prompt's question is left behind.
+        paste_clipboard(
+            &mut doc, &mut sel, &mut clip, &mut state, 200, None, false, false, None, "Ctrl+Z",
+        );
+        assert_eq!(
+            clip.pending,
+            Some(PendingPaste {
+                tick: 200,
+                taken: 1,
+                path: 0,
+                fingerprint: vec![210],
+            })
+        );
+        assert_eq!(ticks_of(&doc), vec![210]);
+        assert_eq!(state.message, None);
+        // Replace by the prompt, on another map: both facts in the toast.
+        paste_clipboard(
+            &mut doc,
+            &mut sel,
+            &mut clip,
+            &mut state,
+            200,
+            None,
+            true,
+            false,
+            Some("de_inferno"),
+            "Ctrl+Z",
+        );
+        assert_eq!(clip.pending, None);
+        assert_eq!(ticks_of(&doc), vec![200, 210]);
+        let Some(Notice::Info(text)) = &state.message else {
+            panic!("expected a toast, got {:?}", state.message);
+        };
+        assert!(text.contains("replacing 1 key"), "{text}");
+        assert!(!text.contains("puts them back"), "{text}");
+        assert!(
+            text.contains("de_dust2") && text.contains("de_inferno"),
+            "{text}"
+        );
+        // An automatic replace says how to take it back.
+        paste_clipboard(
+            &mut doc, &mut sel, &mut clip, &mut state, 200, None, true, true, None, "Ctrl+Z",
+        );
+        let Some(Notice::Info(text)) = &state.message else {
+            panic!("expected a toast");
+        };
+        assert!(text.contains("Ctrl+Z puts them back"), "{text}");
+    }
+
+    #[test]
+    fn a_pending_paste_is_stale_once_its_path_or_keys_change() {
+        let (clip_keys, _, _) = copied(&[100]);
+        let mut clip = clip_keys;
+        let (mut doc, mut sel) = path_doc(&[200, 210]);
+        let mut state = ProjectState::default();
+        paste_clipboard(
+            &mut doc, &mut sel, &mut clip, &mut state, 210, None, false, false, None, "Ctrl+Z",
+        );
+        let pending = clip.pending.clone().expect("a prompt");
+        assert!(pending_valid(&pending, &doc, &sel));
+        // A key deleted behind the prompt: its question is about nothing.
+        let mut changed = doc.clone();
+        changed.paths[0].remove(0);
+        assert!(!pending_valid(&pending, &changed, &sel));
+        // A different document with no such path (New, Open, a dropped project).
+        let empty = Document::default();
+        assert!(!pending_valid(&pending, &empty, &Selection::default()));
+        // The target moved to another path.
+        let mut other = doc.clone();
+        other.paths.push(other.paths[0].clone());
+        let mut moved = sel.clone();
+        moved.path = 1;
+        assert!(!pending_valid(&pending, &other, &moved));
+    }
+
+    #[test]
+    fn duplicating_a_path_copies_everything_and_names_it() {
+        let (mut doc, mut sel) = path_doc(&[10, 20, 30]);
+        set_smoothing(&mut doc.paths[0], Smoothing::Linear);
+        doc.paths[0].hold = true;
+        doc.paths[0].left_out = true;
+        doc.paths[0].visuals = Some(sightline_core::visuals::Visuals {
+            preset: Some("Frag clip".into()),
+            ..Default::default()
+        });
+        doc.paths.push(CameraPath::new("other"));
+        assert_eq!(duplicate_path(&mut doc, &mut sel, 0), Some(1));
+        assert_eq!(doc.paths.len(), 3);
+        assert_eq!(sel.path, 1, "the copy is the active path");
+        let (a, b) = (&doc.paths[0], &doc.paths[1]);
+        assert_eq!(b.name, "p copy");
+        assert_eq!(a.keys(), b.keys());
+        assert_eq!(smoothing(b), Smoothing::Linear);
+        assert!(b.hold);
+        assert_eq!(a.visuals, b.visuals);
+        assert!(!b.left_out, "the copy is queued for rendering");
+        assert_eq!(
+            doc.paths[2].name, "other",
+            "the copy sits next to its source"
+        );
+        // A second copy of the same path doesn't reuse the name.
+        duplicate_path(&mut doc, &mut sel, 0);
+        assert_eq!(doc.paths[1].name, "p copy 2");
+        assert_eq!(duplicate_path(&mut doc, &mut sel, 9), None);
+    }
+
     #[test]
     fn ray_meets_plane_only_in_front() {
         let hit = ray_plane(Vec3::ZERO, Vec3::NEG_Z, Vec3::new(0.0, 0.0, -10.0), Vec3::Z);
@@ -2057,6 +3764,72 @@ mod tests {
             assert_eq!((s.start.0, s.end.0), (680.0, 1000.0));
             let err = shot_of_kill(&mut doc, &mut sel, &tl, 1).unwrap_err();
             assert!(err.contains("Bots"), "{err}");
+        }
+
+        #[test]
+        fn a_moment_shot_covers_the_moment_and_stays_in_the_life() {
+            use sightline_demo::highlights::{Moment, Tag};
+            let tl = demo();
+            let moment = |player, start, end| Moment {
+                player,
+                team: Team::T,
+                round: 1,
+                kills: vec![0],
+                tags: vec![Tag::Quick],
+                clutch_vs: None,
+                start,
+                end,
+                score: 0,
+            };
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let i = shot_of_moment(&mut doc, &mut sel, &tl, &moment(0, 808, 1096)).unwrap();
+            let s = &doc.shots[i];
+            assert_eq!((s.player, s.name.as_str()), (ALICE, "POV 1"));
+            assert_eq!((s.start.0, s.end.0), (808.0, 1096.0));
+            assert_eq!(sel.shot, Some(i));
+            let j = follow_of_moment(&mut doc, &mut sel, &tl, &moment(0, 808, 1096)).unwrap();
+            assert_eq!(doc.shots[j].name, "Follow 1");
+            assert!(doc.shots[j].is_follow());
+            // Past the player's death: stops 1 tick before it.
+            let k = shot_of_moment(&mut doc, &mut sel, &tl, &moment(1, 900, 1100)).unwrap();
+            assert_eq!(doc.shots[k].end.0, 999.0);
+            // A bot can't be locked to.
+            let err = shot_of_moment(&mut doc, &mut sel, &tl, &moment(2, 100, 200)).unwrap_err();
+            assert!(err.contains("Bots"), "{err}");
+            assert_eq!(doc.shots.len(), 3);
+        }
+
+        #[test]
+        fn a_moment_path_starts_with_a_key_at_the_players_eyes() {
+            use sightline_demo::highlights::{Moment, Tag};
+            let tl = demo();
+            let moment = |player, start| Moment {
+                player,
+                team: Team::T,
+                round: 1,
+                kills: vec![0],
+                tags: vec![Tag::Quick],
+                clutch_vs: None,
+                start,
+                end: start + 100,
+                score: 0,
+            };
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            path_of_moment(&mut doc, &mut sel, &tl, &moment(2, 300)).unwrap();
+            assert_eq!(doc.paths.len(), 1);
+            let keys = doc.paths[0].keys();
+            assert_eq!(keys.len(), 1);
+            assert_eq!(keys[0].tick.0, 300.0);
+            let eye = f64::from(sightline_demo::STANDING_EYE);
+            assert_eq!(keys[0].pos, [0.0, 0.0, eye]);
+            assert_eq!((sel.path, sel.key), (0, Some(0)));
+            // A second moment is a second path, not a second key.
+            path_of_moment(&mut doc, &mut sel, &tl, &moment(0, 500)).unwrap();
+            assert_eq!(doc.paths.len(), 2);
+            assert_eq!(doc.paths[1].keys().len(), 1);
+            // Dead at the start: nothing is added.
+            assert!(path_of_moment(&mut doc, &mut sel, &tl, &moment(1, 1100)).is_err());
+            assert_eq!(doc.paths.len(), 2);
         }
 
         #[test]
