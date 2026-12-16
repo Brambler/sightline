@@ -35,6 +35,7 @@ impl Plugin for SettingsWindowPlugin {
 /// UI state that isn't saved.
 #[derive(Resource, Default)]
 struct SettingsUi {
+    search: String,
     /// The action waiting for a key press on the Keys page.
     capturing: Option<Action>,
     /// What a capture changed, shown under the list.
@@ -66,6 +67,7 @@ fn settings_window(
     mut commands: bevy::prelude::MessageWriter<AppCommand>,
 ) -> bevy::prelude::Result {
     if !windows.settings {
+        state.search.clear();
         state.capturing = None;
         return Ok(());
     }
@@ -128,16 +130,78 @@ fn settings_window(
                 ui.colored_label(WARN, format!("The settings file can't be saved: {e}"));
                 ui.separator();
             }
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 65.).max(100.);
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut state.search)
+                            .desired_width(width)
+                            .hint_text("Search settings, shortcuts and presets"),
+                    )
+                    .has_focus()
+                {
+                    state.capturing = None;
+                }
+                if ui.button("Clear").clicked() {
+                    state.search.clear();
+                }
+            });
+            ui.separator();
+            let query = state.search.trim().to_lowercase();
+            let pages = [
+                (
+                    SettingsPage::Paths,
+                    "Paths",
+                    path_match(&query, "")
+                        || PathSetting::ALL
+                            .into_iter()
+                            .any(|s| path_match(&query, s.label())),
+                ),
+                (
+                    SettingsPage::Presets,
+                    "Render presets",
+                    "render presets reorder rename delete".contains(&query)
+                        || user
+                            .settings
+                            .presets
+                            .iter()
+                            .any(|p| p.name.to_lowercase().contains(&query)),
+                ),
+                (
+                    SettingsPage::Keys,
+                    "Keys",
+                    key_match(&query, "", "")
+                        || Action::ALL
+                            .into_iter()
+                            .any(|a| key_match(&query, a.label(), &bindings.chords_label(a))),
+                ),
+                (
+                    SettingsPage::Interface,
+                    "Interface",
+                    INTERFACE.iter().any(|field| field.matches(&query)),
+                ),
+            ];
+            let Some(&(first, _, _)) = pages.iter().find(|entry| entry.2) else {
+                ui.weak("No settings match. Try a key, path or preset name.");
+                return;
+            };
+            if !pages
+                .iter()
+                .any(|&(p, _, ok)| ok && p == windows.settings_page)
+            {
+                windows.settings_page = first;
+            }
             ui.horizontal_top(|ui| {
                 ui.vertical(|ui| {
-                    ui.set_width(120.0);
-                    for (page, label) in [
-                        (SettingsPage::Paths, "Paths"),
-                        (SettingsPage::Presets, "Render presets"),
-                        (SettingsPage::Keys, "Keys"),
-                        (SettingsPage::Interface, "Interface"),
-                    ] {
-                        ui.selectable_value(&mut windows.settings_page, page, label);
+                    ui.set_width(125.0);
+                    for (page, label, show) in pages {
+                        if show
+                            && ui
+                                .selectable_value(&mut windows.settings_page, page, label)
+                                .changed()
+                        {
+                            state.capturing = None;
+                        }
                     }
                 });
                 ui.separator();
@@ -146,7 +210,7 @@ fn settings_window(
                         .auto_shrink([false, false])
                         .show(ui, |ui| match windows.settings_page {
                             SettingsPage::Paths => {
-                                paths_page(ui, &user, &cfg, &mut commands);
+                                paths_page(ui, &query, &user, &cfg, &mut commands);
                                 ui.add_space(6.0);
                                 if ui.button("Install or update HLAE...").clicked() {
                                     open_hlae = true;
@@ -158,7 +222,9 @@ fn settings_window(
                             SettingsPage::Keys => {
                                 save |= keys_page(ui, &mut user, &mut bindings, &mut state);
                             }
-                            SettingsPage::Interface => save |= interface_page(ui, &mut user),
+                            SettingsPage::Interface => {
+                                save |= interface_page(ui, &mut user, &query)
+                            }
                         });
                 });
             });
@@ -175,8 +241,19 @@ fn settings_window(
     Ok(())
 }
 
+fn path_match(query: &str, label: &str) -> bool {
+    "paths locations folders browse install".contains(query) || label.to_lowercase().contains(query)
+}
+
+fn key_match(query: &str, action: &str, chord: &str) -> bool {
+    "keys shortcuts keyboard rebind unbind movement fly defaults".contains(query)
+        || action.to_lowercase().contains(query)
+        || chord.to_lowercase().contains(query)
+}
+
 fn paths_page(
     ui: &mut egui::Ui,
+    query: &str,
     user: &UserSettingsFile,
     cfg: &AppConfig,
     commands: &mut bevy::prelude::MessageWriter<AppCommand>,
@@ -188,6 +265,9 @@ fn paths_page(
         .spacing(egui::vec2(10.0, 6.0))
         .show(ui, |ui| {
             for s in PathSetting::ALL {
+                if !path_match(query, s.label()) {
+                    continue;
+                }
                 ui.label(s.label());
                 match s.get(&user.settings.paths) {
                     Some(p) => {
@@ -371,7 +451,12 @@ fn presets_page(ui: &mut egui::Ui, user: &mut UserSettingsFile, state: &mut Sett
                 }
                 _ => {
                     column(ui, NAME_WIDTH, |ui| {
-                        ui.add(egui::Label::new(&p.name).truncate());
+                        let query = state.search.trim().to_lowercase();
+                        let mut name = RichText::new(&p.name);
+                        if !query.is_empty() && p.name.to_lowercase().contains(&query) {
+                            name = name.color(crate::theme::egui_rgb(crate::theme::ACCENT));
+                        }
+                        ui.add(egui::Label::new(name).truncate());
                     });
                     let s = &p.settings;
                     column(ui, 150.0, |ui| {
@@ -435,6 +520,7 @@ fn keys_page(
     state: &mut SettingsUi,
 ) -> bool {
     let mut save = false;
+    let query = state.search.trim().to_lowercase();
     let shadowed = bindings.shadowed();
     egui::Grid::new("keys")
         .num_columns(3)
@@ -442,6 +528,11 @@ fn keys_page(
         .spacing(egui::vec2(10.0, 4.0))
         .show(ui, |ui| {
             for action in Action::ALL {
+                if state.capturing != Some(action)
+                    && !key_match(&query, action.label(), &bindings.chords_label(action))
+                {
+                    continue;
+                }
                 ui.label(action.label());
                 if state.capturing == Some(action) {
                     let r = ui.add(egui::Button::new(
@@ -504,56 +595,71 @@ fn keys_page(
     save
 }
 
+struct Field(&'static str, &'static str);
+
+impl Field {
+    fn matches(&self, query: &str) -> bool {
+        let label = self.0.to_lowercase();
+        query
+            .split_whitespace()
+            .all(|word| "interface".contains(word) || label.contains(word) || self.1.contains(word))
+    }
+}
+
+const INTERFACE: [Field; 8] = [
+    Field("Show the start screen at launch", "startup library"),
+    Field("Show the recording options before every render", "prompt"),
+    Field("Check for Sightline updates at startup", "automatic"),
+    Field(
+        "Replace keys without asking when pasting onto taken ticks",
+        "paste overwrite",
+    ),
+    Field("Play the logo animation at launch", "startup splash"),
+    Field("Reduce motion", "animation"),
+    Field("When a demo's map is missing", "ask import grid"),
+    Field("UI scale", "zoom size"),
+];
+
 /// Returns whether to save.
-fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
-    let mut save = ui
-        .checkbox(
-            &mut user.settings.show_start_screen,
-            "Show the start screen at launch",
-        )
-        .changed();
-    save |= ui
-        .checkbox(
-            &mut user.settings.ask_before_render,
-            "Show the recording options before every render",
-        )
-        .changed();
-    save |= ui
-        .checkbox(
-            &mut user.settings.check_for_updates,
-            "Check for Sightline updates at startup",
-        )
+fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile, query: &str) -> bool {
+    let [start, prompt, updates, paste, logo, motion, map, scale] = INTERFACE;
+    let mut save = start.matches(query)
+        && ui
+            .checkbox(&mut user.settings.show_start_screen, start.0)
+            .changed();
+    save |= prompt.matches(query)
+        && ui
+            .checkbox(&mut user.settings.ask_before_render, prompt.0)
+            .changed();
+    save |= updates.matches(query) && ui
+        .checkbox(&mut user.settings.check_for_updates, updates.0)
         .on_hover_text(
             "Asks GitHub for Sightline's latest release at most once a day. Help > Check for updates... works either way.",
         )
         .changed();
-    save |= ui
-        .checkbox(
-            &mut user.settings.always_replace_paste,
-            "Replace keys without asking when pasting onto taken ticks",
-        )
+    save |= paste.matches(query) && ui
+        .checkbox(&mut user.settings.always_replace_paste, paste.0)
         .on_hover_text(
             "Off: pasting onto ticks that already hold keys asks first. On: they are replaced, a toast says so, and Undo puts them back.",
         )
         .changed();
-    save |= ui
-        .add_enabled(
-            !user.settings.reduce_motion,
-            egui::Checkbox::new(
-                &mut user.settings.startup_animation,
-                "Play the logo animation at launch",
-            ),
-        )
-        .on_disabled_hover_text("Reduce motion is on, so it doesn't play.")
-        .changed();
-    save |= ui
-        .checkbox(&mut user.settings.reduce_motion, "Reduce motion")
+    save |= logo.matches(query)
+        && ui
+            .add_enabled(
+                !user.settings.reduce_motion,
+                egui::Checkbox::new(&mut user.settings.startup_animation, logo.0),
+            )
+            .on_disabled_hover_text("Reduce motion is on, so it doesn't play.")
+            .changed();
+    save |= motion.matches(query) && ui
+        .checkbox(&mut user.settings.reduce_motion, motion.0)
         .on_hover_text(
             "Turn off camera glides, slides, pulses, the startup animation and other animations. Playback and renders are never animated either way.",
         )
         .changed();
-    ui.horizontal(|ui| {
-        ui.label("When a demo's map is missing");
+    if map.matches(query) {
+        ui.horizontal(|ui| {
+        ui.label(map.0);
         let before = user.settings.missing_map;
         egui::ComboBox::from_id_salt("missing_map")
             .selected_text(user.settings.missing_map.label())
@@ -568,8 +674,12 @@ fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
             );
         save |= user.settings.missing_map != before;
     });
+    }
+    if !scale.matches(query) {
+        return save;
+    }
     ui.horizontal(|ui| {
-        ui.label("UI scale");
+        ui.label(scale.0);
         let r = ui.add(
             egui::Slider::new(&mut user.settings.ui_scale, 0.75..=2.0)
                 .clamping(egui::SliderClamping::Edits)
@@ -589,6 +699,24 @@ fn interface_page(ui: &mut egui::Ui, user: &mut UserSettingsFile) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_uses_the_actual_shortcut_and_path_label() {
+        assert!(key_match("ctrl+z", "Undo", "Ctrl+Z"));
+        assert!(!key_match("ctrl+z", "Undo", "Ctrl+U"));
+        assert!(key_match("undo", "Undo", "Ctrl+U"));
+        assert!(path_match("viewer", "Source2Viewer"));
+        assert!(!path_match("viewer", "Steam"));
+    }
+
+    #[test]
+    fn interface_search_matches_words_in_one_control_not_across_the_page() {
+        let matches = |q| INTERFACE.iter().filter(|field| field.matches(q)).count();
+        assert_eq!(matches("interface"), INTERFACE.len());
+        assert_eq!(matches("missing map"), 1);
+        assert_eq!(matches("paste replace"), 1);
+        assert_eq!(matches("reduce scale"), 0);
+    }
 
     #[test]
     fn drop_gap_follows_row_middles() {

@@ -182,7 +182,9 @@ fn main() -> ExitCode {
             playback::PlaybackPlugin,
             camera::CameraPlugin,
             scene::ScenePlugin,
-            ui::UiPlugin,
+            ui::UiPlugin {
+                camera_grid: args.camera_grid,
+            },
             editor::EditorPlugin,
             overlay::OverlayPlugin,
             record::RecordPlugin,

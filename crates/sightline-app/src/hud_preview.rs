@@ -76,13 +76,9 @@ pub fn shown<'a>(
     view.pose?;
     if let Some(shot) = sel.active_shot(doc) {
         let pov = editor::player_index(tl, shot.player);
-        let eyes = !shot.is_follow();
-        let showing = if eyes {
-            view.watch.is_some() && view.watch == pov
-        } else {
-            view.follow
-        };
-        if showing {
+        // The viewport may be auditioning a different camera on this player.
+        let eyes = !view.follow;
+        if view.watch.is_some() && view.watch == pov {
             return Some(Shown {
                 visuals: doc.render.visuals_of(shot.visuals.as_ref()),
                 pov,

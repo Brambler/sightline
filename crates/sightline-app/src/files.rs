@@ -444,9 +444,13 @@ fn drag_and_drop(
 
 fn close_requested(
     mut requests: MessageReader<WindowCloseRequested>,
+    primary: Query<(), With<PrimaryWindow>>,
     mut commands: MessageWriter<AppCommand>,
 ) {
-    if requests.read().last().is_some() {
+    if requests
+        .read()
+        .any(|request| primary.contains(request.window))
+    {
         commands.write(AppCommand::Exit);
     }
 }
@@ -841,6 +845,25 @@ fn window_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_primary_close_requests_exit() {
+        let mut app = App::new();
+        app.add_message::<WindowCloseRequested>()
+            .add_message::<AppCommand>()
+            .add_systems(Update, close_requested);
+        let main = app.world_mut().spawn(PrimaryWindow).id();
+        let preview = app.world_mut().spawn_empty().id();
+        for (window, expected) in [(preview, 0), (main, 1)] {
+            app.world_mut()
+                .write_message(WindowCloseRequested { window });
+            app.update();
+            assert_eq!(
+                app.world().resource::<Messages<AppCommand>>().len(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn closing_waits_for_either_export_to_stop() {

@@ -28,13 +28,13 @@ jobs:
       - name: Check the tag matches the app version
         run: |
           $toml = Get-Content crates\sightline-app\Cargo.toml -Raw
-          if ($toml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "no version in Cargo.toml" }
-          if ("v$($Matches[1])" -ne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME != app version v$($Matches[1])" }
+          if ($toml -cnotmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+(?:-rc\.[1-9]\d*)?)"') { throw "expected a stable or RC app version" }
+          if ("v$($Matches[1])" -cne $env:GITHUB_REF_NAME) { throw "tag $env:GITHUB_REF_NAME != app version v$($Matches[1])" }
       # The dist profile is the installer's (Cargo.toml, research §25): the
       # tests run under the profile that ships, and the dependencies are built
       # once. The installer's build adds `windowed`, so the app builds again.
       - name: Test
-        run: cargo test --profile dist
+        run: cargo test --locked --profile dist
       - name: Build the MSI
         run: powershell -ExecutionPolicy Bypass -File tools\installer\build.ps1
       - name: Checksum
@@ -46,4 +46,13 @@ jobs:
       - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create $env:GITHUB_REF_NAME (Get-ChildItem target\installer\*.msi, target\installer\*.sha256).FullName --title "Sightline $env:GITHUB_REF_NAME" --generate-notes
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $msi = "target\installer\Sightline-$($tag.Substring(1))-x64.msi"
+          if ($tag -cmatch '^v\d+\.\d+\.\d+-rc\.[1-9]\d*$') {
+            gh release create $tag $msi "$msi.sha256" --verify-tag --prerelease --latest=false --title "Sightline $tag (Release Candidate)" --notes-file "docs/releases/$tag.md"
+          } elseif ($tag -cmatch '^v\d+\.\d+\.\d+$') {
+            gh release create $tag $msi "$msi.sha256" --verify-tag --title "Sightline $tag" --generate-notes
+          } else {
+            throw "Unsupported release tag: $tag"
+          }

@@ -300,7 +300,24 @@ fn size_label(bytes: u64) -> String {
     }
 }
 
+#[derive(Default)]
+struct Library {
+    demos: Option<bool>,
+    search: String,
+}
+
+fn matches_entry(query: &str, name: &str, map: Option<&str>) -> bool {
+    let text = format!("{name} {}", map.unwrap_or_default()).to_lowercase();
+    query
+        .to_lowercase()
+        .split_whitespace()
+        .all(|part| text.contains(part))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn start_screen(
+    mut library: bevy::prelude::Local<Library>,
+    guard: bevy::prelude::Res<crate::files::UnsavedGuard>,
     mut contexts: EguiContexts,
     mut windows: ResMut<Windows>,
     mut scan: ResMut<DemoScan>,
@@ -311,8 +328,14 @@ fn start_screen(
 ) -> bevy::prelude::Result {
     scan.poll();
     if !windows.start_screen {
+        *library = Library::default();
         return Ok(());
     }
+    // Don't stack a second modal over Save changes while switching projects.
+    if guard.prompt.is_some() {
+        return Ok(());
+    }
+    let mut demos = library.demos.unwrap_or(user.settings.recent.is_empty());
     scan.start(&cfg.0, &user.settings.demo_folders, false);
     let ctx = contexts.ctx_mut()?.clone();
     let mut close = false;
@@ -334,14 +357,14 @@ fn start_screen(
                 );
                 ui.add_space(10.0);
                 let wide = |t: &str| egui::Button::new(t).min_size(egui::vec2(180.0, 28.0));
-                if theme::primary_button_sized(ui, "New project", egui::vec2(180.0, 28.0)).clicked()
-                {
-                    commands.write(AppCommand::NewProject);
-                }
-                if ui.add(wide("Open project...")).clicked() {
+                let open_demo =
+                    theme::primary_button_sized(ui, "Open demo…", egui::vec2(180., 34.));
+                if ui.add(wide("Open project…")).clicked() {
                     commands.write(AppCommand::OpenProjectDialog);
                 }
-                let open_demo = ui.add(wide("Open demo..."));
+                if ui.add(wide("New blank project")).clicked() {
+                    commands.write(AppCommand::NewProject);
+                }
                 onboarding::anchor(ui.ctx(), onboarding::Anchor::StartOpenDemo, open_demo.rect);
                 if open_demo.clicked() {
                     commands.write(AppCommand::OpenDemoDialog);
@@ -383,6 +406,28 @@ fn start_screen(
             // Lists
             ui.vertical(|ui| {
                 ui.set_width(600.0);
+                ui.horizontal(|ui| {
+                    ui.heading("Library");
+                    ui.separator();
+                    ui.selectable_value(
+                        &mut demos,
+                        false,
+                        format!("Projects · {}", user.settings.recent.len()),
+                    );
+                    ui.selectable_value(&mut demos, true, "Demos");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("Clear").clicked() {
+                            library.search.clear();
+                        }
+                        ui.add(
+                            egui::TextEdit::singleline(&mut library.search)
+                                .hint_text("Filter by name or map")
+                                .desired_width(200.),
+                        );
+                    });
+                });
+                library.demos = Some(demos);
+                ui.separator();
                 if !user.settings.onboarding_done && theme::fonts_ready(ui.ctx()) {
                     if let Some(take) = tour_offer(ui) {
                         user.settings.onboarding_done = true;
@@ -392,12 +437,31 @@ fn start_screen(
                     ui.add_space(10.0);
                 }
                 egui::ScrollArea::vertical()
-                    .max_height(ctx.content_rect().height() * 0.7)
-                    .auto_shrink([false, true])
+                    .id_salt(demos)
+                    .max_height(
+                        (ctx.content_rect().height() * 0.8
+                            - if user.settings.onboarding_done {
+                                100.
+                            } else {
+                                230.
+                            })
+                        .clamp(110., 430.),
+                    )
+                    .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        recent_list(ui, &mut user, &mut commands, &mut save, now);
-                        ui.add_space(12.0);
+                        if !demos {
+                            recent_list(
+                                ui,
+                                &mut user,
+                                &mut commands,
+                                &mut save,
+                                now,
+                                &library.search,
+                            );
+                            return;
+                        }
                         demo_list(
+                            &library.search,
                             ui,
                             &mut scan,
                             &cfg.0,
@@ -516,19 +580,30 @@ fn recent_list(
     commands: &mut bevy::prelude::MessageWriter<AppCommand>,
     save: &mut bool,
     now: u64,
+    search: &str,
 ) {
-    ui.label(RichText::new("Recent projects").strong().size(16.0));
+    ui.label(RichText::new("Continue editing").strong().size(16.0));
     if user.settings.recent.is_empty() {
         ui.weak("Projects you open or save appear here.");
         return;
     }
     let mut remove = None;
+    let mut entries = user
+        .settings
+        .recent
+        .iter()
+        .filter(|r| matches_entry(search, &r.name(), r.map.as_deref()))
+        .peekable();
+    if entries.peek().is_none() {
+        ui.weak("No matching projects.");
+        return;
+    }
     egui::Grid::new("recent")
         .num_columns(4)
         .striped(true)
         .spacing(egui::vec2(14.0, 4.0))
         .show(ui, |ui| {
-            for r in &user.settings.recent {
+            for r in entries {
                 let exists = crate::files::is_file_cached(&r.path);
                 let name = RichText::new(r.name()).strong();
                 if exists {
@@ -570,6 +645,7 @@ fn recent_list(
 }
 
 fn demo_list(
+    search: &str,
     ui: &mut egui::Ui,
     scan: &mut DemoScan,
     cfg: &Config,
@@ -608,12 +684,27 @@ fn demo_list(
         ui.weak("No .dem files in these folders.");
         return;
     }
+    let mut entries = r
+        .demos
+        .iter()
+        .filter(|d| {
+            matches_entry(
+                search,
+                &d.path.file_stem().unwrap_or_default().to_string_lossy(),
+                d.map.as_deref(),
+            )
+        })
+        .peekable();
+    if entries.peek().is_none() {
+        ui.weak("No matching demos.");
+        return;
+    }
     egui::Grid::new("demos")
         .num_columns(5)
         .striped(true)
         .spacing(egui::vec2(14.0, 4.0))
         .show(ui, |ui| {
-            for d in &r.demos {
+            for d in entries {
                 let name = d
                     .path
                     .file_stem()
@@ -656,6 +747,13 @@ fn demo_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn library_filters_by_both_map_and_name() {
+        assert!(matches_entry("Cache  intro", "Intro cut", Some("de_cache")));
+        assert!(!matches_entry("cache outro", "Intro cut", Some("de_cache")));
+        assert!(matches_entry("  ", "Untitled", None));
+    }
 
     #[test]
     fn replays_folder_is_next_to_the_game_binaries() {

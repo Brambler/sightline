@@ -225,27 +225,27 @@ pub fn check_due(now: u64, last: u64) -> bool {
     now < last || now - last >= CHECK_EVERY_SECS
 }
 
-fn current() -> Version {
-    Version::parse(CURRENT).unwrap_or(Version(vec![0]))
+// The release API supplies stable versions only. Version::parse deliberately
+// drops suffixes for HLAE, but a final Sightline build supersedes its RC.
+fn stable_is_newer(running: &str, latest: &Version) -> bool {
+    let Some(current) = Version::parse(running) else {
+        return true;
+    };
+    self_update::is_newer(&current, latest) || (current == *latest && running.contains("-rc."))
 }
 
 /// Whether to tell the user about `latest`: it is newer than this build,
 /// and the user didn't skip it (a check they asked for always tells).
-pub fn worth_telling(
-    current: &Version,
-    latest: &Version,
-    skipped: Option<&str>,
-    manual: bool,
-) -> bool {
-    self_update::is_newer(current, latest)
+pub fn worth_telling(current: &str, latest: &Version, skipped: Option<&str>, manual: bool) -> bool {
+    stable_is_newer(current, latest)
         && (manual || skipped.and_then(Version::parse).as_ref() != Some(latest))
 }
 
 /// What to say on the first start after an install of `expected`: `Ok`
 /// with a note if this build is that version (or newer), else `Err`.
 pub fn install_outcome(expected: &str, running: &str) -> Result<String, String> {
-    match (Version::parse(expected), Version::parse(running)) {
-        (Some(e), Some(r)) if r >= e => Ok(format!("Updated to Sightline {running}.")),
+    match Version::parse(expected) {
+        Some(e) if !stable_is_newer(running, &e) => Ok(format!("Updated to Sightline {running}.")),
         _ => Err(format!(
             "The update to Sightline {expected} didn't install (this is {running}). Its log: {}",
             Version::parse(expected)
@@ -342,7 +342,7 @@ fn update_window(
         map_import::lock_tolerant(&upd.shared).fresh = false;
         if let Step::Checked(release) = &state.step {
             let tell = worth_telling(
-                &current(),
+                CURRENT,
                 &release.version,
                 user.settings.skipped_version.as_deref(),
                 state.manual,
@@ -425,7 +425,7 @@ fn step_ui(
                 ui.label("Asking GitHub for Sightline's latest release...");
             });
         }
-        Step::Checked(release) if !self_update::is_newer(&current(), &release.version) => {
+        Step::Checked(release) if !stable_is_newer(CURRENT, &release.version) => {
             ui.colored_label(PASS, "Sightline is up to date.");
             if ui.button("Check again").clicked() {
                 upd.check(true);
@@ -602,16 +602,26 @@ mod tests {
     }
 
     #[test]
+    fn rc_gets_the_final_build_but_not_the_previous_stable() {
+        let rc = "0.1.6-rc.1";
+        assert!(!worth_telling(rc, &v("0.1.5"), None, true));
+        assert!(worth_telling(rc, &v("0.1.6"), None, false));
+        assert!(!worth_telling(rc, &v("0.1.6"), Some("0.1.6"), false));
+        assert!(install_outcome("0.1.6", rc).is_err());
+        assert!(install_outcome("0.1.6", "0.1.6").is_ok());
+    }
+
+    #[test]
     fn skipped_versions_stay_quiet() {
-        let cur = v("0.1.2");
-        assert!(worth_telling(&cur, &v("0.1.3"), None, false));
-        assert!(!worth_telling(&cur, &v("0.1.2"), None, false));
-        assert!(!worth_telling(&cur, &v("0.1.1"), None, true));
+        let cur = "0.1.2";
+        assert!(worth_telling(cur, &v("0.1.3"), None, false));
+        assert!(!worth_telling(cur, &v("0.1.2"), None, false));
+        assert!(!worth_telling(cur, &v("0.1.1"), None, true));
         // Skipped: quiet at startup, shown when asked.
-        assert!(!worth_telling(&cur, &v("0.1.3"), Some("0.1.3"), false));
-        assert!(worth_telling(&cur, &v("0.1.3"), Some("0.1.3"), true));
+        assert!(!worth_telling(cur, &v("0.1.3"), Some("0.1.3"), false));
+        assert!(worth_telling(cur, &v("0.1.3"), Some("0.1.3"), true));
         // A newer one than the skipped one is told again.
-        assert!(worth_telling(&cur, &v("0.1.4"), Some("0.1.3"), false));
+        assert!(worth_telling(cur, &v("0.1.4"), Some("0.1.3"), false));
     }
 
     #[test]

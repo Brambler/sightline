@@ -25,15 +25,17 @@ New-Item -ItemType Directory -Force $out | Out-Null
 
 # The version is the app crate's.
 $toml = Get-Content (Join-Path $root "crates\sightline-app\Cargo.toml") -Raw
-if ($toml -notmatch '(?m)^version\s*=\s*"(\d+\.\d+\.\d+)"') { throw "no version in crates\sightline-app\Cargo.toml" }
+if ($toml -cnotmatch '(?m)^version\s*=\s*"((\d+\.\d+\.\d+)(?:-rc\.[1-9]\d*)?)"') { throw "expected a stable or RC app version" }
 $version = $Matches[1]
+# MSI ProductVersion is numeric. The filename, notice and exe retain the RC suffix.
+$msiVersion = $Matches[2]
 Write-Host "Sightline $version"
 
 # 1. The exe, from the dist profile.
 if (-not $SkipCargo) {
     Push-Location $root
     try {
-        cargo build --profile dist -p sightline-app --features windowed
+        cargo build --locked --profile dist -p sightline-app --features windowed
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed ($LASTEXITCODE)" }
     } finally { Pop-Location }
 }
@@ -80,7 +82,7 @@ $obj = Join-Path $out "sightline.wixobj"
 $msi = Join-Path $out "Sightline-$version-x64.msi"
 
 & $candle -nologo -arch x64 -ext WixUIExtension -ext WixUtilExtension `
-    "-dVersion=$version" "-dExe=$exe" "-dIcon=$ico" "-dNotice=$notice" `
+    "-dVersion=$msiVersion" "-dExe=$exe" "-dIcon=$ico" "-dNotice=$notice" `
     "-dBanner=$banner" "-dDialog=$dialog" `
     -out $obj $wxs
 if ($LASTEXITCODE -ne 0) { throw "candle failed ($LASTEXITCODE)" }

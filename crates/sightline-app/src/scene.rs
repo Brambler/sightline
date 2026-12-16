@@ -348,6 +348,7 @@ pub(crate) fn update_players(
     assets: Res<Assets3d>,
     view: Res<PathView>,
     preview: Option<Res<crate::key_preview::KeyPreview>>,
+    angles: Option<Res<crate::ui::angles::Angles>>,
     mut poses: Local<Vec<PlayerPose>>,
     mut bodies: Query<(
         &PlayerBody,
@@ -360,9 +361,7 @@ pub(crate) fn update_players(
     demo.0.players_at(playback.tick, &mut poses);
     let hidden = view.hidden_player(preview.map(|p| p.eyes).unwrap_or_default());
     for (body, mut transform, mut vis, mut mat) in &mut bodies {
-        let pose = poses
-            .iter()
-            .find(|p| p.player == body.0 && p.alive && Some(p.player) != hidden);
+        let pose = poses.iter().find(|p| p.player == body.0 && p.alive);
         let Some(pose) = pose else {
             *vis = Visibility::Hidden;
             continue;
@@ -373,6 +372,10 @@ pub(crate) fn update_players(
         let want = team_material(&assets, pose.team);
         if mat.0 != want {
             mat.0 = want;
+        }
+        // The shared aim arrow starts exactly in the lens of an eyes camera.
+        if Some(body.0) == hidden || angles.as_ref().is_some_and(|a| a.eyes == Some(body.0)) {
+            continue;
         }
         let eye = pose.eye();
         let f = coords::source_forward(pose.angles);

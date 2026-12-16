@@ -938,6 +938,45 @@ pub enum Notice {
     Error(String),
 }
 
+/// A camera audition belongs to one exact take. Never put it in the
+/// document: saving, recording and undo must only see assigned cameras.
+#[derive(Debug)]
+pub struct CameraTrial {
+    index: usize,
+    original: PovShot,
+    preview: PovShot,
+}
+
+impl CameraTrial {
+    pub fn new(index: usize, shot: &PovShot, follow: Option<FollowCamera>) -> Self {
+        let mut preview = shot.clone();
+        preview.follow = follow;
+        Self {
+            index,
+            original: shot.clone(),
+            preview,
+        }
+    }
+
+    pub fn current(&self, sel: &Selection, doc: &Document) -> Option<&PovShot> {
+        (sel.shot == Some(self.index) && doc.shots.get(self.index) == Some(&self.original))
+            .then_some(&self.preview)
+    }
+
+    pub fn camera(&mut self) -> (&mut Option<FollowCamera>, &mut Option<f64>) {
+        (&mut self.preview.follow, &mut self.preview.fov)
+    }
+
+    pub fn assign(self, sel: &Selection, doc: &mut Document) -> bool {
+        if self.current(sel, doc).is_none() {
+            return false;
+        }
+        // Only the camera changed. Do not re-trim an existing take to a
+        // different life just because the user tried a different angle.
+        edit_shot(doc, self.index, self.preview, None, ShotDrag::Trim)
+    }
+}
+
 /// Project file state (window title, unsaved mark, notices).
 #[derive(Resource, Debug, Default)]
 pub struct ProjectState {
@@ -949,6 +988,7 @@ pub struct ProjectState {
     /// Playhead and free camera to put back once the project's demo has
     /// loaded (project v2 `view`).
     pub pending_view: Option<ViewState>,
+    pub trial: Option<CameraTrial>,
 }
 
 impl ProjectState {
@@ -965,6 +1005,11 @@ impl ProjectState {
     }
 
     fn opened(&mut self, file: Option<PathBuf>, doc: &Document) {
+        self.trial = None;
+        self.saved_to(file, doc);
+    }
+
+    fn saved_to(&mut self, file: Option<PathBuf>, doc: &Document) {
         self.file = file;
         self.saved = doc.clone();
     }
@@ -1437,6 +1482,49 @@ pub fn delete_shot(doc: &mut Document, sel: &mut Selection) -> bool {
     true
 }
 
+/// Mark a single edge at the playhead. Unlike a free-form numeric edit,
+/// a mark must land exactly where requested, not swap ends or slide to fit.
+pub fn mark_tick(shot: &PovShot, tick: Tick, life: (i32, i32), out: bool) -> Option<Tick> {
+    let t = tick.round();
+    let tick = Tick::from_int(t);
+    let inside = (life.0..=life.1).contains(&t);
+    let fits = if out {
+        tick > shot.start
+    } else {
+        tick < shot.end
+    };
+    (inside && fits).then_some(tick)
+}
+
+/// Both endpoints are recorded. The playhead is the first tick of the
+/// second take, so the outgoing take must end one tick earlier.
+pub fn split_tick(shot: &PovShot, at: Tick, life: (i32, i32)) -> Option<Tick> {
+    let cut = Tick::from_int(at.round());
+    let last = Tick::from_int(at.round().checked_sub(1)?);
+    (shot.start >= Tick::from_int(life.0)
+        && shot.end <= Tick::from_int(life.1)
+        && shot.start < last
+        && cut < shot.end)
+        .then_some(cut)
+}
+
+pub fn split_shot(
+    doc: &mut Document,
+    sel: &mut Selection,
+    at: Tick,
+    life: (i32, i32),
+) -> Option<Tick> {
+    let i = sel.shot?;
+    let mut right = doc.shots.get(i)?.clone();
+    let cut = split_tick(&right, at, life)?;
+    right.start = cut;
+    right.name = unique_name(doc, &format!("{} · part", right.name));
+    doc.shots[i].end = Tick::from_int(cut.round() - 1);
+    doc.shots.insert(i + 1, right);
+    sel.select_shot(i + 1);
+    Some(cut)
+}
+
 /// How a timeline drag changes a shot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShotDrag {
@@ -1858,7 +1946,7 @@ fn save_project(
     project.view = Some(view_state(playback.tick, &cam, &view, &sel));
     match project.write(&file) {
         Ok(()) => {
-            state.opened(Some(file.clone()), &doc);
+            state.saved_to(Some(file.clone()), &doc);
             state.info(format!("Saved {}", short_name(&file)));
             events.write(ProjectEvent::Saved(entry));
         }
@@ -2049,7 +2137,7 @@ fn hotkeys(
 /// Selecting a POV shot (outliner, timeline, a new shot) looks through that
 /// player's eyes. Not when a project's saved view is being put back (a
 /// cut), which keeps the view it was saved with.
-fn watch_selected_shot(
+pub(crate) fn watch_selected_shot(
     demo: Option<Res<DemoTimeline>>,
     doc: Res<Document>,
     sel: Res<Selection>,
@@ -2331,7 +2419,7 @@ fn pick_and_drag(
 
 /// Turn finished edits into an undo step: once no mouse button is held and
 /// no text field has focus, any change since the last step is committed.
-fn settle_history(
+pub(crate) fn settle_history(
     buttons: Res<ButtonInput<MouseButton>>,
     egui: Res<EguiWantsInput>,
     doc: Res<Document>,
@@ -2353,11 +2441,13 @@ struct EvalCache {
     eval: Option<PathEvaluator>,
 }
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn update_path_view(
     demo: Option<Res<DemoTimeline>>,
     doc: Res<Document>,
     sel: Res<Selection>,
     playback: Res<Playback>,
+    project: Res<ProjectState>,
     mut cache: Local<EvalCache>,
     mut view: ResMut<PathView>,
     mut preview: ResMut<PathPreview>,
@@ -2365,9 +2455,11 @@ fn update_path_view(
     let mut follow = false;
     let (status, pose) = match (&demo, view.wanted) {
         (Some(demo), _) if let Some(player) = view.watch => {
-            let shot = sel
-                .shot
-                .and_then(|i| doc.shots.get(i))
+            let shot = project
+                .trial
+                .as_ref()
+                .and_then(|t| t.current(&sel, &doc))
+                .or_else(|| sel.active_shot(&doc))
                 .filter(|s| player_index(&demo.0, s.player) == Some(player));
             follow = shot.is_some_and(PovShot::is_follow);
             let pose = match shot {
@@ -3830,6 +3922,100 @@ mod tests {
             // Dead at the start: nothing is added.
             assert!(path_of_moment(&mut doc, &mut sel, &tl, &moment(1, 1100)).is_err());
             assert_eq!(doc.paths.len(), 2);
+        }
+
+        #[test]
+        fn camera_trial_changes_the_pose_but_only_assign_is_an_edit() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let tick = Tick::from_int(500);
+            let i = shot_from_here(&mut doc, &mut sel, &tl, BOB, tick).unwrap();
+            let p = player_index(&tl, BOB).unwrap();
+            doc.shots[i].fps = Some(120.0);
+            let before = doc.clone();
+            let mut history = History::default();
+            history.reset(&doc);
+            let mut trial = CameraTrial::new(i, &doc.shots[i], Some(FollowCamera::default()));
+            *trial.camera().1 = Some(72.0);
+            let preview = trial.current(&sel, &doc).unwrap();
+            assert_ne!(
+                shot_pose(&tl, preview, p, tick).unwrap().pos,
+                shot_pose(&tl, &doc.shots[i], p, tick).unwrap().pos
+            );
+            assert_eq!(doc, before);
+            assert!(!history.commit(&doc));
+            assert!(trial.assign(&sel, &mut doc));
+            assert!(doc.shots[i].is_follow());
+            assert_eq!(doc.shots[i].fov, Some(72.0));
+            assert_eq!(doc.shots[i].fps, Some(120.0));
+            assert!(history.commit(&doc));
+            assert!(history.undo(&mut doc));
+            assert_eq!(doc, before);
+            assert!(!history.undo(&mut doc));
+        }
+
+        #[test]
+        fn stale_trials_cannot_overwrite_other_edits_or_takes() {
+            let mut doc = Document::default();
+            let mut sel = Selection::default();
+            let i =
+                follow_from_here(&mut doc, &mut sel, &demo(), BOB, Tick::from_int(500)).unwrap();
+            let trial = CameraTrial::new(i, &doc.shots[i], None);
+            assert!(!trial.current(&sel, &doc).unwrap().is_follow());
+            sel.select_path(0);
+            assert!(trial.current(&sel, &doc).is_none());
+            sel.select_shot(i);
+            doc.shots[i].start = Tick::from_int(501);
+            assert!(!trial.assign(&sel, &mut doc));
+            assert!(doc.shots[i].is_follow());
+            assert_eq!(doc.shots[i].start, Tick::from_int(501));
+        }
+
+        #[test]
+        fn split_preserves_the_camera_and_queue_without_recording_the_cut_twice() {
+            let mut shot = PovShot::new("A", BOB, Tick::from_int(10), Tick::from_int(20));
+            shot.follow = Some(Default::default());
+            shot.fps = Some(90.0);
+            shot.fov = Some(65.0);
+            shot.left_out = true;
+            let mut doc = Document {
+                shots: vec![shot.clone()],
+                ..Default::default()
+            };
+            let mut sel = Selection::default();
+            sel.select_shot(0);
+            let mut history = History::default();
+            history.reset(&doc);
+            for (tick, life) in [(11., (0, 20)), (20., (0, 20)), (16., (0, 19))] {
+                assert_eq!(split_shot(&mut doc, &mut sel, Tick::new(tick), life), None);
+            }
+            assert_eq!(doc.shots, [shot.clone()]);
+            assert_eq!(
+                split_shot(&mut doc, &mut sel, Tick::new(14.7), (0, 20)),
+                Some(Tick::from_int(15))
+            );
+            assert_eq!(sel.shot, Some(1));
+            assert_eq!(doc.shots[0].end, Tick::from_int(14));
+            let mut expected = shot.clone();
+            expected.start = Tick::from_int(15);
+            expected.name.clone_from(&doc.shots[1].name);
+            assert_ne!(expected.name, shot.name);
+            assert_eq!(doc.shots[1], expected);
+            assert!(history.commit(&doc));
+            assert!(history.undo(&mut doc));
+            assert_eq!(doc.shots, [shot]);
+        }
+
+        #[test]
+        fn marks_round_to_ticks_without_crossing_or_slipping_at_death() {
+            let shot = PovShot::new("test", BOB, Tick::from_int(10), Tick::from_int(20));
+            let mark = |t, out| mark_tick(&shot, Tick::new(t), (5, 25), out);
+            assert_eq!(mark(5.4, false), Some(Tick::from_int(5)));
+            assert_eq!(mark(24.6, true), Some(Tick::from_int(25)));
+            assert_eq!(mark(4.0, false), None);
+            assert_eq!(mark(26.0, true), None);
+            assert_eq!(mark(19.9, false), None);
+            assert_eq!(mark(10.0, true), None);
         }
 
         #[test]

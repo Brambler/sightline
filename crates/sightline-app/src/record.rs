@@ -38,7 +38,7 @@ use sightline_hlae::output::{ImageType, RenderFormat, free_space_for, in_game_fo
 use sightline_hlae::render::{
     BatchReport, BatchState, FrameProgress, MAX_ANGLE_ERROR_DEG, MAX_CLOCK_DRIFT_TICKS,
     MAX_FOV_ERROR, MAX_POS_ERROR, MAX_STEP_ERROR_FRAMES, RenderBatch, RenderReport, RenderSettings,
-    RenderState, ShotResult,
+    RenderState, ShotKind, ShotResult,
 };
 use sysinfo::Disks;
 
@@ -114,6 +114,33 @@ pub struct PastRender {
     pub ended: Instant,
     /// `Finished` or `Failed` (with a folder).
     pub stage: RenderStage,
+    pub demo: PathBuf,
+    /// Only failures are retained, in the same order as their receipts.
+    pub retry: Vec<ShotKind>,
+}
+
+fn failed_takes(stage: &RenderStage, input: &[ShotKind]) -> Vec<ShotKind> {
+    match stage {
+        // No individual receipts: only offer the entire interrupted batch.
+        RenderStage::Failed { .. } => input.to_vec(),
+        RenderStage::Finished { report, .. }
+            if report.shots.len() == input.len()
+                && report
+                    .shots
+                    .iter()
+                    .zip(input)
+                    .all(|(s, t)| s.name == t.name()) =>
+        {
+            report
+                .shots
+                .iter()
+                .zip(input)
+                .filter(|(s, _)| !matches!(&s.state,RenderState::Finished(r) if r.passed()))
+                .map(|(_, t)| t.clone())
+                .collect()
+        }
+        _ => vec![],
+    }
 }
 
 /// How many past renders the Render workspace lists.
@@ -199,6 +226,10 @@ pub struct Recorder {
     pub export: Option<Notice>,
     /// Renders that ended this session, newest first.
     pub past: Vec<PastRender>,
+    demo: PathBuf,
+    pub takes: Vec<ShotKind>,
+    pub output: PathBuf,
+    pub settings: RenderSettings,
     /// The current stage has been added to `past`.
     remembered: bool,
 }
@@ -730,6 +761,11 @@ fn start_render(
         root: cfg.0.render_root(doc.render.output_dir.as_deref()),
         installs: cfg.0.installs.clone(),
     };
+    rec.demo = req.demo.clone();
+    rec.takes = ShotKind::ordered(&req.paths, &req.shots);
+    rec.output = req.root.clone();
+    rec.settings = req.settings.clone();
+    rec.remembered = false;
     rec.started = Some(Instant::now());
     rec.set(RenderStage::Preparing);
     set(&rec.shared.guard, GuardStage::Idle);
@@ -816,9 +852,13 @@ fn remember_past(mut rec: ResMut<Recorder>) {
     }
     rec.remembered = true;
     let label = rec.label.clone();
+    let demo = rec.demo.clone();
+    let retry = failed_takes(&stage, &rec.takes);
     rec.past.insert(
         0,
         PastRender {
+            demo,
+            retry,
             label,
             ended: Instant::now(),
             stage,
@@ -1213,6 +1253,35 @@ mod tests {
         ] {
             assert!(text.contains(word), "{word} missing from\n{text}");
         }
+    }
+
+    #[test]
+    fn retry_skips_completed_takes_and_refuses_mismatched_receipts() {
+        let input = [
+            ShotKind::Path(CameraPath::new("First")),
+            ShotKind::Path(CameraPath::new("Second")),
+        ];
+        let mut report = BatchReport::default();
+        report.shots.push(ShotResult {
+            name: "First".into(),
+            dir: PathBuf::new(),
+            state: RenderState::Finished(Box::new(RenderReport {
+                video: Some("video.mp4".into()),
+                ..Default::default()
+            })),
+        });
+        report.shots.push(ShotResult {
+            name: "Second".into(),
+            dir: PathBuf::new(),
+            state: RenderState::Failed("failed".into()),
+        });
+        let stage = RenderStage::Finished {
+            dir: PathBuf::new(),
+            report: Box::new(report),
+        };
+        assert_eq!(failed_takes(&stage, &input), input[1..]);
+        assert!(failed_takes(&stage, &input[..1]).is_empty());
+        assert!(failed_takes(&stage, &[input[1].clone(), input[0].clone()]).is_empty());
     }
 
     #[test]

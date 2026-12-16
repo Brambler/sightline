@@ -94,6 +94,12 @@ impl Plugin for PlayerModelsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<PlayerModels>()
             .init_resource::<ModelCache>()
+            .add_systems(
+                bevy::prelude::PostUpdate,
+                separate_subjects
+                    .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+                    .run_if(resource_exists::<crate::ui::angles::Angles>),
+            )
             .add_observer(rig_model)
             .add_observer(rig_weapon)
             .add_systems(
@@ -1278,6 +1284,44 @@ fn rig_weapon(
     *root_vis = Visibility::Inherited;
 }
 
+/// RenderLayers belong on individual mesh entities, including children added
+/// after a model was first rigged. Only touch meshes whose layer changed.
+#[allow(clippy::too_many_arguments)]
+fn separate_subjects(
+    mut commands: Commands,
+    view: Res<crate::camera::PathView>,
+    preview: Res<crate::key_preview::KeyPreview>,
+    angles: Res<crate::ui::angles::Angles>,
+    models: Query<(Entity, &PlayerModel)>,
+    bodies: Query<(Entity, &PlayerBody)>,
+    children: Query<&Children>,
+    meshes: Query<Option<&bevy::camera::visibility::RenderLayers>, With<Mesh3d>>,
+) {
+    use bevy::camera::visibility::RenderLayers;
+    let subjects = [view.inside_player(), preview.eyes, angles.eyes];
+    let mut set = |entity, player| {
+        let Ok(layers) = meshes.get(entity) else {
+            return;
+        };
+        let layer = subjects
+            .iter()
+            .position(|p| *p == Some(player))
+            .map_or(0, |n| n + 2);
+        let desired = RenderLayers::layer(layer);
+        if layers.map_or(layer != 0, |l| l != &desired) {
+            commands.entity(entity).try_insert(desired);
+        }
+    };
+    for (entity, body) in &bodies {
+        set(entity, body.0);
+    }
+    for (root, model) in &models {
+        for entity in children.iter_descendants(root) {
+            set(entity, model.player);
+        }
+    }
+}
+
 /// Place, turn and pose each ready model at the playhead, and hide the
 /// capsule of every player it stands in for.
 #[allow(clippy::too_many_arguments)]
@@ -1289,11 +1333,8 @@ fn pose_models(
     mut animation: Query<&mut AnimationPlayer>,
     anim_clips: Res<Assets<AnimationClip>>,
     mut bodies: Query<(&PlayerBody, &mut Visibility), Without<PlayerModel>>,
-    view: Res<crate::camera::PathView>,
-    preview: Option<Res<crate::key_preview::KeyPreview>>,
 ) {
     demo.0.players_at(playback.tick, &mut poses);
-    let hidden = view.hidden_player(preview.map(|p| p.eyes).unwrap_or_default());
     let seconds = demo.0.tick_rate().seconds(playback.tick);
     for (mut model, mut transform, mut vis) in &mut models {
         let PlayerModel {
@@ -1302,9 +1343,7 @@ fn pose_models(
             playing,
             ..
         } = &mut *model;
-        let pose = poses
-            .iter()
-            .find(|p| p.player == *who && p.alive && Some(p.player) != hidden);
+        let pose = poses.iter().find(|p| p.player == *who && p.alive);
         let (Some(pose), Rig::Ready { clips, players, .. }) = (pose, &*rig) else {
             *vis = Visibility::Hidden;
             continue;

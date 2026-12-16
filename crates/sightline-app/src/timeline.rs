@@ -60,6 +60,7 @@ use crate::editor::{self, Invoke};
 use crate::onboarding;
 use crate::playback::Playback;
 use crate::theme;
+use crate::ui::schedule::{self, Item};
 use crate::ui::{Editor, round_at, shot_player_name, transport, with_chord};
 
 /// Width of the name column left of the tracks.
@@ -309,8 +310,12 @@ pub struct TimelineView {
     menu: Option<MenuTarget>,
     /// A POV shot being dragged.
     shot_drag: Option<ShotGrab>,
+    /// Keep rows under the pointer until a retiming gesture ends.
+    drag_order: Option<Vec<Item>>,
     /// The shot whose bar was right-clicked (`None`: empty space).
     shot_menu: Option<usize>,
+    /// Match events are opt-in; hidden markers must not intercept scrubbing.
+    show_kills: bool,
     /// The kill marker that was right-clicked (`None`: elsewhere).
     kill_menu: Option<usize>,
     /// The playhead last frame, to page the view only when it moves.
@@ -707,22 +712,33 @@ pub fn timeline_panel(
         .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
         .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            if ed.doc.paths.is_empty() {
+            let order = view
+                .drag_order
+                .take()
+                .unwrap_or_else(|| schedule::ordered(&ed.doc));
+            if order.is_empty() {
                 empty_track(ui, &axis, &grid, full, bindings, playback, view, &mut pov);
             }
-            for i in 0..ed.doc.paths.len() {
-                path_track(
-                    ui, &axis, &grid, rate, full, i, bindings, playback, invoke, ed, cam, view,
-                    &mut pov,
-                );
+            let counts = (ed.doc.paths.len(), ed.doc.shots.len());
+            for &item in &order {
+                match item {
+                    Item::Path(i) if i < counts.0 => path_track(
+                        ui, &axis, &grid, rate, full, i, bindings, playback, invoke, ed, cam, view,
+                        &mut pov,
+                    ),
+                    Item::Shot(i) if i < counts.1 => shot_track(
+                        ui, &axis, &grid, tl, full, i, bindings, playback, ed, view, &mut pov,
+                    ),
+                    _ => continue,
+                }
+                // A menu can change indices. Rebuild on the next pass rather
+                // than giving a stale row the next item's input.
+                if counts != (ed.doc.paths.len(), ed.doc.shots.len()) {
+                    break;
+                }
             }
-            // A shot's menu can delete it: recheck the length each time.
-            let mut i = 0;
-            while i < ed.doc.shots.len() {
-                shot_track(
-                    ui, &axis, &grid, tl, full, i, bindings, playback, ed, view, &mut pov,
-                );
-                i += 1;
+            if view.drag.is_some() || view.shot_drag.is_some() {
+                view.drag_order = Some(order);
             }
         });
     if pov.new_path {
@@ -877,7 +893,10 @@ fn ruler(
 ) -> Axis {
     let tick = playback.tick.0;
     let round = round_at(&tl.rounds, tick).map(round_span);
-    let path = ed.sel.active(&ed.doc).and_then(|p| p.tick_range());
+    let (label, range) = match ed.sel.active_shot(&ed.doc) {
+        Some(shot) => ("Shot", Some((shot.start, shot.end))),
+        None => ("Path", ed.sel.active(&ed.doc).and_then(|p| p.tick_range())),
+    };
     let mut fit_to = None;
     let (rect, resp) = row(ui, "tl-ruler", RULER_H, |ui, _| {
         ui.vertical(|ui| {
@@ -890,6 +909,13 @@ fn ruler(
                 .on_hover_text(
                     "Add a camera key, a camera path, a POV shot or a follow shot at the playhead",
                 );
+                if ui
+                    .checkbox(&mut view.show_kills, "Kills")
+                    .on_hover_text("Show kill markers on the ruler")
+                    .changed()
+                {
+                    view.kill_menu = None;
+                }
             });
             ui.horizontal(|ui| {
                 ui.weak("Fit");
@@ -899,8 +925,8 @@ fn ruler(
                 if small_button(ui, round.is_some(), "Round", "Show the playhead's round") {
                     fit_to = round.map(Some);
                 }
-                if small_button(ui, path.is_some(), "Path", "Show the active path") {
-                    fit_to = path.map(|(a, b)| Some((a.0, b.0)));
+                if small_button(ui, range.is_some(), label, "Show the selected shot or path") {
+                    fit_to = range.map(|(a, b)| Some((a.0, b.0)));
                 }
             });
         });
@@ -930,7 +956,7 @@ fn ruler(
         axis,
         tick,
         rounds: &tl.rounds,
-        kills: &tl.kills,
+        kills: if view.show_kills { &tl.kills } else { &[] },
         players: &tl.players,
         rate,
         lo: full.0,
@@ -2118,6 +2144,7 @@ fn path_items(ui: &mut egui::Ui, bindings: &Bindings, act: &mut Option<MenuAct>)
 enum ShotAct {
     GoStart,
     GoEnd,
+    Split,
     Delete,
 }
 
@@ -2197,7 +2224,11 @@ fn shot_track(
             ui.set_max_width(80.0);
             if ui
                 .add(egui::Label::new(text).sense(Sense::click()).truncate())
-                .on_hover_text("Select this POV shot")
+                .on_hover_text(if shot.is_follow() {
+                    "Select this follow shot"
+                } else {
+                    "Select this POV shot"
+                })
                 .clicked()
             {
                 pick = true;
@@ -2374,6 +2405,19 @@ fn shot_track(
             if ui.button("Go to end").clicked() {
                 act = Some(ShotAct::GoEnd);
             }
+            let can_split = ed.project.trial.is_none()
+                && life.is_some_and(|l| {
+                    editor::split_tick(&shot, playback.tick, (l.start, l.end)).is_some()
+                });
+            if ui
+                .add_enabled(can_split, egui::Button::new("Split at playhead"))
+                .on_disabled_hover_text(
+                    "Finish any camera preview and leave at least two recorded ticks on each side.",
+                )
+                .clicked()
+            {
+                act = Some(ShotAct::Split);
+            }
             ui.separator();
             if ui
                 .button(with_chord(
@@ -2398,6 +2442,17 @@ fn shot_track(
                 shot.start
             };
             playback.tick = t.clamp(Tick(full.0), Tick(full.1));
+        }
+        Some(ShotAct::Split) => {
+            ed.sel.select_shot(i);
+            if let Some(l) = life
+                && let Some(tick) =
+                    editor::split_shot(&mut ed.doc, &mut ed.sel, playback.tick, (l.start, l.end))
+            {
+                playback.playing = false;
+                playback.tick = tick;
+            }
+            view.shot_menu = None;
         }
         Some(ShotAct::Delete) => {
             ed.sel.select_shot(i);

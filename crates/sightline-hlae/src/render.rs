@@ -615,6 +615,18 @@ pub enum ShotKind {
 }
 
 impl ShotKind {
+    /// One order for the job folders, progress display and retry receipts.
+    pub fn ordered(paths: &[CameraPath], shots: &[PovShot]) -> Vec<Self> {
+        let mut order: Vec<_> = paths
+            .iter()
+            .cloned()
+            .map(Self::Path)
+            .chain(shots.iter().cloned().map(Self::Pov))
+            .collect();
+        order.sort_by(|a, b| a.start().total_cmp(&b.start()));
+        order
+    }
+
     pub fn name(&self) -> &str {
         match self {
             Self::Path(p) => &p.name,
@@ -963,13 +975,7 @@ impl RenderBatch {
                 );
             }
         }
-        let mut order: Vec<ShotKind> = paths
-            .iter()
-            .cloned()
-            .map(ShotKind::Path)
-            .chain(shots.iter().cloned().map(ShotKind::Pov))
-            .collect();
-        order.sort_by(|a, b| a.start().total_cmp(&b.start()));
+        let order = ShotKind::ordered(paths, shots);
         let commands = Commands::gather(settings)?;
 
         let demo = std::path::absolute(demo).context("resolving the demo path")?;

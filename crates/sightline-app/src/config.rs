@@ -58,6 +58,7 @@ Options:
   --path-camera      Start looking through the active camera path
   --debug-overlay    Start with the debug overlay (tick, time, pose) shown
   --start-screen     Show the start screen even with --screenshot
+  --camera-grid      Start with the angle grid for a selected player shot
   --workspace <w>    Start in the edit or render workspace (for --screenshot)
   --render-tab <t>   Start in the Render workspace on its output, look or
                      advanced tab (for --screenshot)
@@ -95,6 +96,7 @@ pub struct Args {
     pub start_screen: bool,
     /// Start in the Render workspace (`--workspace render`).
     pub render_workspace: bool,
+    pub camera_grid: bool,
     /// The Render workspace's tab at startup (`--render-tab`): "output",
     /// "look" or "advanced".
     pub render_tab: Option<String>,
@@ -126,6 +128,10 @@ impl Args {
                 }
                 "--start-screen" => {
                     out.start_screen = true;
+                    continue;
+                }
+                "--camera-grid" => {
+                    out.camera_grid = true;
                     continue;
                 }
                 "--workspace" => {

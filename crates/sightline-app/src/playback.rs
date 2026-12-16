@@ -132,7 +132,7 @@ pub fn reset_on_new_demo(
     };
 }
 
-fn hotkeys(
+pub(crate) fn hotkeys(
     keys: Res<ButtonInput<KeyCode>>,
     bindings: Res<Bindings>,
     demo: Res<DemoTimeline>,

@@ -444,14 +444,14 @@ fn body(step: Step, s: &Signals, b: &Bindings) -> String {
              folders in Settings > Paths if they weren't. You can plan shots without them."
             .into(),
         Step::OpenDemo => "Open a CS2 demo (.dem): use Open demo, pick one from the list, or \
-             drop the file on the window. It has to be from the current CS2 patch to record."
+             drop the file on the window. Older demos may not play in the current CS2 patch."
             .into(),
         Step::GetMap => "The demo's map wasn't found. Import from CS2 exports it from your CS2 \
              install with Source2Viewer-CLI. Until then, players move on a grid."
             .into(),
         Step::FindMoment => format!(
             "Drag on the ruler to scrub, click a round to jump to it, or press {play} to \
-             play. Kill markers on the ruler jump to each kill."
+             play. Turn on Kills for markers, or open Match for highlights."
         ),
         Step::Fly => "Hold the right mouse button to look around, and use WASD to fly (Q and E \
              for down and up). Hold Shift to go faster; scroll to change the fly speed."
@@ -473,9 +473,9 @@ fn body(step: Step, s: &Signals, b: &Bindings) -> String {
         Step::Record => "Render… opens the Render workspace: the queue, the output and look \
              settings, and Start render in CS2."
             .into(),
-        Step::Done => "That's one shot. POV and follow shots record through a player's eyes or \
-             over their shoulder: + Add on the timeline, or right-click a kill. Help > \
-             Getting started tour shows this again."
+        Step::Done => "Try + Add shot in the schedule for a POV or follow shot. Compare angles \
+             in the strip or grid at the same tick. Pick one to preview it, then choose \
+             Assign camera or Keep original. Set In and Out to trim the shot."
             .into(),
     }
 }

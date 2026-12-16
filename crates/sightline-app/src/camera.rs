@@ -122,11 +122,16 @@ pub struct ViewportCamera;
 pub struct ViewportRect {
     pub min: Vec2,
     pub max: Vec2,
+    pub covered: bool,
 }
 
 impl ViewportRect {
     pub fn contains(&self, p: Vec2) -> bool {
-        p.x >= self.min.x && p.y >= self.min.y && p.x < self.max.x && p.y < self.max.y
+        !self.covered
+            && p.x >= self.min.x
+            && p.y >= self.min.y
+            && p.x < self.max.x
+            && p.y < self.max.y
     }
 }
 
@@ -209,9 +214,8 @@ impl PathView {
         self.watch.filter(|_| self.pose.is_some() && !self.follow)
     }
 
-    /// The player whose body the scene hides: the one the viewport looks
-    /// out of, else the one the eyes preview does (`eyes`, a
-    /// `KeyPreview::eyes`).
+    /// Suppress the shared aim arrow at the viewport or inset lens. Bodies
+    /// are filtered separately for each camera by its render layers.
     pub fn hidden_player(&self, eyes: Option<u16>) -> Option<u16> {
         self.inside_player().or(eyes)
     }
@@ -226,8 +230,8 @@ impl PathView {
     }
 }
 
-fn free_camera_shown(view: Res<PathView>) -> bool {
-    view.pose.is_none()
+fn free_camera_shown(view: Res<PathView>, viewport: Res<ViewportRect>) -> bool {
+    !viewport.covered && view.pose.is_none()
 }
 
 /// Apply mouse motion (pixels; +y is down) to view angles. Moving right

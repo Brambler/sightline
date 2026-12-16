@@ -49,7 +49,13 @@ pub struct KeyPreviewPlugin;
 impl Plugin for KeyPreviewPlugin {
     fn build(&self, app: &mut App) {
         app.add_systems(Startup, spawn_preview)
-            .add_systems(Update, update_preview.after(crate::camera::apply_transform));
+            .add_systems(
+                Update,
+                (popup_window, update_preview)
+                    .chain()
+                    .after(crate::camera::apply_transform),
+            )
+            .add_systems(PopupPass, popup_frame);
     }
 }
 
@@ -66,6 +72,11 @@ pub struct KeyPreview {
     pub size: UVec2,
     /// The size the panel asked for last frame, pixels (0 until it's drawn).
     pub want: UVec2,
+    /// Session-only size in logical points. None docks at the default corner
+    /// until the first move or resize. egui remembers the floating position.
+    width: Option<f32>,
+    detached: bool,
+    popup: Option<(Entity, Entity)>,
     /// Tucked away with Hide.
     pub hidden: bool,
     /// The player the preview is looking out of (a POV shot's), whose body
@@ -149,7 +160,7 @@ pub fn subject(doc: &Document, sel: &Selection, tl: &Timeline, tick: Tick) -> Op
     })
 }
 
-fn blank_image(size: UVec2) -> Image {
+pub(crate) fn blank_image(size: UVec2) -> Image {
     let extent = Extent3d {
         width: size.x,
         height: size.y,
@@ -205,10 +216,114 @@ fn spawn_preview(
         texture,
         size,
         want: UVec2::ZERO,
+        width: None,
+        detached: false,
+        popup: None,
         hidden: false,
         eyes: None,
         fix: None,
     });
+}
+
+#[derive(bevy::ecs::schedule::ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct PopupPass;
+#[derive(Component)]
+struct PopupCamera;
+
+fn popup_window(
+    mut commands: Commands,
+    mut preview: ResMut<KeyPreview>,
+    mut close: MessageReader<bevy::window::WindowCloseRequested>,
+    windows: Query<(), With<Window>>,
+    demo: Option<Res<DemoTimeline>>,
+) {
+    use bevy::window::{WindowRef, WindowResolution};
+    if let Some((window, camera)) = preview.popup {
+        if !preview.detached
+            || close.read().any(|e| e.window == window)
+            || !windows.contains(window)
+            || demo.as_ref().is_none_or(|d| d.is_changed())
+        {
+            commands.entity(camera).try_despawn();
+            commands.entity(window).try_despawn();
+            preview.popup = None;
+            preview.detached = false;
+            preview.width = None;
+            preview.hidden = false;
+            preview.want = UVec2::ZERO;
+        }
+    } else if preview.detached {
+        let window = commands
+            .spawn(Window {
+                title: "Sightline · Camera preview".into(),
+                resolution: WindowResolution::new(768, 432),
+                ..default()
+            })
+            .id();
+        let camera = commands
+            .spawn((
+                Camera2d,
+                PopupCamera,
+                RenderLayers::none(),
+                RenderTarget::Window(WindowRef::Entity(window)),
+                bevy_egui::EguiSchedule::new(PopupPass),
+            ))
+            .id();
+        preview.popup = Some((window, camera));
+    }
+}
+
+/// The same GPU texture is visible in exactly one window, never copied to RAM.
+#[allow(clippy::too_many_arguments)]
+fn popup_frame(
+    mut context: Single<&mut bevy_egui::EguiContext, With<PopupCamera>>,
+    mut preview: ResMut<KeyPreview>,
+    view: Res<PathView>,
+    camera: Single<&Camera, With<KeyPreviewCamera>>,
+    doc: Res<Document>,
+    sel: Res<Selection>,
+    demo: Option<Res<DemoTimeline>>,
+    playback: Res<Playback>,
+    scene: Res<crate::scene::SceneView>,
+) {
+    let ctx = context.get_mut();
+    let bounds = ctx.viewport_rect();
+    let painter = ctx.layer_painter(egui::LayerId::background());
+    painter.rect_filled(bounds, 0, theme::egui_rgb(theme::S0));
+    let aspect = view.frame_aspect();
+    let width = bounds.width().min(bounds.height() * aspect);
+    let ppp = ctx.pixels_per_point();
+    let limit = 2048.0 * aspect.min(1.0);
+    preview.want = image_size((width * ppp).min(limit), aspect, 1.0);
+    if !camera.is_active {
+        painter.text(
+            bounds.center(),
+            egui::Align2::CENTER_CENTER,
+            "Select a key or shot in Free view",
+            egui::FontId::proportional(15.0),
+            theme::egui_rgb(theme::MUTED),
+        );
+        return;
+    }
+    let frame = egui::Rect::from_center_size(bounds.center(), egui::vec2(width, width / aspect));
+    painter.image(
+        preview.texture,
+        frame,
+        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
+        egui::Color32::WHITE,
+    );
+    if scene.hud
+        && preview.fix.is_none()
+        && let Some(shot) = sel.active_shot(&doc)
+        && let Some(demo) = demo
+    {
+        let shown = crate::hud_preview::Shown {
+            visuals: doc.render.visuals_of(shot.visuals.as_ref()),
+            pov: editor::player_index(&demo.0, shot.player),
+            eyes: !shot.is_follow(),
+        };
+        crate::hud_preview::paint(&painter, frame, shown, &demo.0, playback.tick.0, false);
+    }
 }
 
 /// Is the preview's camera drawing: a demo, something to look through, the
@@ -341,8 +456,16 @@ fn fix_panel(
         });
 }
 
-/// Draw the preview panel (or, when hidden, the button that brings it back)
-/// at the bottom-left of the viewport `rest`.
+/// Reserve room for the frame, header and optional navigation note. Bound
+/// both dimensions before asking Bevy to resize the render target.
+fn preview_width(wanted: f32, available: egui::Vec2, aspect: f32) -> f32 {
+    let max = (available.x - 24.0)
+        .min((available.y - 112.0) * aspect)
+        .max(1.0);
+    wanted.max(208.0).min(max)
+}
+
+/// The preview starts in the viewport but can float over any app panel.
 #[allow(clippy::too_many_arguments)]
 pub fn panel(
     ctx: &egui::Context,
@@ -355,6 +478,17 @@ pub fn panel(
     preview: &mut KeyPreview,
     hud: bool,
 ) {
+    if preview.detached {
+        egui::Area::new("return-preview".into())
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(egui::pos2(rest.left() + 10., rest.bottom() - 10.))
+            .show(ctx, |ui| {
+                if ui.button("Dock preview").clicked() {
+                    preview.detached = false;
+                }
+            });
+        return;
+    }
     if let Some(fix) = preview.fix
         && !preview.hidden
         && view.pose.is_none()
@@ -369,25 +503,39 @@ pub fn panel(
         return;
     }
     let corner = egui::pos2(rest.min.x + 10.0, rest.max.y - 10.0);
-    let area = egui::Area::new(egui::Id::new("key-preview"))
-        .pivot(egui::Align2::LEFT_BOTTOM)
-        .fixed_pos(corner)
-        .order(egui::Order::Middle);
     if preview.hidden {
         preview.want = UVec2::ZERO;
-        area.show(ctx, |ui| {
-            let (label, tip) = match subject {
-                Subject::Key { .. } => ("Key preview", "Show what the selected key sees"),
-                Subject::Shot { .. } => ("Eyes preview", "Show what the shot's player sees"),
-            };
-            if theme::big_button(ui, label).on_hover_text(tip).clicked() {
-                preview.hidden = false;
-            }
-        });
+        egui::Area::new(egui::Id::new("show-key-preview"))
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(corner)
+            .show(ctx, |ui| {
+                let (label, tip) = match subject {
+                    Subject::Key { .. } => ("Key preview", "Show what the selected key sees"),
+                    Subject::Shot { .. } => ("Eyes preview", "Show what the shot's player sees"),
+                };
+                if theme::big_button(ui, label).on_hover_text(tip).clicked() {
+                    preview.hidden = false;
+                }
+            });
         return;
     }
+    let mut area = egui::Area::new(egui::Id::new("key-preview"))
+        .pivot(egui::Align2::LEFT_BOTTOM)
+        .movable(true)
+        .constrain_to(ctx.viewport_rect())
+        .order(egui::Order::Middle);
+    if preview.width.is_none() {
+        area = area.current_pos(corner);
+    }
     let aspect = view.frame_aspect();
-    let width = PREVIEW_WIDTH.min((rest.width() - 20.0).max(80.0));
+    let bounds = ctx.viewport_rect().size();
+    let width = preview_width(
+        preview
+            .width
+            .unwrap_or(PREVIEW_WIDTH.min(rest.width() - 24.0)),
+        bounds,
+        aspect,
+    );
     preview.want = image_size(width, aspect, ctx.pixels_per_point());
     let rate = tl.tick_rate();
     // Header, and the tick the playhead goes back to.
@@ -410,7 +558,7 @@ pub fn panel(
             )
         }
     };
-    area.show(ctx, |ui| {
+    let panel = area.show(ctx, |ui| {
         egui::Frame::new()
             .fill(theme::tint(theme::S1, 235))
             .stroke(egui::Stroke::new(1.0, theme::egui_rgb(theme::LINE)))
@@ -419,9 +567,14 @@ pub fn panel(
             .show(ui, |ui| {
                 ui.set_width(width);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        egui::RichText::new(title.as_str()).color(theme::egui_rgb(theme::TEXT)),
-                    );
+                    ui.add_sized(
+                        egui::vec2((width - 112.0).max(1.0), 20.0),
+                        egui::Label::new(title.as_str())
+                            .truncate()
+                            .selectable(false),
+                    )
+                    .on_hover_cursor(egui::CursorIcon::Grab)
+                    .on_hover_text(format!("{title}\nDrag to move the preview"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .small_button("Hide")
@@ -429,6 +582,13 @@ pub fn panel(
                             .clicked()
                         {
                             preview.hidden = true;
+                        }
+                        if ui
+                            .small_button("Pop out")
+                            .on_hover_text("Move to a separate window. Close it to return here.")
+                            .clicked()
+                        {
+                            preview.detached = true;
                         }
                     });
                 });
@@ -504,8 +664,32 @@ pub fn panel(
                         });
                     });
                 }
+                ui.horizontal(|ui| {
+                    let mut w = width;
+                    if ui.small_button("−").on_hover_text("Smaller").clicked() {
+                        w -= 40.0;
+                    }
+                    ui.add(egui::DragValue::new(&mut w).speed(2.0).suffix(" px"))
+                        .on_hover_text("Drag to resize the preview");
+                    if ui.small_button("+").on_hover_text("Larger").clicked() {
+                        w += 40.0;
+                    }
+                    if w != width {
+                        preview.width = Some(preview_width(w, bounds, aspect));
+                    }
+                    if ui
+                        .small_button("Reset")
+                        .on_hover_text("Return to the default size and position")
+                        .clicked()
+                    {
+                        preview.width = None;
+                    }
+                });
             });
     });
+    if panel.response.dragged() {
+        preview.width = Some(width);
+    }
 }
 
 #[cfg(test)]
@@ -525,6 +709,58 @@ mod tests {
             },
             fov,
         )
+    }
+
+    #[test]
+    fn native_popup_targets_secondary_window_and_closes_to_home() {
+        use bevy::window::{WindowCloseRequested, WindowRef};
+        let mut app = App::new();
+        let timeline = Timeline::new(default(), vec![], vec![], vec![], vec![], vec![]);
+        app.add_message::<WindowCloseRequested>()
+            .insert_resource(DemoTimeline(timeline.into()))
+            .insert_resource(KeyPreview {
+                image: default(),
+                texture: egui::TextureId::User(0),
+                size: UVec2::splat(16),
+                want: UVec2::splat(500),
+                width: Some(600.),
+                detached: true,
+                popup: None,
+                hidden: false,
+                eyes: None,
+                fix: None,
+            })
+            .add_systems(Update, popup_window);
+        app.update();
+        let (window, camera) = app.world().resource::<KeyPreview>().popup.unwrap();
+        assert!(
+            matches!(app.world().get::<RenderTarget>(camera),Some(RenderTarget::Window(WindowRef::Entity(id))) if *id == window)
+        );
+        app.update();
+        assert_eq!(
+            app.world().resource::<KeyPreview>().popup,
+            Some((window, camera))
+        );
+        app.world_mut()
+            .write_message(WindowCloseRequested { window });
+        app.update();
+        let preview = app.world().resource::<KeyPreview>();
+        assert!(!preview.detached && preview.popup.is_none() && preview.width.is_none());
+        assert!(app.world().get_entity(window).is_err() && app.world().get_entity(camera).is_err());
+    }
+
+    #[test]
+    fn floating_size_stays_inside_the_window_even_for_portrait_output() {
+        let screen = egui::vec2(1280.0, 720.0);
+        assert_eq!(preview_width(20.0, screen, 1.0), 208.0);
+        assert_eq!(
+            preview_width(PREVIEW_WIDTH, screen, 16.0 / 9.0),
+            PREVIEW_WIDTH
+        );
+        for aspect in [0.5, 1.0, 16.0 / 9.0, 3.0] {
+            let w = preview_width(4000.0, screen, aspect);
+            assert!(w < screen.x && w / aspect < screen.y);
+        }
     }
 
     #[test]
