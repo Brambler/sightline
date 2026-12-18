@@ -2,7 +2,7 @@
 # Builds the website into one folder: bash site/build.sh [out-dir]
 # Needs mdbook on PATH (0.5.4, the version pages.yml pins). Run from anywhere.
 # Output:
-#   index.html, style.css, img/   the home page (site/)
+#   index.html, style.css, editor.js, camera.js, img/   the home page (site/)
 #   media/                        promo video, posters, logo, fonts (from assets/)
 #   guide/                        the user guide (mdBook, site/guide)
 set -euo pipefail
@@ -19,7 +19,7 @@ if [ "$out" = "$root" ] || [ -e "$out/.git" ] || [ -e "$out/Cargo.toml" ]; then
   exit 1
 fi
 rm -rf "${out:?}"/*
-cp "$root/site/index.html" "$root/site/style.css" "$out/"
+cp "$root/site/index.html" "$root/site/style.css" "$root/site/editor.js" "$root/site/camera.js" "$out/"
 cp -r "$root/site/img" "$out/img"
 
 mkdir -p "$out/media"
