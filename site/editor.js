@@ -301,29 +301,24 @@ steps.forEach((button, i) => {
 });
 showStep(0);
 
-// Sightline's Clean, Frag clip and Game HUD presets, with POV overrides.
-// The HUD is illustrative, not a screenshot of anyone's account or kill feed.
+// Each combination is a whole CS2 frame. One lazy image lets the browser
+// keep the last frame visible and discard superseded requests on rapid clicks.
+const pov = $('.pov img');
 const presets = all('.presets button');
-const gun = $('#gun');
-const crosshair = $('#crosshair');
-const radar = $('#show-radar');
+const layers = [$('#gun'), $('#crosshair'), $('#show-radar')];
 function updateLayers() {
-  $('.no-gun').hidden = gun.checked;
-  $('#aim').toggleAttribute('hidden', !crosshair.checked);
-  $('#radar').toggleAttribute('hidden', !radar.checked);
+  const preset = $('.presets [aria-pressed="true"]').dataset.preset;
+  const flags = layers.map(input => Number(input.checked)).join('');
+  pov.src = `img/pov/${preset}-${flags}.webp`;
 }
-function setPreset(index) {
-  select(presets, index);
-  gun.checked = true;
-  crosshair.checked = index !== 0;
-  radar.checked = index === 2;
-  $('#notice').toggleAttribute('hidden', index === 0);
-  $('#score').toggleAttribute('hidden', index !== 2);
-  updateLayers();
-}
-presets.forEach((button, i) => { button.onclick = () => setPreset(i); });
-all('.layers input').forEach(input => { input.onchange = updateLayers; });
-setPreset(2); // Start with the HUD visible so visitors can strip it back.
+presets.forEach((button, i) => {
+  button.onclick = () => {
+    select(presets, i);
+    layers.forEach((input, j) => { input.checked = button.dataset.defaults[j] === '1'; });
+    updateLayers();
+  };
+});
+layers.forEach(input => { input.onchange = updateLayers; });
 
 const split = $('#split');
 split.oninput = () => {

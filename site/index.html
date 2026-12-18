@@ -148,43 +148,19 @@
       <div class="examples" aria-live="polite">
         <figure><img src="img/editor.jpg" alt="Sightline’s desktop editor with the 3D map above the match timeline" width="1280" height="720" loading="lazy"><figcaption>Edit workspace</figcaption></figure>
         <figure class="pov">
-          <div class="pov-frame">
-            <img src="img/pov.webp" alt="Player’s view through the garage door on Cache" width="1280" height="720" loading="lazy">
-            <img class="no-gun" src="img/pov-hidden.webp" alt="" width="1280" height="720" loading="lazy" hidden>
-            <svg class="hud" viewBox="0 0 800 450" aria-hidden="true">
-              <g id="score" hidden>
-                <rect x="335" y="10" width="130" height="32" rx="4"/>
-                <text x="353" y="32" fill="#88caff">0</text><text x="400" y="32">1:21</text><text x="447" y="32" fill="#ffcc70">0</text>
-                <rect x="254" y="397" width="292" height="40" rx="6"/>
-                <path d="M276 409v16m-8-8h16" stroke="#9cdcff" stroke-width="5"/>
-                <text x="309" y="424">100</text><circle cx="400" cy="417" r="15" fill="#8acaff"/>
-                <path d="M393 411h14v8l-7 5-7-5Z" fill="#182639"/>
-                <text x="475" y="424">8</text><text x="514" y="423" fill="#c6d9ed" font-size="14">/ 24</text>
-              </g>
-              <g id="radar" transform="translate(74 74)" hidden>
-                <circle r="60" stroke="#e3eeff88" stroke-width="1.5"/>
-                <path d="M-41-23h24v-17h41v14h17v20H27v36H5v13h-27V21h-18V4h15V-8h-16Z" fill="#939fac"/>
-                <path d="M-10-29h19v11H-10zm-3 44H2v16h-15zm24-19h10v17H11z" fill="#374049"/>
-                <path d="M0-10 7 7 0 4-7 7Z" fill="white"/><circle cx="-29" cy="13" r="4" fill="#5cdbff"/><circle cx="-19" cy="-13" r="4" fill="#92ef95"/>
-                <text x="21" y="-13" fill="#ffdc82" font-size="14">A</text>
-              </g>
-              <g id="notice" hidden>
-                <rect x="613" y="24" width="173" height="29" rx="4" stroke="#ef4444" stroke-width="2"/>
-                <text x="641" y="44" fill="#92cfff">You</text><text x="694" y="43" font-size="13">USP-S</text><text x="749" y="44" fill="#ffcf78">02</text>
-              </g>
-              <g id="aim" hidden><path d="M390 225h7m6 0h7m-10-10v7m0 6v7" stroke="#111" stroke-width="4"/><path d="M390 225h7m6 0h7m-10-10v7m0 6v7" stroke="#aaff56" stroke-width="2"/></g>
-            </svg>
-          </div>
+          <img src="img/pov/game-111.webp" alt="First-person view from the garage on Cache, recorded in CS2" width="1280" height="720" loading="lazy" decoding="async">
           <figcaption class="editable">
             <div class="presets" role="group" aria-label="Player view presets">
-              <button aria-pressed="true">Clean</button><button aria-pressed="false">Frag clip</button><button aria-pressed="false">Game HUD</button>
+              <button aria-pressed="false" data-preset="clean" data-defaults="100">Clean</button>
+              <button aria-pressed="false" data-preset="frag" data-defaults="110">Frag clip</button>
+              <button aria-pressed="true" data-preset="game" data-defaults="111">Game HUD</button>
             </div>
             <div class="layers">
               <label><input type="checkbox" id="gun" checked>Gun</label>
-              <label><input type="checkbox" id="crosshair">Crosshair</label>
-              <label><input type="checkbox" id="show-radar">Radar</label>
+              <label><input type="checkbox" id="crosshair" checked>Crosshair</label>
+              <label><input type="checkbox" id="show-radar" checked>Radar</label>
             </div>
-            <small>Player POV · HUD mock-up</small>
+            <small>Player POV · Recorded in CS2</small>
           </figcaption>
         </figure>
         <figure class="compare">

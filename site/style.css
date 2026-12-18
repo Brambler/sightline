@@ -168,10 +168,8 @@ figcaption { position: absolute; bottom: 16px; left: 16px; font: 12px var(--mono
 .examples { min-width: 0; }
 .examples :is(.pov, .compare) { overflow: visible; margin-bottom: 0; }
 .examples :is(.pov, .compare) figcaption { position: static; padding: 0; background: none; border: 0; color: var(--muted); font: 13px Inter, sans-serif; }
-.pov-frame, .wipe { position: relative; border-radius: 14px; overflow: hidden; background: var(--panel); }
-.no-gun, .hud, .before, #split { position: absolute; inset: 0; width: 100%; height: 100%; }
-.hud { stroke: none; fill: #0b1019ce; font: 600 17px Inter, sans-serif; text-anchor: middle; }
-.hud text:not([fill]) { fill: white; }
+.wipe { position: relative; border-radius: 14px; overflow: hidden; background: var(--panel); }
+.before, #split { position: absolute; inset: 0; width: 100%; height: 100%; }
 .presets { display: flex; padding: 4px; gap: 4px; margin-top: 12px; border-radius: 10px; background: var(--panel); }
 .presets button { flex: 1; min-height: 38px; border: 1px solid transparent; border-radius: 7px; font-size: 14px; }
 .layers { display: flex; gap: clamp(12px, 2vw, 32px); color: var(--text); }
