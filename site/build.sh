@@ -24,6 +24,7 @@ cp -r "$root/site/img" "$out/img"
 
 mkdir -p "$out/media"
 cp "$root/assets/promo/sightline-promo-1920x1080.mp4" \
+   "$root/assets/promo/sightline-promo-1080x1920.mp4" \
    "$root/assets/promo/sightline-promo-1920x1080.jpg" \
    "$root/assets/branding/sightline-logo.svg" \
    "$root/assets/branding/sightline-icon.svg" \
