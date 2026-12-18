@@ -24,7 +24,7 @@ record, watch, nudge a key, record again. Sightline moves the trial and error
 out of the game. Its preview uses HLAE's own interpolation, so what you see is
 what HLAE plays, and by the time CS2 starts every shot is already right.
 
-**Website and user guide:** [brambler.github.io/sightline](https://brambler.github.io/sightline/)
+**Website and user guide:** [sightline.brambler.tools](https://sightline.brambler.tools/)
 
 ## Yes, this is vibe-coded
 

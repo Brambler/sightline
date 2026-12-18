@@ -1,5 +1,5 @@
 # Builds the website (site/) and publishes it to GitHub Pages:
-#   https://brambler.github.io/sightline/
+#   https://sightline.brambler.tools/
 # The home page is hand-written HTML (site/index.html); the user guide is an
 # mdBook (site/guide), built into guide/. The promo video, posters and logo are
 # copied in from assets/ so they aren't stored twice.
