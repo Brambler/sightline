@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sightline · cinematic CS2 shots, planned in 3D</title>
+  <meta name="description" content="Sightline is a free, open-source Windows app for cinematic Counter-Strike 2 shots. Plan camera paths and POV shots in a 3D recreation of the demo, then record them all with HLAE in one CS2 launch.">
+  <meta name="theme-color" content="#0B0D10">
+  <meta property="og:title" content="Sightline">
+  <meta property="og:description" content="Plan cinematic CS2 shots in a 3D recreation of the demo. Record them all in one CS2 launch.">
+  <meta property="og:image" content="https://brambler.github.io/sightline/media/sightline-promo-1920x1080.jpg">
+  <meta property="og:url" content="https://brambler.github.io/sightline/">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta property="og:type" content="website">
+  <link rel="icon" href="media/sightline-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="wrap top-row">
+      <a class="brand" href="./"><img src="media/sightline-icon.svg" alt="" width="28" height="28">Sightline</a>
+      <nav>
+        <a href="guide/">Guide</a>
+        <a href="https://github.com/Brambler/sightline">GitHub</a>
+        <a class="btn btn-small" href="https://github.com/Brambler/sightline/releases/latest">Download</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap">
+        <img class="logo" src="media/sightline-logo.svg" alt="Sightline" width="600" height="220">
+        <h1>Plan cinematic CS2 shots in a 3D recreation of the demo.<br><span class="accent">Record them all in one CS2 launch.</span></h1>
+        <p class="lede">Open a <code>.dem</code>, scrub the match in 3D, build camera paths or pick a player's point of view, set the look, and let <a href="https://github.com/advancedfx/advancedfx">HLAE</a> record it all in-game.</p>
+        <div class="cta">
+          <a class="btn" href="https://github.com/Brambler/sightline/releases/latest">Download for Windows</a>
+          <a class="btn btn-ghost" href="guide/">Read the guide</a>
+        </div>
+        <p class="fine">Free and open source (MIT). Windows 10 or 11, 64-bit.</p>
+
+        <figure class="video">
+          <video controls playsinline preload="none" poster="media/sightline-promo-1920x1080.jpg" width="1920" height="1080">
+            <source src="media/sightline-promo-1920x1080.mp4" type="video/mp4">
+            <a href="media/sightline-promo-1920x1080.mp4">Watch the promo video (MP4)</a>.
+          </video>
+          <figcaption>Keys placed in Sightline, the preview beside the CS2 recording, then a POV shot. 26 s, with sound.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="why">
+      <div class="wrap narrow">
+        <h2>Take the trial and error out of the game</h2>
+        <p>Normally cinematic work happens inside CS2: type <code>mirv_campath</code> commands, record, watch, nudge a key, record again. Sightline moves all of that out of the game. Its preview uses HLAE's own interpolation, so what you see is what HLAE plays, and by the time CS2 starts every shot is already right.</p>
+      </div>
+    </section>
+
+    <section class="steps">
+      <div class="wrap">
+        <h2>How it works</h2>
+        <ol class="step-list">
+          <li><span class="num">1</span><h3>Load a demo</h3><p>Pick one from the Library or drop a <code>.dem</code> on the window. Sightline can import the map from your CS2 install.</p></li>
+          <li><span class="num">2</span><h3>Scrub the match</h3><p>The map, players in their agent models, grenades and kills, with a timeline of rounds and kill markers.</p></li>
+          <li><span class="num">3</span><h3>Place your shots</h3><p>Fly the camera and press <kbd>K</kbd> for a key, or make a POV or follow shot of any player or kill.</p></li>
+          <li><span class="num">4</span><h3>Record in CS2</h3><p>Queue your shots and render them in one launch through HLAE, as video or frames, with sound.</p></li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="shots">
+      <div class="wrap">
+        <figure class="shot wide">
+          <img src="img/editor.jpg" alt="The Sightline editor: a 3D map with orange camera paths, the shot list on the left, the path card on the right and the timeline below" loading="lazy" width="1280" height="720">
+          <figcaption>Camera paths over the 3D match. Keys are drawn as frustums in the output's shape.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="img/preview-vs-cs2.jpg" alt="Split view: Sightline's preview on the left, the same frame recorded in CS2 on the right" loading="lazy" width="1280" height="720">
+          <figcaption>The same frame in Sightline's preview and in the CS2 recording.</figcaption>
+        </figure>
+        <figure class="shot">
+          <img src="img/pov-in-cs2.jpg" alt="A POV shot recorded in CS2, seen through a player's eyes" loading="lazy" width="1280" height="720">
+          <figcaption>A POV shot, recorded in CS2 with the HUD hidden.</figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="features">
+      <div class="wrap">
+        <h2>What it does</h2>
+        <div class="grid">
+          <article><h3>See the match</h3><p>The textured map and posed player models, read from your own CS2 install. Grenades with their whole flight, the rounds, kills and score.</p></article>
+          <article><h3>Camera paths</h3><p>Drag keys in the viewport or the timeline and aim them with a move and turn gizmo. Linear or cubic smoothing, matching HLAE's exactly. <kbd>Tab</kbd> looks through the path.</p></article>
+          <article><h3>POV and follow shots</h3><p>Watch any player through their eyes, or hang a camera over their shoulder. Compare the POV and seven follow framings side by side before you pick one.</p></article>
+          <article><h3>Shot schedule</h3><p>Paths, POV and follow shots in one list in demo order. Play the schedule to review every take, skipping the gaps.</p></article>
+          <article><h3>Highlights</h3><p>Aces, 4ks, clutches, collaterals, jump and knife kills, found from the demo's kills and ranked. One click makes a shot of the moment.</p></article>
+          <article><h3>Wall check</h3><p>Warns when a path flies through a wall or glass, using the map's collision mesh, and offers fixes that keep your timing.</p></article>
+          <article><h3>The look</h3><p>Hide the HUD, kill feed, names and demo bar. Draw a crosshair from a share code, swap the sky, turn fog off, grade the colour or apply a <code>.cube</code> LUT.</p></article>
+          <article><h3>Render in CS2</h3><p>MP4, ProRes, AVI or image sequences, with sound. A checklist runs first, every frame is checked against the preview, and CS2's settings are put back after.</p></article>
+          <article><h3>HLAE, handled</h3><p>Finds HLAE, Steam and CS2, and installs or updates HLAE after checking its checksum and signature. Sightline updates itself too.</p></article>
+        </div>
+      </div>
+    </section>
+
+    <section class="needs">
+      <div class="wrap narrow">
+        <h2>What you need</h2>
+        <ul>
+          <li>Windows 10 or 11 (64-bit) and a GPU with Vulkan or DirectX 12.</li>
+          <li>Counter-Strike 2.</li>
+          <li><a href="https://github.com/advancedfx/advancedfx">HLAE</a> 2.190.0 or newer. Sightline can install it for you.</li>
+          <li>Optional: <a href="https://github.com/ValveResourceFormat/ValveResourceFormat/releases">Source2Viewer-CLI</a> to import maps and player models, and HLAE's FFmpeg package for video, PNGs, sound, the colour grade and the drawn crosshair.</li>
+        </ul>
+        <div class="note">
+          <strong>CS2 is always started with <code>-insecure</code> when Sightline records.</strong> That turns VAC off for that session, so you can't join secured servers until you restart the game normally. This is deliberate and can't be switched off.
+        </div>
+        <p><a class="btn" href="guide/install.html">Installing Sightline</a></p>
+      </div>
+    </section>
+
+    <section class="honest">
+      <div class="wrap narrow">
+        <h2>Yes, this is vibe-coded</h2>
+        <p>Almost all of Sightline's code was written by an AI (Claude) under one person's direction. Nobody wrote it line by line, so know that before you trust it. What holds it together:</p>
+        <ul>
+          <li><strong>HLAE's own math.</strong> The path preview is tested against values from HLAE's C++ interpolation, built at a pinned commit.</li>
+          <li><strong>Sources for every claim.</strong> Each file format, command and launch argument is written up with links in the <a href="https://github.com/Brambler/sightline/blob/main/docs/research.md">research notes</a>.</li>
+          <li><strong>Checked renders.</strong> Every rendered frame writes a receipt. Sightline compares it with its preview and marks each shot pass or fail.</li>
+        </ul>
+        <p>Expect rough edges anyway, and <a href="https://github.com/Brambler/sightline/issues">report them</a>.</p>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap foot">
+      <p><a href="guide/">Guide</a> · <a href="https://github.com/Brambler/sightline">Source</a> · <a href="https://github.com/Brambler/sightline/releases">Releases</a> · <a href="https://github.com/Brambler/sightline/blob/main/CONTRIBUTING.md">Contributing</a></p>
+      <p class="fine">MIT licensed. Sightline isn't affiliated with Valve or with the HLAE project. Counter-Strike is a trademark of Valve Corporation. Nothing from Valve is hosted here.</p>
+    </div>
+  </footer>
+</body>
+</html>

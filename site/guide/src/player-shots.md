@@ -1,0 +1,61 @@
+# POV and follow shots
+
+A **POV shot** records a player's own view, through their eyes, the way CS2's
+in-eye spectator mode shows it. A **follow shot** hangs a camera off the player,
+for example over their shoulder, and turns with their aim.
+
+Both are tied to a player and a range of ticks. Bots can't be used: CS2 finds
+the player to spectate by SteamID, and bots don't have one.
+
+## Making one
+
+- **+ Add shot** in the Shot schedule: **+ POV shot of…** or **+ Follow shot
+  of…**, then pick a living player. The shot starts at the playhead and lasts
+  5 seconds.
+- From a kill: right-click it on the timeline or on **Rounds & players**, and
+  choose **POV of this kill** or **Follow this kill**. The shot covers the 5
+  seconds up to the kill, through the killer.
+- From Player view: watch a player (**[** or **]**, or click them under
+  **Rounds & players**), then **Make POV shot from here** or **Follow shot** in
+  the viewport bar.
+- From [Highlights](highlights.md).
+
+A shot never runs past the player's death; it ends one tick before.
+
+## Timing
+
+- On the timeline, a shot is a bar in its team's colour, with a red tick where
+  the player dies. Drag an end to trim it, or the middle to move it.
+- In the shot's card, set **In** and **Out** to ticks, or press **Set In** /
+  **Set Out** to mark them at the playhead.
+- **Split here** in the card (or **Split at playhead** in the timeline's
+  right-click menu) cuts a shot into two, the second starting at the playhead.
+
+## Choosing a camera: Angles
+
+With a player shot selected, **Angles** shows the same moment from several
+cameras at once: the player's POV and seven follow framings (Over the shoulder,
+High shoulder, On the shoulder, Behind the head, Chase, In front, Overhead). The
+camera path's view is there too, if a path covers that tick.
+
+- **Grid** shows them all; **Strip** shows them in a row.
+- Click a tile to try that camera. Nothing changes on the shot until you choose
+  **Assign camera**; **Keep original** discards the trial.
+
+## Follow camera settings
+
+A follow shot's **Camera** card starts from a framing and lets you adjust it:
+
+- **Back, Right, Up:** where the camera sits relative to the player's eyes.
+- **Points at:** along the player's aim, or at the player.
+- **Turn, Tilt, Roll:** extra rotation.
+- **Up and down:** how much of the aim's pitch the camera follows.
+- **Smoothing:** how much the aim is smoothed, so the camera doesn't shake.
+
+Only **Over the shoulder** has been recorded in CS2 so far; the other framings
+use the same maths with other numbers.
+
+## Frame rate, FOV and sound
+
+Each shot can have its own frame rate and FOV (unticked: the project's), and can
+record the game's sound. Demo voice chat is never recorded.

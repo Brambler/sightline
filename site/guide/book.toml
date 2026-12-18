@@ -1,0 +1,18 @@
+[book]
+title = "Sightline guide"
+authors = ["Brambler"]
+description = "How to plan cinematic CS2 shots in Sightline and record them with HLAE."
+language = "en"
+src = "src"
+
+[output.html]
+default-theme = "navy"
+preferred-dark-theme = "navy"
+additional-css = ["theme/sightline.css"]
+site-url = "/sightline/guide/"
+git-repository-url = "https://github.com/Brambler/sightline"
+edit-url-template = "https://github.com/Brambler/sightline/edit/main/site/guide/{path}"
+no-section-label = true
+
+[output.html.search]
+enable = true

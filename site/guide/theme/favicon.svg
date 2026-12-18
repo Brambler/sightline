@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="240" height="240" viewBox="0 0 240 240" role="img" aria-labelledby="title">
+  <title id="title">Sightline icon</title>
+  <defs>
+    <linearGradient id="path-color" x1="0" y1="45" x2="0" y2="202" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFB020"/>
+      <stop offset="1" stop-color="#FF6A13"/>
+    </linearGradient>
+  </defs>
+  <rect width="240" height="240" fill="#121417"/>
+  <g transform="translate(5.850 -11.825) scale(1)">
+    <g fill="none" stroke="url(#path-color)" stroke-linecap="round" stroke-linejoin="round">
+      <path stroke-width="16" d="M176 49 C148 39 111 39 86 51 C61 63 53 86 68 102 C80 115 101 119 126 121 C154 123.24 175.5 132 182 150 C189.5 170.77 174 190.5 150 198 C131 203.94 111 202 87 202"/>
+      <circle cx="65" cy="202" r="17" stroke-width="6.5"/>
+      <path stroke-width="5" opacity=".86" d="M38 188 v-7 a6 6 0 0 1 6-6 h7 M79 175 h7 a6 6 0 0 1 6 6 v7 M92 216 v7 a6 6 0 0 1-6 6 h-7 M51 229 h-7 a6 6 0 0 1-6-6 v-7"/>
+    </g>
+    <g fill="#F5F3EE">
+      <circle cx="176" cy="49" r="5.65"/>
+      <circle cx="126" cy="121" r="5.65"/>
+      <circle cx="150" cy="198" r="5.65"/>
+    </g>
+  </g>
+</svg>
