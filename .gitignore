@@ -1,6 +1,12 @@
 # Build output
 /target/
 /_site/
+/site/guide/book/
+
+# Local production footage, projects and masters are not website assets.
+/assets/promo/masters/
+/assets/promo/source/
+*.sightline
 
 # Demo files: never commit (user-provided, may contain player data)
 *.dem

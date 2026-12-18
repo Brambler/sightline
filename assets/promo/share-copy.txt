@@ -1,2 +1,5 @@
-Plan the path in Sightline, watch the POV through their eyes, then record the same frames in CS2.
-Free and open source: github.com/Brambler/sightline
+One round. Every angle.
+
+From one CS2 demo to a five-kill film. Compare cameras, build a fly-through, change the sky and grade the shot in Sightline. Record it all in one CS2 launch.
+
+Free and open source for Windows: https://github.com/Brambler/sightline

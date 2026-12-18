@@ -11,7 +11,7 @@ preferred-dark-theme = "navy"
 additional-css = ["theme/sightline.css"]
 site-url = "/guide/"
 git-repository-url = "https://github.com/Brambler/sightline"
-edit-url-template = "https://github.com/Brambler/sightline/edit/main/site/guide/{path}"
+edit-url-template = "https://github.com/Brambler/sightline/edit/docs/site/guide/{path}"
 no-section-label = true
 
 [output.html.search]

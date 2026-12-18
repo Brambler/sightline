@@ -3,24 +3,15 @@
 # The home page is hand-written HTML (site/index.html); the user guide is an
 # mdBook (site/guide), built into guide/. The promo video, posters and logo are
 # copied in from assets/ so they aren't stored twice.
-# Pull requests only build, to catch a broken book; pushes to main publish.
-# Repo setting needed once: Settings > Pages > Source: GitHub Actions.
+# PRs targeting docs build only. The github-pages environment permits docs.
+# Settings > Pages > Source stays GitHub Actions (the guide needs mdBook).
 name: Pages
 
 on:
   push:
-    branches: [main]
-    paths:
-      - "site/**"
-      - "assets/promo/**"
-      - "assets/branding/**"
-      - "assets/fonts/**"
-      - ".github/workflows/pages.yml"
+    branches: [docs]
   pull_request:
-    paths:
-      - "site/**"
-      - ".github/workflows/pages.yml"
-  workflow_dispatch:
+    branches: [docs]
 
 permissions:
   contents: read
@@ -50,7 +41,7 @@ jobs:
           path: _site
 
   deploy:
-    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/docs'
     needs: build
     runs-on: ubuntu-latest
     permissions:
