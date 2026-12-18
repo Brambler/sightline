@@ -3,140 +3,201 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Sightline · cinematic CS2 shots, planned in 3D</title>
-  <meta name="description" content="Sightline is a free, open-source Windows app for cinematic Counter-Strike 2 shots. Plan camera paths and POV shots in a 3D recreation of the demo, then record them all with HLAE in one CS2 launch.">
-  <meta name="theme-color" content="#0B0D10">
-  <meta property="og:title" content="Sightline">
+  <title>Sightline · Cinematic camera editor for CS2</title>
+  <meta name="description" content="Try a camera path in your browser. Sightline is a free Windows editor for planning cinematic CS2 shots in 3D and recording them in one launch with HLAE.">
+  <meta name="theme-color" content="#0b0d10">
+  <meta property="og:title" content="Sightline · One round. Every angle.">
   <meta property="og:description" content="Plan cinematic CS2 shots in a 3D recreation of the demo. Record them all in one CS2 launch.">
   <meta property="og:image" content="https://sightline.brambler.tools/media/sightline-promo-1920x1080.jpg">
   <meta property="og:url" content="https://sightline.brambler.tools/">
   <meta name="twitter:card" content="summary_large_image">
   <meta property="og:type" content="website">
   <link rel="icon" href="media/sightline-icon.svg" type="image/svg+xml">
+  <link rel="preload" href="media/Inter-SemiBold.ttf" as="font" type="font/ttf" crossorigin>
   <link rel="stylesheet" href="style.css">
+  <script defer src="camera.js"></script>
+  <script defer src="editor.js"></script>
 </head>
 <body>
-  <header class="top">
-    <div class="wrap top-row">
-      <a class="brand" href="./"><img src="media/sightline-icon.svg" alt="" width="28" height="28">Sightline</a>
-      <nav>
-        <a href="guide/">Guide</a>
-        <a href="https://github.com/Brambler/sightline">GitHub</a>
-        <a class="btn btn-small" href="https://github.com/Brambler/sightline/releases/latest">Download</a>
-      </nav>
-    </div>
-  </header>
-
+  <svg class="icons" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2 2h9v9H2zm11 0h9v9h-9zM2 13h9v9H2zm11 0h9v9h-9z"/></symbol>
+    <symbol id="arrow" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
+    <symbol id="play" viewBox="0 0 24 24"><path d="M7 4.8v14.4L19 12Z" fill="currentColor"/></symbol>
+    <symbol id="pause" viewBox="0 0 24 24"><path stroke-width="4" d="M8 5v14m8-14v14"/></symbol>
+    <symbol id="prev" viewBox="0 0 24 24"><path d="M6 5v14M18 6l-9 6 9 6z" fill="currentColor"/></symbol>
+    <symbol id="path" viewBox="0 0 24 24"><path d="M4 16C5 6 19 18 20 8M2 16h4v4H2zm16-12h4v4h-4z"/></symbol>
+    <symbol id="camera" viewBox="0 0 24 24"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></symbol>
+    <symbol id="move" viewBox="0 0 24 24"><path d="M12 2v20M2 12h20M9 5l3-3 3 3m0 14-3 3-3-3M5 9l-3 3 3 3m14 0 3-3-3-3"/></symbol>
+    <symbol id="reset" viewBox="0 0 24 24"><path d="M3 4v6h6M3 10a9 9 0 1 1 2 8"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M5 19 19 5"/></symbol>
+  </svg>
+  <a class="skip" href="#workflow">Skip the interactive preview</a>
   <main>
-    <section class="hero">
-      <div class="wrap">
-        <img class="logo" src="media/sightline-logo.svg" alt="Sightline" width="600" height="220">
-        <h1>Plan cinematic CS2 shots in a 3D recreation of the demo.<br><span class="accent">Record them all in one CS2 launch.</span></h1>
-        <p class="lede">Open a <code>.dem</code>, scrub the match in 3D, build camera paths or pick a player's point of view, set the look, and let <a href="https://github.com/advancedfx/advancedfx">HLAE</a> record it all in-game.</p>
-        <div class="cta">
-          <a class="btn" href="https://github.com/Brambler/sightline/releases/latest">Download for Windows</a>
-          <a class="btn btn-ghost" href="guide/">Read the guide</a>
+    <section class="hero" aria-labelledby="headline">
+      <header class="wrap">
+        <a class="brand" href="./"><img src="media/sightline-logo.svg" alt="Sightline" width="1200" height="440"></a>
+        <nav aria-label="Main">
+          <a href="#workflow">How it works</a>
+          <a href="#look">Try a look</a>
+          <a href="guide/">Guide</a>
+          <a href="https://github.com/Brambler/sightline">GitHub <svg><use href="#arrow"/></svg></a>
+        </nav>
+        <a class="small-download" href="https://github.com/Brambler/sightline/releases/latest"><svg><use href="#download"/></svg>Download</a>
+      </header>
+      <div class="stage wrap">
+        <div class="intro">
+          <p class="eyebrow">CS2 demo editor</p>
+          <h1 id="headline">One round.<br><em>Every angle.</em></h1>
+          <p class="lead">Turn Counter-Strike 2 demos into cinematic shots. Plan your cameras in 3D, then record them all in one CS2 launch.</p>
+          <div class="actions">
+            <a class="primary" href="https://github.com/Brambler/sightline/releases/latest"><svg><use href="#windows"/></svg><span>Download<span class="platform"> for Windows</span></span></a>
+            <a class="film-link" href="#film"><svg><use href="#play"/></svg>Watch film <span>1:26</span></a>
+          </div>
+          <p class="fine">Free and open source <span>·</span> Windows 10 / 11</p>
         </div>
-        <p class="fine">Free and open source (MIT). Windows 10 or 11, 64-bit.</p>
-
-        <figure class="video">
-          <video controls playsinline preload="none" poster="media/sightline-promo-1920x1080.jpg" width="1920" height="1080">
-            <source src="media/sightline-promo-1920x1080.mp4" type="video/mp4">
-            <a href="media/sightline-promo-1920x1080.mp4">Watch the promo video (MP4)</a>.
-          </video>
-          <figcaption>One round, every angle: find the ace, compare cameras, place keys, fix a close pass, set the preview beside CS2, change the sky and grade, then watch the whole ace. 1:26, with sound. Also <a href="media/sightline-promo-1080x1920.mp4">in portrait</a>.</figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section class="why">
-      <div class="wrap narrow">
-        <h2>Take the trial and error out of the game</h2>
-        <p>Normally cinematic work happens inside CS2: type <code>mirv_campath</code> commands, record, watch, nudge a key, record again. Sightline moves all of that out of the game. Its preview uses HLAE's own interpolation, so what you see is what HLAE plays, and by the time CS2 starts every shot is already right.</p>
-      </div>
-    </section>
-
-    <section class="steps">
-      <div class="wrap">
-        <h2>How it works</h2>
-        <ol class="step-list">
-          <li><span class="num">1</span><h3>Load a demo</h3><p>Pick one from the Library or drop a <code>.dem</code> on the window. Sightline can import the map from your CS2 install.</p></li>
-          <li><span class="num">2</span><h3>Scrub the match</h3><p>The map, players in their agent models, grenades and kills, with a timeline of rounds and kill markers.</p></li>
-          <li><span class="num">3</span><h3>Place your shots</h3><p>Fly the camera and press <kbd>K</kbd> for a key, or make a POV or follow shot of any player or kill.</p></li>
-          <li><span class="num">4</span><h3>Record in CS2</h3><p>Queue your shots and render them in one launch through HLAE, as video or frames, with sound.</p></li>
-        </ol>
-      </div>
-    </section>
-
-    <section class="shots">
-      <div class="wrap">
-        <figure class="shot wide">
-          <img src="img/editor.jpg" alt="The Sightline editor: the round's kills and players on the left, the 3D map in the middle, the keyframe and path cards on the right and the timeline below" loading="lazy" width="1280" height="720">
-          <figcaption>The Edit workspace: the match on the left, the 3D map to fly through, the inspector on the right and the timeline with its kill markers below.</figcaption>
-        </figure>
-        <figure class="shot">
-          <img src="img/preview-vs-cs2.jpg" alt="Split view: Sightline's preview on the left, the same frame recorded in CS2 on the right" loading="lazy" width="1280" height="720">
-          <figcaption>One frame, split: Sightline's path preview on the left, the CS2 recording on the right.</figcaption>
-        </figure>
-        <figure class="shot">
-          <img src="img/pov-in-cs2.jpg" alt="A POV shot recorded in CS2, seen through a player's eyes" loading="lazy" width="1280" height="720">
-          <figcaption>A POV shot, recorded in CS2 with the HUD hidden.</figcaption>
-        </figure>
-      </div>
-    </section>
-
-    <section class="features">
-      <div class="wrap">
-        <h2>What it does</h2>
-        <div class="grid">
-          <article><h3>See the match</h3><p>The textured map and posed player models, read from your own CS2 install. Grenades with their whole flight, the rounds, kills and score.</p></article>
-          <article><h3>Camera paths</h3><p>Drag keys in the viewport or the timeline and aim them with a move and turn gizmo. Linear or cubic smoothing, matching HLAE's exactly. <kbd>Tab</kbd> looks through the path.</p></article>
-          <article><h3>POV and follow shots</h3><p>Watch any player through their eyes, or hang a camera over their shoulder. Compare the POV and seven follow framings side by side before you pick one.</p></article>
-          <article><h3>Shot schedule</h3><p>Paths, POV and follow shots in one list in demo order. Play the schedule to review every take, skipping the gaps.</p></article>
-          <article><h3>Highlights</h3><p>Aces, 4ks, clutches, collaterals, jump and knife kills, found from the demo's kills and ranked. One click makes a shot of the moment.</p></article>
-          <article><h3>Wall check</h3><p>Warns when a path flies through a wall or glass, using the map's collision mesh, and offers fixes that keep your timing.</p></article>
-          <article><h3>The look</h3><p>Hide the HUD, kill feed, names and demo bar. Draw a crosshair from a share code, swap the sky, turn fog off, grade the colour or apply a <code>.cube</code> LUT.</p></article>
-          <article><h3>Render in CS2</h3><p>MP4, ProRes, AVI or image sequences, with sound. A checklist runs first, every frame is checked against the preview, and CS2's settings are put back after.</p></article>
-          <article><h3>HLAE, handled</h3><p>Finds HLAE, Steam and CS2, and installs or updates HLAE after checking its checksum and signature. Sightline updates itself too.</p></article>
+        <div class="map">
+          <img class="aerial" src="img/cache.jpg" alt="Aerial view of A site on Cache" width="1920" height="960" fetchpriority="high">
+          <div class="editable" role="group" aria-label="Interactive camera path" aria-describedby="instructions">
+            <p id="instructions" class="sr-only">Drag the diamonds, or select one and use the arrow keys to move it. Shift moves farther. Move around the player to change the camera angle, or move closer to zoom in. Preview plays the path around a frozen moment on Cache.</p>
+            <svg class="route" viewBox="0 0 400 300" aria-hidden="true">
+              <defs><linearGradient id="path-color" gradientUnits="userSpaceOnUse" x1="0" y1="240" x2="0" y2="40"><stop stop-color="#ffb020"/><stop offset="1" stop-color="#ff6a13"/></linearGradient>
+              <linearGradient id="beam" x2="1" y2="0"><stop stop-color="#ff791f" stop-opacity=".45"/><stop offset="1" stop-color="#ff791f" stop-opacity=".05"/></linearGradient></defs>
+              <path id="curve"/>
+              <g id="lens" fill="url(#beam)"><path d="M0 0 55 -22 63 9 0 0 40 23 63 9M0 0 33 -9 55 -22M33 -9 40 23"/><path d="m39 -15 2 -8 9 2Z" fill="currentColor"/></g>
+            </svg>
+            <div id="handles"></div>
+            <div id="cursor"><span class="hint"><svg><use href="#move"/></svg>Drag keyframe</span></div>
+          </div>
+          <button class="monitor" aria-label="Expand live camera preview" hidden>
+            <span><svg><use href="#camera"/></svg>Camera view<svg><use href="#arrow"/></svg></span>
+            <span id="feed">
+              <video muted playsinline preload="none" poster="img/cache/preview.webp" aria-label="Camera preview on Cache">
+                <source media="(max-width: 600px)" src="img/cache/path-small.mp4" type="video/mp4">
+                <source src="img/cache/path.mp4" type="video/mp4">
+              </video>
+              <canvas aria-label="Edited camera preview on Cache" hidden></canvas>
+            </span>
+          </button>
         </div>
       </div>
-    </section>
-
-    <section class="needs">
-      <div class="wrap narrow">
-        <h2>What you need</h2>
-        <ul>
-          <li>Windows 10 or 11 (64-bit) and a GPU with Vulkan or DirectX 12.</li>
-          <li>Counter-Strike 2.</li>
-          <li><a href="https://github.com/advancedfx/advancedfx">HLAE</a> 2.190.0 or newer. Sightline can install it for you.</li>
-          <li>Optional: <a href="https://github.com/ValveResourceFormat/ValveResourceFormat/releases">Source2Viewer-CLI</a> to import maps and player models, and HLAE's FFmpeg package for video, PNGs, sound, the colour grade and the drawn crosshair.</li>
-        </ul>
-        <div class="note">
-          <strong>CS2 is always started with <code>-insecure</code> when Sightline records.</strong> That turns VAC off for that session, so you can't join secured servers until you restart the game normally. This is deliberate and can't be switched off.
+      <div class="viewer" hidden>
+        <img src="img/cache.jpg" alt="" width="1920" height="960">
+        <span class="viewer-label">Cache · Round 1 · A site</span>
+        <button class="back"><svg><use href="#close"/></svg>Back to path</button>
+        <label class="lens-control" hidden>Field of view <input id="fov" type="range" min="40" max="110" value="90"><output for="fov">90°</output></label>
+      </div>
+      <div class="wrap dock-wrap editable">
+        <div class="dock" role="group" aria-label="Interactive camera preview">
+          <div class="tools">
+            <div class="track-name"><svg><use href="#path"/></svg>Camera path <span>de_cache</span></div>
+            <div class="smoothing" role="group" aria-label="Path smoothing">
+              <span>Smoothing</span>
+              <button aria-pressed="false">Linear</button><button aria-pressed="true">Cubic</button>
+            </div>
+            <button class="reset" aria-label="Reset camera path" title="Reset camera path"><svg><use href="#reset"/></svg></button>
+            <button class="preview"><svg><use href="#camera"/></svg>Preview<span> path</span></button>
+          </div>
+          <div class="transport">
+            <div class="controls">
+              <button id="previous" aria-label="Previous keyframe"><svg><use href="#prev"/></svg></button>
+              <button id="toggle" aria-label="Play path"><svg><use href="#play"/></svg></button>
+              <button id="next" aria-label="Next keyframe"><svg><use href="#prev"/></svg></button>
+            </div>
+            <div class="time"><span id="elapsed">00:04.00</span><span> / 00:08.00</span></div>
+            <div class="timeline">
+              <div class="ruler" aria-hidden="true"><span>0s</span><span>1s</span><span>2s</span><span>3s</span><span>4s</span><span>5s</span><span>6s</span><span>7s</span><span>8s</span></div>
+              <div class="rail"><i></i><i></i><i></i><i></i><i></i></div>
+              <div id="playhead"></div>
+              <input id="scrub" type="range" min="0" max="8" step="0.01" value="4" aria-label="Camera time in seconds">
+            </div>
+          </div>
         </div>
-        <p><a class="btn" href="guide/install.html">Installing Sightline</a></p>
       </div>
     </section>
 
-    <section class="honest">
-      <div class="wrap narrow">
-        <h2>Yes, this is vibe-coded</h2>
-        <p>Almost all of Sightline's code was written by an AI (Claude) under one person's direction. Nobody wrote it line by line, so know that before you trust it. What holds it together:</p>
-        <ul>
-          <li><strong>HLAE's own math.</strong> The path preview is tested against values from HLAE's C++ interpolation, built at a pinned commit.</li>
-          <li><strong>Sources for every claim.</strong> Each file format, command and launch argument is written up with links in the <a href="https://github.com/Brambler/sightline/blob/main/docs/research.md">research notes</a>.</li>
-          <li><strong>Checked renders.</strong> Every rendered frame writes a receipt. Sightline compares it with its preview and marks each shot pass or fail.</li>
-        </ul>
-        <p>Expect rough edges anyway, and <a href="https://github.com/Brambler/sightline/issues">report them</a>.</p>
+    <div class="film wrap" id="film">
+      <video controls muted playsinline loop preload="none" width="1920" height="1080" aria-label="Sightline promo: One round. Every angle." poster="media/sightline-promo-1920x1080.jpg" src="media/sightline-promo-1920x1080.mp4">
+        <a href="media/sightline-promo-1920x1080.mp4">Watch the Sightline promo</a>
+      </video>
+      <a href="media/sightline-promo-1080x1920.mp4">Watch in portrait <svg><use href="#arrow"/></svg></a>
+    </div>
+
+    <section class="workflow wrap section" id="workflow">
+      <div>
+        <p class="eyebrow">How it works</p>
+        <h2>From demo to film.</h2>
+        <div class="steps">
+          <article>
+            <h3><button aria-pressed="true"><span>01</span>Find the play</button></h3>
+            <p>Drop in a <code>.dem</code> and jump to a ranked highlight, from a clutch to a full ace. Scrub the round in 3D to see where everyone was.</p>
+            <a href="guide/highlights.html">Finding highlights <svg><use href="#arrow"/></svg></a>
+          </article>
+          <article>
+            <h3><button aria-pressed="false"><span>02</span>Frame the action</button></h3>
+            <p>Look through a player’s eyes, follow over their shoulder or fly the map and press <kbd>K</kbd> to place keys. Sightline flags walls and glass in your path.</p>
+            <a href="guide/camera-paths.html">Building a path <svg><use href="#arrow"/></svg></a>
+          </article>
+          <article>
+            <h3><button aria-pressed="false"><span>03</span>Record in CS2</button></h3>
+            <p>Review your shots together, then send the queue to HLAE in one launch. Save video with sound or an image sequence for your edit.</p>
+            <a href="guide/rendering.html">Recording options <svg><use href="#arrow"/></svg></a>
+          </article>
+        </div>
+      </div>
+      <div class="examples" aria-live="polite">
+        <figure><img src="img/editor.jpg" alt="Sightline’s desktop editor with the 3D map above the match timeline" width="1280" height="720" loading="lazy"><figcaption>Edit workspace</figcaption></figure>
+        <figure><img src="img/pov-in-cs2.jpg" alt="First-person view on Cache with the HUD hidden" width="1280" height="720" loading="lazy"><figcaption>Player POV · HUD off</figcaption></figure>
+        <figure><img src="img/preview-vs-cs2.jpg" alt="Sightline’s path preview on the left, matched to the same frame recorded in CS2 on the right" width="1280" height="720" loading="lazy"><figcaption>3D preview / CS2 recording</figcaption></figure>
+      </div>
+    </section>
+
+    <section id="look" class="wrap section look">
+      <div class="settings">
+        <p class="eyebrow">Try a look</p>
+        <h2>Change the mood.</h2>
+        <p>Switch between three skies recorded in CS2. Adjust the grade here to see how colour changes the shot.</p>
+        <div class="editable">
+          <div class="skies" role="group" aria-label="Sky">
+            <button aria-pressed="true">Daylight</button><button aria-pressed="false">Sunset</button><button aria-pressed="false">Storm</button>
+          </div>
+          <label>Brightness <input type="range" min="50" max="150" value="100" id="brightness"><output for="brightness">100%</output></label>
+          <label>Contrast <input type="range" min="50" max="150" value="100" id="contrast"><output for="contrast">100%</output></label>
+          <label>Saturation <input type="range" min="0" max="200" value="100" id="saturate"><output for="saturate">100%</output></label>
+          <button id="clear-look"><svg><use href="#reset"/></svg>Reset look</button>
+        </div>
+        <a href="guide/look.html">More look settings <svg><use href="#arrow"/></svg></a>
+      </div>
+      <figure>
+        <img src="img/daylight.jpg" width="992" height="820" alt="A site in daylight" loading="lazy">
+        <img src="img/sunset.jpg" width="992" height="820" alt="A site at sunset" loading="lazy" hidden>
+        <img src="img/storm.jpg" width="992" height="820" alt="A site under storm clouds" loading="lazy" hidden>
+        <figcaption>Cache · Browser colour preview</figcaption>
+      </figure>
+    </section>
+
+    <section class="wrap section install">
+      <div>
+        <p class="eyebrow">Get Sightline</p>
+        <h2>Bring your own demo.</h2>
+        <a class="primary" href="https://github.com/Brambler/sightline/releases/latest"><svg><use href="#windows"/></svg><span>Download<span class="platform"> for Windows</span></span></a>
+        <a href="guide/install.html">Installation guide <svg><use href="#arrow"/></svg></a>
+      </div>
+      <div>
+        <details open><summary>What do I need?</summary>
+          <p>Windows 10 or 11 (64-bit), a Vulkan or DirectX 12 GPU, CS2 and <a href="https://github.com/advancedfx/advancedfx">HLAE</a> 2.190.0 or newer. Sightline can install HLAE for you.</p>
+          <p>Add <a href="https://github.com/ValveResourceFormat/ValveResourceFormat/releases">Source2Viewer-CLI</a> for map and player imports, and HLAE’s FFmpeg package for video, PNGs, sound, grading and drawn crosshairs.</p>
+        </details>
+        <details><summary>Can I record in the browser?</summary><p>No. The camera path uses views rendered in Sightline at a single tick of the demo. Dragging a key changes the angle and zoom, not the match time. The colour controls use browser filters. The free desktop editor loads your own demo, previews the match in 3D and records through HLAE. Your demo stays on your PC.</p></details>
+        <details><summary>What happens to VAC?</summary><p>Sightline always launches CS2 with <code>-insecure</code> for recording. VAC is off for that session. Restart CS2 normally before joining secured servers.</p></details>
+        <details><summary>How was Sightline built?</summary><p>One person directed an AI (Claude) to write almost all the code. The path maths is tested against HLAE’s own C++, and recorded paths are checked against the preview. Expect rough edges. Read the <a href="https://github.com/Brambler/sightline/blob/main/docs/research.md">research notes</a> or <a href="https://github.com/Brambler/sightline/issues">report a bug</a>.</p></details>
       </div>
     </section>
   </main>
-
-  <footer>
-    <div class="wrap foot">
-      <p><a href="guide/">Guide</a> · <a href="https://github.com/Brambler/sightline">Source</a> · <a href="https://github.com/Brambler/sightline/releases">Releases</a> · <a href="https://github.com/Brambler/sightline/blob/main/CONTRIBUTING.md">Contributing</a></p>
-      <p class="fine">MIT licensed. Sightline isn't affiliated with Valve or with the HLAE project. Counter-Strike is a trademark of Valve Corporation. Nothing from Valve is hosted here.</p>
-    </div>
+  <footer class="wrap">
+    <a class="brand" href="./"><img src="media/sightline-logo.svg" alt="Sightline" width="1200" height="440"></a>
+    <nav aria-label="Resources"><a href="guide/">Guide</a><a href="https://github.com/Brambler/sightline">GitHub</a><a href="https://github.com/Brambler/sightline/releases">Releases</a><a href="https://github.com/Brambler/sightline/blob/main/CONTRIBUTING.md">Contribute</a></nav>
+    <p>MIT licensed. Not affiliated with Valve or the HLAE project. Counter-Strike is a trademark of Valve Corporation.</p>
   </footer>
 </body>
 </html>
