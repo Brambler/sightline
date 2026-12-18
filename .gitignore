@@ -1,5 +1,6 @@
 # Build output
 /target/
+/_site/
 
 # Demo files: never commit (user-provided, may contain player data)
 *.dem
