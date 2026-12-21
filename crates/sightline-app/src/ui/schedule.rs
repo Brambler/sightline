@@ -1,23 +1,19 @@
-//! A chronological view, not a change to project or batch order. Overlapping
+//! The shot list: paths and player shots in the project's own order
+//! (`Document::list`, project version 5), not sorted by time. The batch
+//! records in the same list order (`record::render_order`). Overlapping
 //! takes remain independently selectable, even with identical in-points.
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Item {
-    Path(usize),
-    Shot(usize),
-}
+pub(crate) use crate::project::Item;
+use crate::project::{ListRow, Row, Slot};
 
 impl Item {
-    pub(super) fn selected(sel: &Selection) -> Self {
+    pub(crate) fn selected(sel: &Selection) -> Self {
         sel.shot.map_or(Self::Path(sel.path), Self::Shot)
     }
 
     fn range(self, doc: &Document) -> Option<(Tick, Tick)> {
-        match self {
-            Self::Path(i) => doc.paths.get(i)?.tick_range(),
-            Self::Shot(i) => doc.shots.get(i).map(|s| (s.start, s.end)),
-        }
+        doc.range(self)
     }
 
     pub(super) fn open(self, tl: Option<&Timeline>, playback: &mut Playback, ed: &mut Editor) {
@@ -114,7 +110,9 @@ struct Review {
 impl Review {
     fn start(doc: &Document, takes: Vec<Take>, selected: Item, tick: Tick) -> Option<Self> {
         // Resume inside the selected take, including the second of a pair of
-        // overlapping angles. In a gap, start at the next take; wrap at EOF.
+        // overlapping angles. In a gap, start at the first take in list
+        // order under the playhead, else the first listed that starts
+        // later; wrap at the end. Takes then play in list order.
         let inside = |t: &Take| t.start <= tick && tick < t.end;
         let after = takes
             .iter()
@@ -188,10 +186,10 @@ pub(super) fn button(ui: &mut egui::Ui, tl: &Timeline, playback: &mut Playback, 
     } else if queue {
         "Play queue".into()
     } else {
-        "Play schedule".into()
+        "Play list".into()
     };
     if !ui.add_enabled(ed.project.trial.is_none(), egui::Button::new(label).selected(ed.sequence.review.is_some()))
-        .on_hover_text("Review assigned cameras from the playhead, skipping gaps. Overlapping takes play in full.")
+        .on_hover_text("Review assigned cameras in list order from the playhead, skipping gaps. Overlapping takes play in full.")
         .on_disabled_hover_text("Assign the preview or keep the original first.").clicked() { return; }
     if ed.sequence.review.is_some() {
         ed.sequence.stop(playback);
@@ -286,7 +284,8 @@ pub(super) fn advance(
     }
 }
 
-/// Match the complete recorded take, except the queue checkbox. Neither a
+/// Match the complete recorded take, except the queue checkbox and the
+/// list id (a report from before ids, or a copy, still matches). Neither a
 /// renamed take nor two indistinguishable copies should silently be retried.
 pub(super) fn retry_items(
     doc: &Document,
@@ -300,6 +299,7 @@ pub(super) fn retry_items(
                 let mut candidate = original.clone();
                 let mut found = doc.paths.iter().enumerate().filter(|(_, p)| {
                     candidate.left_out = p.left_out;
+                    candidate.id = p.id;
                     **p == candidate
                 });
                 let i = found.next()?.0;
@@ -312,6 +312,7 @@ pub(super) fn retry_items(
                 let mut candidate = original.clone();
                 let mut found = doc.shots.iter().enumerate().filter(|(_, s)| {
                     candidate.left_out = s.left_out;
+                    candidate.id = s.id;
                     **s == candidate
                 });
                 let i = found.next()?.0;
@@ -329,23 +330,18 @@ pub(super) fn retry_items(
     (!items.is_empty()).then_some(items)
 }
 
+/// Every path and shot in list order (folders flattened).
 pub(crate) fn ordered(doc: &Document) -> Vec<Item> {
-    let mut items: Vec<_> = (0..doc.paths.len())
-        .map(Item::Path)
-        .chain((0..doc.shots.len()).map(Item::Shot))
-        .collect();
-    // Stable ties: paths, then player shots, in their original order. Empty
-    // paths have no start and must sort after even the last possible tick.
-    items.sort_by_key(|item| {
-        item.range(doc)
-            .map_or(i64::MAX, |(t, _)| i64::from(t.round()))
-    });
-    items
+    doc.ordered()
 }
 
+/// The timed takes before and after the selected one, in list order
+/// (paths without keys are passed over).
 pub(super) fn neighbours(doc: &Document, sel: &Selection) -> Option<(Option<Item>, Option<Item>)> {
-    let items = ordered(doc);
-    let timed = &items[..items.partition_point(|item| item.range(doc).is_some())];
+    let timed: Vec<Item> = ordered(doc)
+        .into_iter()
+        .filter(|item| item.range(doc).is_some())
+        .collect();
     if timed.is_empty() {
         return None;
     }
@@ -359,6 +355,294 @@ pub(super) fn neighbours(doc: &Document, sel: &Selection) -> Option<(Option<Item
     })
 }
 
+/// Width of a row's number column, which is also its drag grip.
+const GRIP_W: f32 = 30.0;
+const ROW_H: f32 = 52.0;
+const FOLDER_H: f32 = 30.0;
+/// How far items in a folder are indented.
+const INDENT: f32 = 12.0;
+
+/// What a grip is dragging.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dragged {
+    Item(Item),
+    Folder(u32),
+}
+
+/// Where a drop lands, and how to show it: a line at `y` (indented when it
+/// is inside a folder), or the folder row `into` highlighted.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Drop {
+    slot: Slot,
+    y: f32,
+    indent: bool,
+    into: Option<Rect>,
+}
+
+/// The drop for a grip dragged to height `y` over the drawn rows. An item
+/// dropped on the middle of a folder row goes in at the end; otherwise it
+/// goes before the first row whose middle is below `y` (inside a folder if
+/// that row is). A folder only moves among the top-level rows.
+fn drop_at(doc: &Document, drawn: &[(Rect, Row)], y: f32, what: Dragged) -> Option<Drop> {
+    let (first, last) = (drawn.first()?.0, drawn.last()?.0);
+    if let Dragged::Item(_) = what
+        && let Some((rect, id)) = drawn.iter().find_map(|&(r, row)| match row {
+            Row::Folder { id, .. } if y > r.top() + 6.0 && y < r.bottom() - 6.0 => Some((r, id)),
+            _ => None,
+        })
+    {
+        let index = doc.folder(id).map_or(0, |f| f.items.len());
+        return Some(Drop {
+            slot: Slot {
+                folder: Some(id),
+                index,
+            },
+            y: rect.bottom(),
+            indent: true,
+            into: Some(rect),
+        });
+    }
+    let before = drawn
+        .iter()
+        .position(|(r, _)| y < r.center().y)
+        .unwrap_or(drawn.len());
+    let end = Drop {
+        slot: Slot {
+            folder: None,
+            index: doc.list.len(),
+        },
+        y: last.bottom() + 1.0,
+        indent: false,
+        into: None,
+    };
+    let Some(&(rect, row)) = drawn.get(before) else {
+        return Some(end);
+    };
+    let top = |index| Slot {
+        folder: None,
+        index,
+    };
+    let (slot, indent) = match (row, what) {
+        (Row::Folder { id, .. }, _) => (top(top_index(doc, id)), false),
+        (
+            Row::Item {
+                folder: Some(f), ..
+            },
+            Dragged::Folder(_),
+        ) => {
+            // Not inside another folder: after the folder this row is in.
+            (top(top_index(doc, f) + 1), false)
+        }
+        (Row::Item { item, folder }, _) => {
+            let slot = doc.id_of(item).and_then(|id| doc.slot_of(id))?;
+            (slot, folder.is_some())
+        }
+    };
+    if let (
+        Dragged::Folder(_),
+        Row::Item {
+            folder: Some(f), ..
+        },
+    ) = (what, row)
+    {
+        // Drawn below the folder's last row.
+        let y = drawn
+            .iter()
+            .rev()
+            .find(|(_, r)| matches!(r, Row::Item { folder: Some(x), .. } if *x == f))
+            .map_or(rect.top(), |(r, _)| r.bottom() + 1.0);
+        return Some(Drop {
+            slot,
+            y,
+            indent,
+            into: None,
+        });
+    }
+    Some(Drop {
+        slot,
+        y: if before == 0 {
+            first.top() - 1.0
+        } else {
+            rect.top() - 1.0
+        },
+        indent,
+        into: None,
+    })
+}
+
+fn top_index(doc: &Document, folder: u32) -> usize {
+    doc.list
+        .iter()
+        .position(|r| matches!(r, ListRow::Folder(f) if f.id == folder))
+        .unwrap_or(doc.list.len())
+}
+
+/// The six-dot grip, painted where a row's number was.
+fn grip_dots(paint: &egui::Painter, c: egui::Pos2, colour: Color32) {
+    for dx in [-3.0, 3.0] {
+        for dy in [-6.0, 0.0, 6.0] {
+            paint.circle_filled(c + vec2(dx, dy), 1.6, colour);
+        }
+    }
+}
+
+/// A folder's header row: chevron, name (or the rename field), item count.
+/// Click to collapse or expand; right-click to rename or delete.
+#[allow(clippy::too_many_arguments)]
+fn folder_row(
+    ui: &mut egui::Ui,
+    ed: &mut Editor,
+    id: u32,
+    len: usize,
+    dragging: Option<Dragged>,
+    renaming: &mut Option<(u32, String)>,
+    drawn: &mut Vec<(Rect, Row)>,
+    act: &mut Option<FolderAct>,
+) -> egui::Response {
+    let open = !ed.project.collapsed.contains(&id);
+    let name = ed
+        .doc
+        .folder(id)
+        .map_or_else(String::new, |f| f.name.clone());
+    let (rect, response) = ui
+        .push_id(("folder", id), |ui| {
+            ui.allocate_exact_size(vec2(ui.available_width(), FOLDER_H), Sense::click())
+        })
+        .inner;
+    drawn.push((rect, Row::Folder { id, len }));
+    let grip = ui
+        .interact(
+            Rect::from_min_size(rect.min, vec2(GRIP_W, rect.height())),
+            ui.id().with(("folder-grip", id)),
+            Sense::drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::Grab)
+        .on_hover_text("Drag to move the folder");
+    let muted = theme::egui_rgb(theme::MUTED);
+    let paint = ui.painter();
+    let hovered = response.hovered() || grip.hovered();
+    paint.rect_filled(
+        rect,
+        5.0,
+        if hovered {
+            theme::egui_rgb(theme::S2)
+        } else {
+            ui.visuals().faint_bg_color
+        },
+    );
+    if dragging == Some(Dragged::Folder(id)) {
+        paint.rect_stroke(
+            rect,
+            5.0,
+            Stroke::new(1.0, theme::egui_rgb(theme::ACCENT)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    if grip.hovered() || grip.dragged() {
+        grip_dots(paint, rect.min + vec2(18.0, rect.height() * 0.5), muted);
+    } else {
+        crate::timeline::expander(
+            paint,
+            rect.min + vec2(18.0, rect.height() * 0.5),
+            open,
+            if hovered {
+                ui.visuals().text_color()
+            } else {
+                muted
+            },
+        );
+    }
+    let count = paint.text(
+        rect.right_center() + vec2(-7.0, 0.0),
+        egui::Align2::RIGHT_CENTER,
+        if len == 1 {
+            "1 shot".to_owned()
+        } else {
+            format!("{len} shots")
+        },
+        egui::FontId::proportional(11.0),
+        muted,
+    );
+    let text_rect = Rect::from_min_max(
+        rect.min + vec2(32.0, 3.0),
+        egui::Pos2::new(count.left() - 6.0, rect.bottom() - 3.0),
+    );
+    match renaming {
+        Some((rid, text)) if *rid == id => {
+            let field = ui.put(
+                text_rect,
+                egui::TextEdit::singleline(text)
+                    .id(ui.id().with(("rename-folder", id)))
+                    .char_limit(64),
+            );
+            if !field.has_focus() && !field.lost_focus() {
+                field.request_focus();
+            }
+            if field.lost_focus() {
+                if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    *act = Some(FolderAct::Rename(id, text.clone()));
+                }
+                *renaming = None;
+            }
+        }
+        _ => {
+            let mut job = runs(ui, &[(&name, ui.visuals().text_color())]);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(text_rect.width().max(1.0));
+            let galley = paint.layout_job(job);
+            paint.galley(
+                egui::Pos2::new(text_rect.left(), rect.center().y - galley.size().y * 0.5),
+                galley,
+                Color32::PLACEHOLDER,
+            );
+        }
+    }
+    if grip.drag_started() {
+        *act = Some(FolderAct::DragStart(id));
+    }
+    if grip.drag_stopped() {
+        *act = Some(FolderAct::Dropped);
+    }
+    if response.clicked() {
+        *act = Some(FolderAct::Toggle(id));
+    }
+    if response.double_clicked() {
+        *renaming = Some((id, name.clone()));
+    }
+    response.context_menu(|ui| {
+        if ui.button("Rename").clicked() {
+            *renaming = Some((id, name.clone()));
+            ui.close();
+        }
+        if ui
+            .button(if open { "Collapse" } else { "Expand" })
+            .clicked()
+        {
+            *act = Some(FolderAct::Toggle(id));
+            ui.close();
+        }
+        ui.separator();
+        if ui
+            .button("Delete folder")
+            .on_hover_text("The shots in it stay, where the folder was")
+            .clicked()
+        {
+            *act = Some(FolderAct::Delete(id));
+            ui.close();
+        }
+    });
+    response
+}
+
+/// What a folder row asked for, acted on after the list is drawn.
+#[derive(Clone, Debug)]
+enum FolderAct {
+    Toggle(u32),
+    Rename(u32, String),
+    Delete(u32),
+    DragStart(u32),
+    Dropped,
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     tl: Option<&Timeline>,
@@ -366,21 +650,60 @@ pub(super) fn show(
     bindings: &Bindings,
     ed: &mut Editor,
 ) {
-    let items = ordered(&ed.doc);
-    if items.is_empty() {
+    let rows = ed.doc.rows();
+    let rename_id = ui.id().with("schedule-rename");
+    let mut renaming: Option<(u32, String)> = ui.data(|d| d.get_temp(rename_id));
+    ui.horizontal(|ui| {
+        if ui
+            .add_enabled(rows.len() > 1, egui::Button::new("Sort by time").small())
+            .on_hover_text(
+                "Put the list in start-tick order once. Your order is kept from then on; \
+                 Undo puts the old order back.",
+            )
+            .clicked()
+            && !ed.doc.sort_by_time()
+        {
+            ed.project.info("The list is already in time order.");
+        }
+        if ui
+            .small_button("New folder")
+            .on_hover_text("Add a folder after the selected shot; drag shots onto it")
+            .clicked()
+        {
+            let after = Item::selected(&ed.sel);
+            let after = ed.doc.id_of(after).map(|_| after);
+            let id = ed.doc.new_folder(after);
+            let name = ed
+                .doc
+                .folder(id)
+                .map(|f| f.name.clone())
+                .unwrap_or_default();
+            renaming = Some((id, name));
+        }
+    });
+    if rows.is_empty() {
         ui.add_space(8.0);
         ui.strong("No shots yet");
         ui.weak(format!(
             "Choose a player from Add shot, or press {} to start a camera path.",
             bindings.chords_label(Action::AddKeyframe)
         ));
+        ui.data_mut(|d| match renaming {
+            Some(r) => {
+                d.insert_temp(rename_id, r);
+            }
+            None => {
+                d.remove::<(u32, String)>(rename_id);
+            }
+        });
         return;
     }
     let rate = tl.map_or_else(TickRate::default, Timeline::tick_rate);
     let muted = theme::egui_rgb(theme::MUTED);
     let accent = theme::egui_rgb(theme::ACCENT);
     // Reveal timeline/transport selections once, without fighting a user
-    // scrolling away from the active take to look for another one.
+    // scrolling away from the active take to look for another one. A
+    // selection inside a collapsed folder opens it.
     let selected = Item::selected(&ed.sel);
     let last = ui.id().with("last-schedule-selection");
     let changed = ui.data_mut(|data| {
@@ -388,21 +711,97 @@ pub(super) fn show(
         data.insert_temp(last, selected);
         old != Some(selected)
     });
+    if changed
+        && let Some(Row::Item {
+            folder: Some(f), ..
+        }) = rows
+            .iter()
+            .find(|r| matches!(r, Row::Item { item, .. } if *item == selected))
+    {
+        ed.project.collapsed.remove(f);
+    }
+    let drag_id = ui.id().with("schedule-drag");
+    let mut dragging: Option<Dragged> = ui.data(|d| d.get_temp(drag_id));
     let mut pick = None;
     let mut duplicate = None;
-    let mut untimed = false;
-    for (n, item) in items.into_iter().enumerate() {
-        let range = item.range(&ed.doc);
-        if range.is_none() && !untimed {
-            section(ui, "UNSCHEDULED", "");
-            untimed = true;
+    let mut step = None;
+    let mut into = None;
+    let mut dropped = false;
+    let mut folder_act = None;
+    let mut drawn = Vec::with_capacity(rows.len());
+    let folders: Vec<(u32, String)> = ed
+        .doc
+        .list
+        .iter()
+        .filter_map(|r| match r {
+            ListRow::Folder(f) => Some((f.id, f.name.clone())),
+            _ => None,
+        })
+        .collect();
+    let mut n = 0;
+    for row in &rows {
+        let (item, folder) = match *row {
+            Row::Folder { id, len } => {
+                let mut act = None;
+                folder_row(
+                    ui,
+                    ed,
+                    id,
+                    len,
+                    dragging,
+                    &mut renaming,
+                    &mut drawn,
+                    &mut act,
+                );
+                match act {
+                    Some(FolderAct::DragStart(id)) => {
+                        dragging = Some(Dragged::Folder(id));
+                        ui.data_mut(|d| d.insert_temp(drag_id, Dragged::Folder(id)));
+                    }
+                    Some(FolderAct::Dropped) => dropped = true,
+                    Some(a) => folder_act = Some(a),
+                    None => {}
+                }
+                continue;
+            }
+            Row::Item { item, folder } => (item, folder),
+        };
+        n += 1;
+        if folder.is_some_and(|f| ed.project.collapsed.contains(&f)) {
+            continue;
         }
+        let range = item.range(&ed.doc);
         let active = item == selected;
-        let (rect, response) = ui
+        let (full, response) = ui
             .push_id(item, |ui| {
-                ui.allocate_exact_size(vec2(ui.available_width(), 52.0), Sense::click())
+                ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click())
             })
             .inner;
+        let rect = if folder.is_some() {
+            full.with_min_x(full.min.x + INDENT)
+        } else {
+            full
+        };
+        drawn.push((rect, *row));
+        let grip_rect = Rect::from_min_size(rect.min, vec2(GRIP_W, rect.height()));
+        let grip = ui
+            .interact(grip_rect, ui.id().with(("grip", item)), Sense::drag())
+            .on_hover_cursor(egui::CursorIcon::Grab)
+            .on_hover_text(format!(
+                "Drag to reorder, or onto a folder · {} / {}",
+                bindings.chords_label(Action::MoveItemUp),
+                bindings.chords_label(Action::MoveItemDown)
+            ));
+        if grip.drag_started() {
+            dragging = Some(Dragged::Item(item));
+            ui.data_mut(|d| d.insert_temp(drag_id, Dragged::Item(item)));
+        }
+        if grip.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        }
+        if grip.drag_stopped() {
+            dropped = true;
+        }
         if active && changed {
             response.scroll_to_me(None);
         }
@@ -432,7 +831,7 @@ pub(super) fn show(
                     .map_or("POV", |f| f.framing().unwrap_or("Custom follow"));
                 (
                     &shot.name,
-                    format!("{kind} · {}", shot_player_name(tl, shot)),
+                    format!("{kind} · {}", shot_player_name(tl, shot, &ed.doc.names)),
                     dot,
                 )
             }
@@ -447,12 +846,20 @@ pub(super) fn show(
         let paint = ui.painter();
         let fill = if active {
             theme::tint(theme::ACCENT, 36)
-        } else if response.hovered() {
+        } else if response.hovered() || grip.hovered() {
             theme::egui_rgb(theme::S3)
         } else {
             theme::egui_rgb(theme::S2)
         };
         paint.rect_filled(rect, 5.0, fill);
+        if dragging == Some(Dragged::Item(item)) {
+            paint.rect_stroke(
+                rect,
+                5.0,
+                Stroke::new(1.0, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
         if active {
             paint.rect_filled(
                 Rect::from_min_size(rect.min, vec2(3.0, rect.height())),
@@ -460,19 +867,22 @@ pub(super) fn show(
                 accent,
             );
         }
-        let number = if untimed {
-            "–".into()
+        if grip.hovered() || grip.dragged() {
+            grip_dots(
+                paint,
+                rect.min + vec2(18.0, 22.0),
+                if active { accent } else { muted },
+            );
         } else {
-            format!("{:02}", n + 1)
-        };
-        paint.text(
-            rect.min + vec2(18.0, 16.0),
-            egui::Align2::CENTER_CENTER,
-            number,
-            egui::FontId::monospace(12.0),
-            if active { accent } else { muted },
-        );
-        paint.circle_filled(rect.min + vec2(18.0, 36.0), 3.0, colour);
+            paint.text(
+                rect.min + vec2(18.0, 16.0),
+                egui::Align2::CENTER_CENTER,
+                format!("{n:02}"),
+                egui::FontId::monospace(12.0),
+                if active { accent } else { muted },
+            );
+            paint.circle_filled(rect.min + vec2(18.0, 36.0), 3.0, colour);
+        }
         for (y, label, value, color) in [
             (16.0, name.as_str(), time, ui.visuals().text_color()),
             (36.0, camera.as_str(), duration, muted),
@@ -503,8 +913,38 @@ pub(super) fn show(
         if response.clicked() {
             pick = Some(item);
         }
-        if let Item::Path(i) = item {
-            response.context_menu(|ui| {
+        response.context_menu(|ui| {
+            for (label, action, down) in [
+                ("Move up", Action::MoveItemUp, false),
+                ("Move down", Action::MoveItemDown, true),
+            ] {
+                if ui
+                    .button(with_chord(label, &bindings.chords_label(action)))
+                    .clicked()
+                {
+                    step = Some((item, down));
+                    ui.close();
+                }
+            }
+            if !folders.is_empty() || folder.is_some() {
+                ui.menu_button("Move to folder", |ui| {
+                    for (id, name) in &folders {
+                        if folder != Some(*id) && ui.button(name).clicked() {
+                            into = Some((item, Some(*id)));
+                            ui.close();
+                        }
+                    }
+                    if folder.is_some() {
+                        ui.separator();
+                        if ui.button("Out of the folder").clicked() {
+                            into = Some((item, None));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+            if let Item::Path(i) = item {
+                ui.separator();
                 if ui
                     .button(with_chord(
                         "Duplicate path",
@@ -515,8 +955,84 @@ pub(super) fn show(
                     duplicate = Some(i);
                     ui.close();
                 }
-            });
+            }
+        });
+    }
+    if let Some(what) = dragging
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+        && let Some(drop) = drop_at(&ed.doc, &drawn, pos.y, what)
+    {
+        let x = drawn[0].0.x_range();
+        let paint = ui.painter();
+        match drop.into {
+            Some(r) => {
+                paint.rect_stroke(r, 5.0, Stroke::new(2.0, accent), egui::StrokeKind::Inside);
+            }
+            None => {
+                let left = x.min + if drop.indent { INDENT } else { 0.0 };
+                paint.hline(left..=x.max, drop.y, Stroke::new(2.0, accent));
+            }
         }
+        if dropped {
+            match what {
+                Dragged::Item(item) => {
+                    ed.doc.move_item(item, drop.slot);
+                }
+                Dragged::Folder(id) => {
+                    ed.doc.move_folder(id, drop.slot.index);
+                }
+            }
+        }
+    }
+    if dropped || (ui.ctx().dragged_id().is_none() && dragging.is_some()) {
+        ui.data_mut(|d| d.remove::<Dragged>(drag_id));
+    }
+    match folder_act {
+        Some(FolderAct::Toggle(id)) => {
+            if !ed.project.collapsed.remove(&id) {
+                ed.project.collapsed.insert(id);
+            }
+        }
+        Some(FolderAct::Rename(id, name)) => {
+            ed.doc.rename_folder(id, &name);
+        }
+        Some(FolderAct::Delete(id)) => {
+            ed.doc.delete_folder(id);
+            ed.project.collapsed.remove(&id);
+        }
+        _ => {}
+    }
+    ui.data_mut(|d| match renaming {
+        Some(r) => {
+            d.insert_temp(rename_id, r);
+        }
+        None => {
+            d.remove::<(u32, String)>(rename_id);
+        }
+    });
+    if let Some((item, folder)) = into {
+        let slot = match folder {
+            Some(f) => Slot {
+                folder: Some(f),
+                index: ed.doc.folder(f).map_or(0, |f| f.items.len()),
+            },
+            // Out of its folder: right after it.
+            None => {
+                let f = ed
+                    .doc
+                    .id_of(item)
+                    .and_then(|id| ed.doc.slot_of(id))
+                    .and_then(|s| s.folder);
+                Slot {
+                    folder: None,
+                    index: f.map_or(ed.doc.list.len(), |f| top_index(&ed.doc, f) + 1),
+                }
+            }
+        };
+        ed.doc.move_item(item, slot);
+    }
+    if let Some((item, down)) = step {
+        ed.doc.move_step(item, down);
     }
     if let Some(i) = duplicate {
         editor::duplicate_path(&mut ed.doc, &mut ed.sel, i);
@@ -575,6 +1091,51 @@ mod tests {
         assert_eq!(view.mode(), ViewMode::Path);
         assert_eq!(view.next, crate::camera::CameraMove::Cut);
         assert_eq!(review(Path(0), 25.).tick, Tick::new(30.));
+    }
+
+    #[test]
+    fn play_list_follows_the_list_order_not_time() {
+        // In a gap, the first listed take that starts after the playhead.
+        let r = review(Shot(1), 0.);
+        assert_eq!((r.at, r.tick), (0, Tick::new(10.)));
+        // Takes are played in list order, whatever their ticks: a later take
+        // listed first plays first, then the clock jumps back.
+        let mut r = review(Shot(1), 31.);
+        assert_eq!((r.at, r.tick), (2, Tick::new(31.)));
+        assert!(!r.step(Tick::new(40.)));
+        let mut doc = Document::default();
+        for t in [10, 30] {
+            doc.shots.push(PovShot::new(
+                "take",
+                1,
+                Tick::from_int(t),
+                Tick::from_int(t + 5),
+            ));
+        }
+        doc.tidy(None);
+        assert!(doc.move_step(Shot(1), false));
+        assert_eq!(ordered(&doc), [Shot(1), Shot(0)]);
+        let mut sel = Selection::default();
+        sel.select_shot(1);
+        assert_eq!(neighbours(&doc, &sel), Some((None, Some(Shot(0)))));
+        r = Review::start(
+            &doc,
+            ordered(&doc)
+                .into_iter()
+                .map(|item| Take {
+                    item,
+                    start: doc.range(item).unwrap().0,
+                    end: doc.range(item).unwrap().1,
+                    player: Some(0),
+                })
+                .collect(),
+            Shot(1),
+            Tick::new(0.),
+        )
+        .unwrap();
+        assert_eq!(r.tick, Tick::new(30.));
+        assert!(r.step(Tick::new(35.5)));
+        assert_eq!((r.at, r.tick), (1, Tick::new(10.5)));
     }
 
     #[test]
@@ -723,6 +1284,9 @@ mod tests {
             ));
         }
         doc.shots[2].follow = Some(FollowCamera::default());
+        // A file before version 5 has no list: tidying fills it in start
+        // order, empty paths last.
+        doc.tidy(None);
         let before = doc.clone();
         assert_eq!(ordered(&doc), [Shot(1), Path(1), Shot(0), Shot(2), Path(0)]);
         let mut sel = Selection::default();

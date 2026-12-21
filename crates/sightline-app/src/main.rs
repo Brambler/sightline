@@ -16,6 +16,7 @@
 
 mod app_update;
 mod bindings;
+mod bodies;
 mod camera;
 mod capture;
 mod collision;
@@ -24,32 +25,42 @@ mod config;
 mod demo;
 mod editor;
 mod files;
+mod follow_aim;
+mod guides;
 mod hlae_setup;
 mod hud_preview;
 mod key_gizmo;
 mod key_preview;
 mod loading;
 mod locomotion;
+mod log_file;
+mod look_test;
 mod map_import;
 mod map_mesh;
 mod map_textures;
 mod markdown;
 mod menu;
 mod model_textures;
+mod names;
 mod onboarding;
 mod overlay;
 mod path_view;
 mod playback;
 mod player_models;
+mod player_pick;
+mod preview;
 mod project;
 mod record;
 mod redraw;
+mod reshade_setup;
 mod scene;
 mod settings;
 mod settings_window;
 mod skies;
 mod splash;
 mod start_screen;
+#[cfg(test)]
+mod test_dir;
 mod theme;
 mod timeline;
 mod ui;
@@ -107,6 +118,10 @@ fn main() -> ExitCode {
         eprintln!("error: --render needs a demo (--demo, or a --project that names one)");
         return ExitCode::from(2);
     }
+    if (args.test_look || args.test_all_looks) && cfg.demo.is_none() {
+        eprintln!("error: --test-look needs a demo (--demo, or a --project that names one)");
+        return ExitCode::from(2);
+    }
 
     // The start screen opens when nothing was asked for on the command line.
     let start_screen = args.start_screen
@@ -147,16 +162,25 @@ fn main() -> ExitCode {
         );
     }
     app.insert_resource(ClearColor(theme::bevy_rgb(theme::VIEWPORT)))
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Sightline".into(),
-                resolution: (1600, 900).into(),
-                ..default()
-            }),
-            // Exit goes through File > Exit, which asks about unsaved changes.
-            close_when_requested: false,
-            ..default()
-        }))
+        .add_plugins(
+            DefaultPlugins
+                .set(WindowPlugin {
+                    primary_window: Some(Window {
+                        title: "Sightline".into(),
+                        resolution: (1600, 900).into(),
+                        ..default()
+                    }),
+                    // Exit goes through File > Exit, which asks about unsaved changes.
+                    close_when_requested: false,
+                    ..default()
+                })
+                // The log also goes to a file, one per run (`log_file`).
+                .set(bevy::log::LogPlugin {
+                    custom_layer: log_file::layer,
+                    ..default()
+                }),
+        )
+        .add_systems(Startup, log_file::report)
         .add_plugins(EguiPlugin::default())
         .insert_resource(AppConfig(cfg))
         .insert_resource(
@@ -203,6 +227,7 @@ fn main() -> ExitCode {
                 check_now: hlae_check,
             },
             window_icon::WindowIconPlugin,
+            bodies::BodiesPlugin,
             skies::SkiesPlugin,
             key_preview::KeyPreviewPlugin,
             splash::SplashPlugin { show: splash },
@@ -218,6 +243,25 @@ fn main() -> ExitCode {
                 quiet: screenshot.is_some() || render,
             },
         ));
+    app.add_plugins((
+        guides::GuidesPlugin,
+        names::NamesPlugin,
+        player_pick::PlayerPickPlugin,
+        reshade_setup::ReShadeSetupPlugin,
+    ));
+    app.add_plugins(look_test::LookTestPlugin {
+        at_start: if args.test_all_looks {
+            Some(record::RenderScope::Queued)
+        } else if args.test_look {
+            Some(record::RenderScope::Selected)
+        } else {
+            None
+        },
+    });
+    app.add_plugins(preview::PreviewPlugin {
+        quiet: screenshot.is_some() || render,
+        play_at_start: args.play_in_cs2,
+    });
     if let Some(path) = screenshot {
         app.add_plugins(capture::CapturePlugin(path));
     }

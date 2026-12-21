@@ -192,7 +192,10 @@ fn request_frames(
         Res<DemoScan>,
         Res<PipelinesReady>,
     ),
-    app_update: Res<crate::app_update::AppUpdate>,
+    (app_update, reshade): (
+        Res<crate::app_update::AppUpdate>,
+        Option<Res<crate::reshade_setup::ReShadeSetup>>,
+    ),
     (dialogs, model_textures, mut egui_ctx): (
         Res<FileDialogs>,
         Res<crate::model_textures::ModelTextures>,
@@ -219,6 +222,7 @@ fn request_frames(
             || model_textures.is_reading()
             || hlae.is_working()
             || app_update.is_working()
+            || reshade.is_some_and(|r| r.is_working())
             || scan.is_running()
             || !pipelines.0,
         slow,

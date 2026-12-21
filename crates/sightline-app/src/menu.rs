@@ -158,6 +158,8 @@ pub enum SettingsPage {
     Presets,
     Keys,
     Interface,
+    /// Play in CS2's options.
+    Preview,
 }
 
 /// The status bar's chips, each with a popover.
@@ -292,6 +294,16 @@ pub fn menu_bar(ui: &mut egui::Ui, m: &mut MenuCtx) {
                 && let Some(d) = docs_dir()
             {
                 open_folder(&d);
+            }
+            if ui
+                .button("Open log folder")
+                .on_hover_text("Sightline's logs, one per run (the newest 10 are kept)")
+                .clicked()
+            {
+                let dir = crate::log_file::logs_dir();
+                // Normally made at startup; made here if that failed.
+                let _ = std::fs::create_dir_all(&dir);
+                open_folder(&dir);
             }
             ui.separator();
             if ui.button("About Sightline").clicked() {
@@ -597,7 +609,10 @@ fn render_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
         m.rec.export.write(crate::record::ExportCampath);
     }
     ui.separator();
-    let last = last_render_dir(&m.rec.rec.stage());
+    // A look test's folder is temporary, not a render's.
+    let last = (!m.rec.rec.test)
+        .then(|| last_render_dir(&m.rec.rec.stage()))
+        .flatten();
     if ui
         .add_enabled(last.is_some(), egui::Button::new("Open last render folder"))
         .clicked()
@@ -641,9 +656,11 @@ pub fn status_bar(
     tl: Option<&Timeline>,
     playback: &Playback,
     import: &MapImport,
-    stage: &RenderStage,
+    (stage, test): (&RenderStage, bool),
     memory: Option<u64>,
 ) {
+    // A look test says so before each step.
+    let what = if test { "Testing look… · " } else { "" };
     ui.horizontal(|ui| {
         if let Some(tl) = tl {
             ui.separator();
@@ -660,12 +677,16 @@ pub fn status_bar(
             RenderStage::Preparing => {
                 ui.separator();
                 ui.spinner();
-                ui.label("Preparing render");
+                ui.label(if test {
+                    "Testing look…"
+                } else {
+                    "Preparing render"
+                });
             }
             RenderStage::Launching { .. } => {
                 ui.separator();
                 ui.spinner();
-                ui.label("Starting CS2");
+                ui.label(format!("{what}Starting CS2"));
             }
             RenderStage::Recording {
                 shots,
@@ -677,7 +698,7 @@ pub fn status_bar(
                 ui.spinner();
                 let left = left.map_or(String::new(), |l| format!(" · {}", crate::ui::fmt_left(l)));
                 ui.label(format!(
-                    "Recording in CS2 · shot {} of {shots}{left}",
+                    "{what}Recording in CS2 · shot {} of {shots}{left}",
                     (finished + 1).min(*shots)
                 ));
             }
@@ -687,8 +708,14 @@ pub fn status_bar(
                 ui.separator();
                 ui.spinner();
                 ui.label(format!(
-                    "Making {} · shot {} of {shots}",
-                    if *pngs { "PNGs" } else { "video" },
+                    "{what}Making {} · shot {} of {shots}",
+                    if test {
+                        "previews"
+                    } else if *pngs {
+                        "PNGs"
+                    } else {
+                        "video"
+                    },
                     (done + 1).min(*shots)
                 ));
             }

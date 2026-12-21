@@ -53,15 +53,54 @@ enum Layout {
     Grid,
 }
 
+/// What the tiles show: the selected shot (index, player's SteamID) and
+/// the active path. A tile's picture belongs to one subject; the tick only
+/// moves it.
+type SubjectKey = (usize, u64, usize);
+
 #[derive(Resource, Default)]
 pub struct Angles {
     layout: Layout,
     wanted: [bool; COUNT],
+    /// Tiles `sync` posed last (wanted, with a subject).
+    checked: [bool; COUNT],
+    /// Tiles whose camera had a pose last `sync`, so rendered this frame.
     ready: [bool; COUNT],
+    /// The subject each tile last rendered for. Its picture is at most a
+    /// frame behind the playhead, which may move during the egui pass.
+    drawn: [Option<SubjectKey>; COUNT],
     textures: Vec<egui::TextureId>,
     pub(crate) eyes: Option<u16>,
-    frame: Option<(usize, u64, Tick, usize)>,
+    /// The subject `sync` posed the tiles for.
+    subject: Option<SubjectKey>,
+    /// Each tile's camera at the last `sync` (for the guides' level line).
+    poses: [Option<sightline_core::CamPose>; COUNT],
     size: UVec2,
+}
+
+/// What a tile shows this frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TileState {
+    Picture,
+    /// Posed for this subject and nothing to show (dead, no path here).
+    Empty,
+    Loading,
+}
+
+impl Angles {
+    fn tile_state(&self, n: usize, now: SubjectKey) -> TileState {
+        if self.subject == Some(now) && self.checked[n] {
+            if self.ready[n] {
+                TileState::Picture
+            } else {
+                TileState::Empty
+            }
+        } else if self.drawn[n] == Some(now) {
+            TileState::Picture
+        } else {
+            TileState::Loading
+        }
+    }
 }
 
 fn spawn(
@@ -115,10 +154,13 @@ struct Source<'w> {
     demo: Option<Res<'w, DemoTimeline>>,
     view: Res<'w, PathView>,
     playback: Res<'w, Playback>,
+    /// Captured bodies: a follow tile stays on the body after the death.
+    bodies: Option<Res<'w, crate::bodies::DemoBodies>>,
 }
 
 fn sync(
     src: Source,
+    mut aims: ResMut<crate::follow_aim::FollowAims>,
     mut angles: ResMut<Angles>,
     mut images: ResMut<Assets<Image>>,
     mut cameras: Query<(
@@ -130,7 +172,9 @@ fn sync(
     )>,
 ) {
     angles.ready.fill(false);
-    angles.frame = None;
+    angles.checked.fill(false);
+    angles.poses = [None; COUNT];
+    angles.subject = None;
     angles.eyes = None;
     let subject = src.sel.shot.and_then(|i| {
         let tl = &src.demo.as_ref()?.0;
@@ -146,10 +190,16 @@ fn sync(
     });
     let size = tile_size(angles.layout == Layout::Grid, src.view.frame_aspect());
     let tick = src.playback.tick;
+    let resized = angles.size != size && angles.wanted.iter().any(|v| *v);
+    if resized {
+        // Blank targets: no picture to keep showing.
+        angles.drawn = [None; COUNT];
+    }
+    let key = subject.map(|(i, _, _, assigned, _)| (i, assigned.player, src.sel.path));
+    let held = src.bodies.as_ref().map(|b| b.lock());
     for (tile, target, mut camera, mut transform, mut projection) in &mut cameras {
         let n = tile.0;
-        if angles.size != size
-            && angles.wanted.iter().any(|v| *v)
+        if resized
             && let RenderTarget::Image(image) = target
             && let Some(mut asset) = images.get_mut(&image.handle)
         {
@@ -158,8 +208,9 @@ fn sync(
         let pose =
             subject
                 .filter(|_| angles.wanted[n])
-                .and_then(|(i, tl, player, assigned, shown)| {
-                    angles.frame = Some((i, assigned.player, tick, src.sel.path));
+                .and_then(|(_, tl, player, assigned, shown)| {
+                    angles.subject = key;
+                    angles.checked[n] = true;
                     if n == PATH {
                         let path = src.doc.paths.get(src.sel.path)?;
                         let (start, end) = path.tick_range()?;
@@ -172,7 +223,8 @@ fn sync(
                         PovShot::new(String::new(), assigned.player, assigned.start, assigned.end);
                     shot.follow = framing(n, shown.follow.or(assigned.follow));
                     shot.fov = shown.fov;
-                    editor::shot_pose(tl, &shot, player, tick)
+                    let bodies = held.as_ref().map(|h| &h.bodies);
+                    editor::shot_pose_with(&mut aims, tl, bodies, &shot, player, tick)
                 });
         camera.is_active = pose.is_some();
         let Some(pose) = pose else { continue };
@@ -180,6 +232,8 @@ fn sync(
             angles.eyes = subject.map(|s| s.2);
         }
         angles.ready[n] = true;
+        angles.drawn[n] = key;
+        angles.poses[n] = Some(pose);
         let shown = shown_from_source(pose.pos, pose.rot, pose.fov);
         *transform = Transform::from_translation(shown.pos).with_rotation(shown.rot);
         if let Projection::Perspective(p) = &mut *projection {
@@ -273,6 +327,7 @@ pub(super) fn panel(
     tl: Option<&Timeline>,
     tick: Tick,
     ed: &mut Editor,
+    guides: &crate::guides::Guides,
 ) -> bool {
     ed.angles.wanted.fill(false);
     let Some((i, shot, player)) = ed.sel.shot.and_then(|i| {
@@ -293,7 +348,7 @@ pub(super) fn panel(
         .and_then(|t| t.current(&ed.sel, &ed.doc))
         .unwrap_or(shot);
     let base = shown.follow.or(shot.follow);
-    let current = a.frame == Some((i, shot.player, tick, ed.sel.path));
+    let now = (i, shot.player, ed.sel.path);
     let layout = a.layout;
     let grid = layout == Layout::Grid;
     let mut area = *rest;
@@ -346,7 +401,9 @@ pub(super) fn panel(
                     bounds.height()
                 };
                 let origin = ui.cursor().min;
-                for (n, wanted) in a.wanted.iter_mut().enumerate() {
+                // `a` is borrowed by the tile's state as well as `wanted`.
+                #[allow(clippy::needless_range_loop)]
+                for n in 0..COUNT {
                     let offset = if grid {
                         vec2((n % 3) as f32 * w, (n / 3) as f32 * h)
                     } else {
@@ -356,8 +413,9 @@ pub(super) fn panel(
                     if !ui.is_rect_visible(tile) {
                         continue;
                     }
-                    *wanted = true;
-                    let ready = current && a.ready[n];
+                    a.wanted[n] = true;
+                    let state = a.tile_state(n, now);
+                    let ready = state == TileState::Picture;
                     let (label, active) = match n {
                         PATH => (
                             ed.doc
@@ -385,14 +443,18 @@ pub(super) fn panel(
                     p.rect_filled(tile, 3, theme::egui_rgb(theme::S0));
                     let frame = Rect::from_min_max(tile.min, tile.max - vec2(0., 19.));
                     if ready {
+                        let shown = picture(frame, aspect);
                         p.image(
                             a.textures[n],
-                            picture(frame, aspect),
+                            shown,
                             Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
                             egui::Color32::WHITE,
                         );
+                        if guides.shown(true) {
+                            crate::guides::paint(&p, shown, guides, a.poses[n], true);
+                        }
                     } else {
-                        let reason = if !current {
+                        let reason = if state == TileState::Loading {
                             "Loading…"
                         } else if n == PATH {
                             "No path here"
@@ -488,6 +550,32 @@ mod tests {
         assert!(!follow.intersects(&RenderLayers::layer(EDIT_LAYER)));
         assert!(layers([Some(5), Some(6), None], Some(6), false).intersects(&body));
     }
+    #[test]
+    fn a_tile_keeps_its_picture_while_the_playhead_moves() {
+        let now = (2, 76, 0);
+        let mut a = Angles::default();
+        // Never rendered: loading.
+        assert_eq!(a.tile_state(0, now), TileState::Loading);
+        // Posed and rendered for this subject last update.
+        a.subject = Some(now);
+        a.checked[0] = true;
+        a.ready[0] = true;
+        a.drawn[0] = Some(now);
+        assert_eq!(a.tile_state(0, now), TileState::Picture);
+        // The egui pass moved the tick (scrubbing): sync hasn't run for it
+        // yet, but the picture stays; no "Loading…".
+        a.checked[0] = false;
+        a.ready[0] = false;
+        a.subject = None;
+        assert_eq!(a.tile_state(0, now), TileState::Picture);
+        // Posed for this subject with nothing to show: dead, no path.
+        a.subject = Some(now);
+        a.checked[0] = true;
+        assert_eq!(a.tile_state(0, now), TileState::Empty);
+        // Another shot selected: its tiles load once.
+        assert_eq!(a.tile_state(0, (3, 76, 0)), TileState::Loading);
+    }
+
     #[test]
     fn same_framings_and_bounded_targets_in_both_layouts() {
         for (n, (_, _, f)) in FRAMINGS.iter().enumerate() {

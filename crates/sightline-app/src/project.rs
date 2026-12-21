@@ -1,11 +1,11 @@
 //! Project files (`.sightline`) and the edit history.
 //!
 //! A project is Sightline's own file, written as RON. HLAE never reads it;
-//! Phase 3 exports campaths for HLAE separately. Version 4 looks like this:
+//! Phase 3 exports campaths for HLAE separately. Version 5 looks like this:
 //!
 //! ```ron
 //! (
-//!     version: 4,
+//!     version: 5,
 //!     demo: Some("D:/demos/match.dem"),
 //!     map: Some("D:/sightline-maps/de_inferno.glb"),
 //!     paths: [
@@ -19,10 +19,12 @@
 //!             rotation_interp: SCubic,
 //!             fov_interp: Cubic,
 //!             hold: false,
+//!             id: 1,
 //!         ),
 //!     ],
 //!     shots: [
 //!         (
+//!             id: 1,
 //!             name: "POV 1",
 //!             player: 76561197960287930,
 //!             start: 12000.0,
@@ -37,7 +39,12 @@
 //!             start: 13000.0,
 //!             end: 13320.0,
 //!             follow: Some((back: 45.0, right: 22.0, up: 4.0, smoothing: 0.1)),
+//!             id: 2,
 //!         ),
+//!     ],
+//!     list: [
+//!         Shot(2),
+//!         Folder((id: 1, name: "Opening", items: [Path(1), Shot(1)])),
 //!     ],
 //!     render: (
 //!         fps: 60.0,
@@ -54,6 +61,7 @@
 //!         path: 0,
 //!         key: None,
 //!         shot: None,
+//!         collapsed: [],
 //!     )),
 //! )
 //! ```
@@ -85,6 +93,22 @@
 //!   shots, so a version 4 file without follow shots differs from version 3
 //!   only in the number; the bump keeps an older build from opening a follow
 //!   shot as a POV shot (serde would drop the field it doesn't know).
+//! - Version 5 (0.1.7, 2026-12-21) adds the shot list: an `id` on each path
+//!   and shot (unique within paths, and within shots; 0 = not given one,
+//!   and not written) and `list` ([`ListRow`]), the user's order with
+//!   folders, one level deep. It replaces sorting by start tick in the shot
+//!   list, the timeline, the Render queue and the batch's recording order.
+//!   A file before version 5 has neither: it opens with
+//!   ids given in file order and the list in start-tick order, as those
+//!   versions showed it ([`Document::from_project`]). [`Document::tidy`]
+//!   keeps the list whole. `view.collapsed` lists the collapsed folders.
+//!   `names` (`sightline_core::names::PlayerNames`) is the project's own
+//!   name for players, SteamID64 to name, sanitised on load and written
+//!   only when there are any (research §22.13). A follow camera's `body`
+//!   ([`sightline_core::BodyMount`], "Stay on the body after death",
+//!   research §30) is new in 0.1.7 too: written only when set, so a file
+//!   without such a shot differs only in the number; the bump keeps 0.1.6
+//!   from opening one as a shot that ends at the death.
 //!
 //! Undo/redo is snapshot based: [`History`] keeps whole copies of the camera
 //! paths and POV shots (render settings are not undone; they are a handful of fields). They are small (a few hundred keys at most), so copying is cheaper
@@ -95,6 +119,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
+use sightline_core::names::PlayerNames;
 use sightline_core::visuals::Visuals;
 use sightline_core::{CameraPath, PovShot};
 use sightline_hlae::render::RenderSettings;
@@ -103,7 +128,7 @@ use sightline_hlae::render::RenderSettings;
 pub const EXTENSION: &str = "sightline";
 /// The project format this build writes. Older versions are read; newer ones
 /// are refused.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 /// Undo steps kept.
 pub const HISTORY_LIMIT: usize = 200;
 
@@ -122,6 +147,14 @@ pub struct ProjectFile {
     pub shots: Vec<PovShot>,
     #[serde(default)]
     pub render: RenderSettings,
+    /// Version 5: the shot list (order and folders, by id). Missing in
+    /// older files, which get start-tick order.
+    #[serde(default)]
+    pub list: Vec<ListRow>,
+    /// Version 5: custom player names, SteamID64 to name (personal data,
+    /// like the shots). Sanitised on load.
+    #[serde(default, skip_serializing_if = "PlayerNames::is_empty")]
+    pub names: PlayerNames,
     /// Version 2: the view when the project was saved.
     #[serde(default)]
     pub view: Option<ViewState>,
@@ -142,6 +175,8 @@ pub struct ViewState {
     pub key: Option<usize>,
     /// Version 3: selected POV shot.
     pub shot: Option<usize>,
+    /// Version 5: the shot list's collapsed folders, by id.
+    pub collapsed: Vec<u32>,
 }
 
 /// The free camera's pose and settings: Source units and degrees.
@@ -168,6 +203,8 @@ impl ProjectFile {
             paths,
             shots: Vec::new(),
             render: RenderSettings::default(),
+            list: Vec::new(),
+            names: PlayerNames::default(),
             view: None,
         }
     }
@@ -197,6 +234,7 @@ impl ProjectFile {
         for shot in &mut p.shots {
             shot.normalize();
         }
+        p.names = p.names.sanitized();
         p.version = FORMAT_VERSION;
         Ok(p)
     }
@@ -272,6 +310,7 @@ impl ProjectFile {
                     && [m.fov, s.sky_brightness]
                         .iter()
                         .chain(&[s.grade.brightness, s.grade.contrast, s.grade.saturation])
+                        .chain(&[s.dof.focus, s.dof.blur])
                         .all(|x| x.is_finite())
             })
         }
@@ -344,12 +383,34 @@ impl ProjectFile {
     /// Write the project: to a temporary file first, then renamed over the
     /// target, so a failed write never leaves half a project behind.
     pub fn write(&self, file: &Path) -> Result<()> {
+        refuse_newer(file)?;
         let text = self.to_ron()?;
         let tmp = file.with_extension(format!("{EXTENSION}.tmp"));
         std::fs::write(&tmp, text).with_context(|| format!("writing {}", tmp.display()))?;
         std::fs::rename(&tmp, file).with_context(|| format!("writing {}", file.display()))?;
         Ok(())
     }
+}
+
+/// Refuse to write over a project a newer Sightline wrote (Save as onto
+/// it, or Save after a newer build replaced the file): this build would
+/// drop what it doesn't know. A file that isn't a readable project is left
+/// to the caller's choice, as before.
+fn refuse_newer(file: &Path) -> Result<()> {
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return Ok(());
+    };
+    if let Ok(v) = ron::from_str::<VersionOnly>(&text)
+        && v.version > FORMAT_VERSION
+    {
+        bail!(
+            "{} was saved by a newer Sightline (project format {}); this build would lose \
+             what it doesn't know, so it won't overwrite it. Save under another name",
+            file.display(),
+            v.version
+        );
+    }
+    Ok(())
 }
 
 /// `path` with the `.sightline` extension added when it has none.
@@ -368,6 +429,588 @@ pub struct Document {
     pub paths: Vec<CameraPath>,
     pub shots: Vec<PovShot>,
     pub render: RenderSettings,
+    /// Version 5: the shot list's order and folders, by id. Kept whole by
+    /// [`Document::tidy`]; read through [`Document::ordered`] and
+    /// [`Document::rows`], which tolerate an untidy list for the frame
+    /// before it is tidied.
+    pub list: Vec<ListRow>,
+    /// Version 5: custom player names (`sightline_core::names`), shown
+    /// through `hud_preview::shown_name` and used in recordings.
+    pub names: PlayerNames,
+}
+
+/// A camera path or a POV shot by its index in the document. Indices
+/// change when items are added or deleted; [`ListItem`] ids don't.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Item {
+    Path(usize),
+    Shot(usize),
+}
+
+/// A camera path or a POV shot by its stable id (project version 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ListItem {
+    Path(u32),
+    Shot(u32),
+}
+
+/// One top-level row of the shot list (project version 5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ListRow {
+    Path(u32),
+    Shot(u32),
+    Folder(Folder),
+}
+
+impl ListRow {
+    fn item(&self) -> Option<ListItem> {
+        match *self {
+            Self::Path(id) => Some(ListItem::Path(id)),
+            Self::Shot(id) => Some(ListItem::Shot(id)),
+            Self::Folder(_) => None,
+        }
+    }
+}
+
+impl From<ListItem> for ListRow {
+    fn from(i: ListItem) -> Self {
+        match i {
+            ListItem::Path(id) => Self::Path(id),
+            ListItem::Shot(id) => Self::Shot(id),
+        }
+    }
+}
+
+/// A folder in the shot list: a name and the items in it, in order. One
+/// level only; deleting a folder keeps its items.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Folder {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub items: Vec<ListItem>,
+}
+
+/// A shot-list row as drawn: a folder header, or an item (inside a folder
+/// or not). See [`Document::rows`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Folder { id: u32, len: usize },
+    Item { item: Item, folder: Option<u32> },
+}
+
+/// Where a moved item lands: `index` within the top level (`folder`
+/// `None`) or within a folder's items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Slot {
+    pub folder: Option<u32>,
+    pub index: usize,
+}
+
+impl Document {
+    /// A document from a project file, its list tidied (a file before
+    /// version 5 gets its items in start-tick order).
+    pub fn from_project(p: &ProjectFile) -> Self {
+        let mut doc = Self {
+            paths: p.paths.clone(),
+            shots: p.shots.clone(),
+            render: p.render.clone(),
+            list: p.list.clone(),
+            names: p.names.clone(),
+        };
+        doc.tidy(None);
+        doc
+    }
+
+    pub fn id_of(&self, item: Item) -> Option<ListItem> {
+        match item {
+            Item::Path(i) => self.paths.get(i).map(|p| ListItem::Path(p.id)),
+            Item::Shot(i) => self.shots.get(i).map(|s| ListItem::Shot(s.id)),
+        }
+    }
+
+    /// The item with this id (the first, if an untidy list has two).
+    pub fn find(&self, id: ListItem) -> Option<Item> {
+        match id {
+            ListItem::Path(id) => self.paths.iter().position(|p| p.id == id).map(Item::Path),
+            ListItem::Shot(id) => self.shots.iter().position(|s| s.id == id).map(Item::Shot),
+        }
+    }
+
+    /// First and last tick: a path's keys or a shot's ends. A path without
+    /// keys has none.
+    pub fn range(&self, item: Item) -> Option<(sightline_core::Tick, sightline_core::Tick)> {
+        match item {
+            Item::Path(i) => self.paths.get(i)?.tick_range(),
+            Item::Shot(i) => self.shots.get(i).map(|s| (s.start, s.end)),
+        }
+    }
+
+    /// The shot list as drawn: folders and items in list order. Items the
+    /// list doesn't name yet (added this frame) come last.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut used_paths = vec![false; self.paths.len()];
+        let mut used_shots = vec![false; self.shots.len()];
+        let mut take = |id: ListItem| -> Option<Item> {
+            let (used, i) = match id {
+                ListItem::Path(id) => (
+                    &mut used_paths,
+                    self.paths.iter().position(|p| p.id == id).map(Item::Path),
+                ),
+                ListItem::Shot(id) => (
+                    &mut used_shots,
+                    self.shots.iter().position(|s| s.id == id).map(Item::Shot),
+                ),
+            };
+            let item = i?;
+            let (Item::Path(n) | Item::Shot(n)) = item;
+            (!std::mem::replace(&mut used[n], true)).then_some(item)
+        };
+        let mut rows = Vec::new();
+        for row in &self.list {
+            match row {
+                ListRow::Folder(f) => {
+                    let at = rows.len();
+                    rows.push(Row::Folder { id: f.id, len: 0 });
+                    for &id in &f.items {
+                        if let Some(item) = take(id) {
+                            rows.push(Row::Item {
+                                item,
+                                folder: Some(f.id),
+                            });
+                        }
+                    }
+                    let len = rows.len() - at - 1;
+                    rows[at] = Row::Folder { id: f.id, len };
+                }
+                _ => {
+                    if let Some(item) = row.item().and_then(&mut take) {
+                        rows.push(Row::Item { item, folder: None });
+                    }
+                }
+            }
+        }
+        let rest = (0..self.paths.len())
+            .filter(|&i| !used_paths[i])
+            .map(Item::Path)
+            .chain(
+                (0..self.shots.len())
+                    .filter(|&i| !used_shots[i])
+                    .map(Item::Shot),
+            );
+        rows.extend(rest.map(|item| Row::Item { item, folder: None }));
+        rows
+    }
+
+    /// Every path and shot once, in list order (folders flattened, open or
+    /// not).
+    pub fn ordered(&self) -> Vec<Item> {
+        self.rows()
+            .into_iter()
+            .filter_map(|r| match r {
+                Row::Item { item, .. } => Some(item),
+                Row::Folder { .. } => None,
+            })
+            .collect()
+    }
+
+    pub fn folder(&self, id: u32) -> Option<&Folder> {
+        self.list.iter().find_map(|r| match r {
+            ListRow::Folder(f) if f.id == id => Some(f),
+            _ => None,
+        })
+    }
+
+    fn folder_mut(&mut self, id: u32) -> Option<&mut Folder> {
+        self.list.iter_mut().find_map(|r| match r {
+            ListRow::Folder(f) if f.id == id => Some(f),
+            _ => None,
+        })
+    }
+
+    /// Make the list whole: every path and shot gets a unique non-zero id
+    /// and appears exactly once; ids nothing has any more are dropped
+    /// (folders stay, even empty). Items the list doesn't name go right
+    /// after `anchor` (the item selected before they were added), else at
+    /// the end; an empty list is filled in start-tick order (files before
+    /// version 5). Returns whether anything changed.
+    pub fn tidy(&mut self, anchor: Option<ListItem>) -> bool {
+        let before = (self.list.clone(), self.ids());
+        fn fresh(ids: &mut [u32]) {
+            let mut next = ids.iter().copied().max().unwrap_or(0);
+            let mut seen = std::collections::HashSet::new();
+            for id in ids {
+                if *id == 0 || !seen.insert(*id) {
+                    next += 1;
+                    *id = next;
+                    seen.insert(next);
+                }
+            }
+        }
+        let mut ids: Vec<u32> = self.paths.iter().map(|p| p.id).collect();
+        fresh(&mut ids);
+        for (p, id) in self.paths.iter_mut().zip(ids) {
+            p.id = id;
+        }
+        let mut ids: Vec<u32> = self.shots.iter().map(|s| s.id).collect();
+        fresh(&mut ids);
+        for (s, id) in self.shots.iter_mut().zip(ids) {
+            s.id = id;
+        }
+        let mut folder_ids: Vec<u32> = self
+            .list
+            .iter()
+            .filter_map(|r| match r {
+                ListRow::Folder(f) => Some(f.id),
+                _ => None,
+            })
+            .collect();
+        fresh(&mut folder_ids);
+        let mut folder_ids = folder_ids.into_iter();
+        for r in &mut self.list {
+            if let ListRow::Folder(f) = r {
+                f.id = folder_ids.next().expect("one id per folder");
+            }
+        }
+
+        let paths: std::collections::HashSet<u32> = self.paths.iter().map(|p| p.id).collect();
+        let shots: std::collections::HashSet<u32> = self.shots.iter().map(|s| s.id).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut keep = |id: &ListItem| {
+            let exists = match id {
+                ListItem::Path(n) => paths.contains(n),
+                ListItem::Shot(n) => shots.contains(n),
+            };
+            exists && seen.insert(*id)
+        };
+        self.list.retain_mut(|r| match r {
+            ListRow::Folder(f) => {
+                f.items.retain(&mut keep);
+                true
+            }
+            _ => r.item().is_some_and(|id| keep(&id)),
+        });
+
+        let missing: Vec<ListItem> = self
+            .paths
+            .iter()
+            .map(|p| ListItem::Path(p.id))
+            .chain(self.shots.iter().map(|s| ListItem::Shot(s.id)))
+            .filter(|id| !seen.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            if self.list.is_empty() {
+                self.list = self
+                    .by_time(missing)
+                    .into_iter()
+                    .map(ListRow::from)
+                    .collect();
+            } else {
+                let mut at = anchor.and_then(|a| self.slot_of(a)).map(|mut s| {
+                    s.index += 1;
+                    s
+                });
+                for id in missing {
+                    match at {
+                        Some(ref mut s) => {
+                            self.insert_at(*s, id);
+                            s.index += 1;
+                        }
+                        None => self.list.push(id.into()),
+                    }
+                }
+            }
+        }
+        (self.list.clone(), self.ids()) != before
+    }
+
+    fn ids(&self) -> (Vec<u32>, Vec<u32>) {
+        (
+            self.paths.iter().map(|p| p.id).collect(),
+            self.shots.iter().map(|s| s.id).collect(),
+        )
+    }
+
+    /// `ids` sorted by start tick. Ties keep their order; paths without
+    /// keys go last.
+    fn by_time(&self, mut ids: Vec<ListItem>) -> Vec<ListItem> {
+        ids.sort_by_key(|&id| {
+            self.find(id)
+                .and_then(|i| self.range(i))
+                .map_or(i64::MAX, |(t, _)| i64::from(t.round()))
+        });
+        ids
+    }
+
+    /// Where an item sits in the list.
+    pub fn slot_of(&self, id: ListItem) -> Option<Slot> {
+        for (index, r) in self.list.iter().enumerate() {
+            match r {
+                ListRow::Folder(f) => {
+                    if let Some(index) = f.items.iter().position(|&i| i == id) {
+                        return Some(Slot {
+                            folder: Some(f.id),
+                            index,
+                        });
+                    }
+                }
+                _ if r.item() == Some(id) => {
+                    return Some(Slot {
+                        folder: None,
+                        index,
+                    });
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    fn insert_at(&mut self, slot: Slot, id: ListItem) {
+        match slot.folder.and_then(|f| self.folder_mut(f)) {
+            Some(f) => f.items.insert(slot.index.min(f.items.len()), id),
+            None => {
+                let i = slot.index.min(self.list.len());
+                self.list.insert(i, id.into());
+            }
+        }
+    }
+
+    fn remove(&mut self, id: ListItem) -> Option<Slot> {
+        let slot = self.slot_of(id)?;
+        match slot.folder.and_then(|f| self.folder_mut(f)) {
+            Some(f) => {
+                f.items.remove(slot.index);
+            }
+            None => {
+                self.list.remove(slot.index);
+            }
+        }
+        Some(slot)
+    }
+
+    /// Give `new` (just added, perhaps a copy sharing its source's id) a
+    /// fresh id and put it right after `after` in the list.
+    pub fn place_after(&mut self, new: Item, after: Item) {
+        let Some(anchor) = self.id_of(after) else {
+            return;
+        };
+        match new {
+            Item::Path(i) => {
+                let next = self.paths.iter().map(|p| p.id).max().unwrap_or(0) + 1;
+                if let Some(p) = self.paths.get_mut(i) {
+                    p.id = next;
+                }
+            }
+            Item::Shot(i) => {
+                let next = self.shots.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                if let Some(s) = self.shots.get_mut(i) {
+                    s.id = next;
+                }
+            }
+        }
+        self.tidy(Some(anchor));
+    }
+
+    /// Move an item to `to` (a slot in the list as it is before the move).
+    /// Returns whether the list changed.
+    pub fn move_item(&mut self, item: Item, mut to: Slot) -> bool {
+        let Some(id) = self.id_of(item) else {
+            return false;
+        };
+        if to.folder.is_some_and(|f| self.folder(f).is_none()) {
+            return false;
+        }
+        let before = self.list.clone();
+        let Some(from) = self.remove(id) else {
+            return false;
+        };
+        if from.folder == to.folder && from.index < to.index {
+            to.index -= 1;
+        }
+        self.insert_at(to, id);
+        self.list != before
+    }
+
+    /// Move an item one row up (`-1`) or down (`1`) among its neighbours.
+    /// At a folder's edge it leaves the folder; at the top level it steps
+    /// over a folder as one row. Returns whether it moved.
+    pub fn move_step(&mut self, item: Item, down: bool) -> bool {
+        let Some(slot) = self.id_of(item).and_then(|id| self.slot_of(id)) else {
+            return false;
+        };
+        let to = match slot.folder {
+            Some(f) => {
+                let len = self.folder(f).map_or(0, |f| f.items.len());
+                let at = self
+                    .list
+                    .iter()
+                    .position(|r| matches!(r, ListRow::Folder(x) if x.id == f))
+                    .unwrap_or(0);
+                if !down && slot.index == 0 {
+                    Slot {
+                        folder: None,
+                        index: at,
+                    }
+                } else if down && slot.index + 1 == len {
+                    Slot {
+                        folder: None,
+                        index: at + 1,
+                    }
+                } else {
+                    Slot {
+                        folder: Some(f),
+                        index: if down { slot.index + 2 } else { slot.index - 1 },
+                    }
+                }
+            }
+            None => {
+                if (!down && slot.index == 0) || (down && slot.index + 1 >= self.list.len()) {
+                    return false;
+                }
+                Slot {
+                    folder: None,
+                    index: if down { slot.index + 2 } else { slot.index - 1 },
+                }
+            }
+        };
+        self.move_item(item, to)
+    }
+
+    /// "Folder 1", "Folder 2", …: the first name no folder has.
+    pub fn folder_name(&self) -> String {
+        (1..)
+            .map(|n| format!("Folder {n}"))
+            .find(|n| {
+                !self
+                    .list
+                    .iter()
+                    .any(|r| matches!(r, ListRow::Folder(f) if f.name == *n))
+            })
+            .expect("unbounded")
+    }
+
+    /// Add an empty folder at the top level, right after the row holding
+    /// `after` (the folder it is in, if it is in one), else at the end.
+    /// Returns its id.
+    pub fn new_folder(&mut self, after: Option<Item>) -> u32 {
+        self.tidy(None);
+        let id = self
+            .list
+            .iter()
+            .filter_map(|r| match r {
+                ListRow::Folder(f) => Some(f.id),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let at = after
+            .and_then(|i| self.id_of(i))
+            .and_then(|i| self.slot_of(i))
+            .map(|s| match s.folder {
+                Some(f) => self.top_index(f) + 1,
+                None => s.index + 1,
+            })
+            .unwrap_or(self.list.len());
+        let name = self.folder_name();
+        self.list.insert(
+            at.min(self.list.len()),
+            ListRow::Folder(Folder {
+                id,
+                name,
+                items: Vec::new(),
+            }),
+        );
+        id
+    }
+
+    /// A folder's top-level index (the list's length if there is none).
+    fn top_index(&self, folder: u32) -> usize {
+        self.list
+            .iter()
+            .position(|r| matches!(r, ListRow::Folder(f) if f.id == folder))
+            .unwrap_or(self.list.len())
+    }
+
+    /// Rename a folder (trimmed; an empty name is refused). Returns whether
+    /// it changed.
+    pub fn rename_folder(&mut self, id: u32, name: &str) -> bool {
+        let name = name.trim();
+        match self.folder_mut(id) {
+            Some(f) if !name.is_empty() && f.name != name => {
+                f.name = name.to_owned();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Delete a folder, keeping its items where it was. Returns whether it
+    /// existed.
+    pub fn delete_folder(&mut self, id: u32) -> bool {
+        let at = self.top_index(id);
+        let Some(ListRow::Folder(f)) = (at < self.list.len()).then(|| self.list.remove(at)) else {
+            return false;
+        };
+        for (n, item) in f.items.into_iter().enumerate() {
+            self.list.insert(at + n, item.into());
+        }
+        true
+    }
+
+    /// Move a folder to `index` in the top level (as it is before the
+    /// move). Returns whether the list changed.
+    pub fn move_folder(&mut self, id: u32, mut index: usize) -> bool {
+        let from = self.top_index(id);
+        if from >= self.list.len() {
+            return false;
+        }
+        let before = self.list.clone();
+        let row = self.list.remove(from);
+        if from < index {
+            index -= 1;
+        }
+        self.list.insert(index.min(self.list.len()), row);
+        self.list != before
+    }
+
+    /// The items in a folder, as indices.
+    pub fn folder_items(&self, id: u32) -> Vec<Item> {
+        self.folder(id)
+            .map(|f| f.items.iter().filter_map(|&i| self.find(i)).collect())
+            .unwrap_or_default()
+    }
+
+    /// Put the list in start-tick order once: the top level by each row's
+    /// first tick (a folder by its earliest item), each folder's items by
+    /// theirs. Paths without keys go last. Returns whether it changed.
+    pub fn sort_by_time(&mut self) -> bool {
+        self.tidy(None);
+        let before = self.list.clone();
+        let start = |doc: &Self, id: ListItem| {
+            doc.find(id)
+                .and_then(|i| doc.range(i))
+                .map_or(i64::MAX, |(t, _)| i64::from(t.round()))
+        };
+        let mut list = std::mem::take(&mut self.list);
+        for r in &mut list {
+            if let ListRow::Folder(f) = r {
+                f.items.sort_by_key(|&id| start(self, id));
+            }
+        }
+        list.sort_by_key(|r| match r {
+            ListRow::Folder(f) => f
+                .items
+                .iter()
+                .map(|&id| start(self, id))
+                .min()
+                .unwrap_or(i64::MAX),
+            _ => r.item().map_or(i64::MAX, |id| start(self, id)),
+        });
+        self.list = list;
+        self.list != before
+    }
 }
 
 /// The part of a [`Document`] that undo and redo step through.
@@ -375,6 +1018,8 @@ pub struct Document {
 struct Edits {
     paths: Vec<CameraPath>,
     shots: Vec<PovShot>,
+    list: Vec<ListRow>,
+    names: PlayerNames,
 }
 
 impl Edits {
@@ -382,16 +1027,23 @@ impl Edits {
         Self {
             paths: doc.paths.clone(),
             shots: doc.shots.clone(),
+            list: doc.list.clone(),
+            names: doc.names.clone(),
         }
     }
 
     fn matches(&self, doc: &Document) -> bool {
-        self.paths == doc.paths && self.shots == doc.shots
+        self.paths == doc.paths
+            && self.shots == doc.shots
+            && self.list == doc.list
+            && self.names == doc.names
     }
 
     fn apply(&self, doc: &mut Document) {
         doc.paths.clone_from(&self.paths);
         doc.shots.clone_from(&self.shots);
+        doc.list.clone_from(&self.list);
+        doc.names.clone_from(&self.names);
     }
 }
 
@@ -471,6 +1123,7 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use sightline_core::interp::{DoubleInterp, QuatInterp};
     use sightline_core::{CameraKey, QEulerAngles, Tick};
 
@@ -520,6 +1173,7 @@ mod tests {
             path: 1,
             key: Some(0),
             shot: Some(0),
+            collapsed: vec![3],
         });
         p
     }
@@ -732,7 +1386,7 @@ mod tests {
     fn a_visual_or_render_value_that_is_not_a_number_is_refused_on_load() {
         use sightline_core::visuals::VisualSettings;
         type Spoil = fn(&mut VisualSettings, f64);
-        let spoils: [(&str, Spoil); 9] = [
+        let spoils: [(&str, Spoil); 11] = [
             ("kill feed lifetime", |s, v| s.kill_feed.lifetime = Some(v)),
             ("viewmodel x", |s, v| s.viewmodel.offset[0] = v),
             ("viewmodel y", |s, v| s.viewmodel.offset[1] = v),
@@ -742,6 +1396,8 @@ mod tests {
             ("brightness", |s, v| s.grade.brightness = v),
             ("contrast", |s, v| s.grade.contrast = v),
             ("saturation", |s, v| s.grade.saturation = v),
+            ("depth of field focus", |s, v| s.dof.focus = v),
+            ("depth of field blur", |s, v| s.dof.blur = v),
         ];
         let refused = |f: &ProjectFile, name: &str, what: &str| {
             let err = ProjectFile::from_ron(&f.to_ron().unwrap())
@@ -816,6 +1472,38 @@ mod tests {
     }
 
     #[test]
+    fn a_follow_shot_on_the_body_round_trips_in_version_5() {
+        let mut f = ProjectFile::new(None, None, Vec::new());
+        let mut shot = PovShot::new("F", 7, Tick::new(0.0), Tick::new(640.0));
+        shot.follow = Some(sightline_core::FollowCamera {
+            body: Some(sightline_core::BodyMount::Back),
+            ..Default::default()
+        });
+        f.shots.push(shot);
+        let text = f.to_ron().unwrap();
+        assert!(text.contains("version: 5"), "{text}");
+        assert!(text.contains("body: Some(Back)"), "{text}");
+        let p = ProjectFile::from_ron(&text).unwrap();
+        assert_eq!(
+            p.shots[0].follow.and_then(|c| c.body),
+            Some(sightline_core::BodyMount::Back)
+        );
+        assert_eq!(p.shots, f.shots);
+        // Not staying on the body: no field written, and none read back.
+        f.shots[0].follow.as_mut().unwrap().body = None;
+        let text = f.to_ron().unwrap();
+        assert!(!text.contains("body"), "{text}");
+        assert_eq!(ProjectFile::from_ron(&text).unwrap().shots, f.shots);
+        // A version 4 follow shot has no body: it ends at the death.
+        let p = ProjectFile::from_ron(
+            "(version: 4, shots: [(name: \"F\", player: 7, start: 0.0, end: 64.0, \
+             follow: Some((back: 60.0)))])",
+        )
+        .unwrap();
+        assert_eq!(p.shots[0].follow.unwrap().body, None);
+    }
+
+    #[test]
     fn version_4_files_keep_follow_shots() {
         let p = ProjectFile::from_ron(
             "(version: 4, shots: [(name: \"F\", player: 7, start: 0.0, end: 64.0, \
@@ -851,15 +1539,14 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused() {
-        let err = ProjectFile::from_ron("(version: 5, paths: \"anything\")").unwrap_err();
+        let err = ProjectFile::from_ron("(version: 6, paths: \"anything\")").unwrap_err();
         assert!(format!("{err:#}").contains("newer"), "{err:#}");
         assert!(ProjectFile::from_ron("(demo: None)").is_err());
     }
 
     #[test]
     fn read_resolves_relative_paths_and_write_replaces() {
-        let dir = std::env::temp_dir().join(format!("sightline-project-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("project");
         let file = dir.join("shot.sightline");
         let p = sample();
         p.write(&file).unwrap();
@@ -871,6 +1558,13 @@ mod tests {
         assert_eq!(back.shots, p.shots);
         assert_eq!(back.render, p.render);
         assert!(!dir.join("shot.sightline.tmp").exists());
+        // A newer Sightline's file is never written over.
+        let newer = dir.join("newer.sightline");
+        let text = format!("(version: {}, paths: [])", FORMAT_VERSION + 1);
+        std::fs::write(&newer, &text).unwrap();
+        let err = p.write(&newer).unwrap_err();
+        assert!(err.to_string().contains("newer Sightline"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&newer).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -959,5 +1653,269 @@ mod tests {
         }
         assert_eq!(steps, HISTORY_LIMIT);
         assert_eq!(doc, doc_with(&[49.0]));
+    }
+
+    /// Paths keyed at `paths` (None = no keys) and shots starting at
+    /// `shots`, tidied: a file before version 5.
+    fn listed(paths: &[Option<i32>], shots: &[i32]) -> Document {
+        let mut doc = Document::default();
+        for (n, t) in paths.iter().enumerate() {
+            let mut p = CameraPath::new(format!("P{n}"));
+            if let Some(t) = t {
+                p.insert(key(*t, 0.0));
+            }
+            doc.paths.push(p);
+        }
+        for (n, &t) in shots.iter().enumerate() {
+            doc.shots.push(PovShot::new(
+                format!("S{n}"),
+                7,
+                Tick::from_int(t),
+                Tick::from_int(t + 64),
+            ));
+        }
+        doc.tidy(None);
+        doc
+    }
+
+    use Item::{Path as P, Shot as S};
+
+    #[test]
+    fn an_old_file_gets_start_order_and_unique_ids() {
+        let doc = listed(&[Some(300), None, Some(100)], &[200, 50]);
+        assert_eq!(doc.ordered(), [S(1), P(2), S(0), P(0), P(1)]);
+        let mut ids: Vec<u32> = doc.paths.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 3);
+        assert!(ids.iter().all(|&i| i != 0));
+        // Tidying a tidy document changes nothing.
+        let mut again = doc.clone();
+        assert!(!again.tidy(None));
+        assert_eq!(again, doc);
+    }
+
+    #[test]
+    fn version_4_opens_in_start_order_and_version_5_keeps_its_order() {
+        let mut f = ProjectFile::new(None, None, Vec::new());
+        f.version = 4;
+        for t in [500, 100] {
+            f.shots.push(PovShot::new(
+                "S",
+                7,
+                Tick::from_int(t),
+                Tick::from_int(t + 64),
+            ));
+        }
+        let text = f.to_ron().unwrap();
+        let doc = Document::from_project(&ProjectFile::from_ron(&text).unwrap());
+        assert_eq!(doc.ordered(), [S(1), S(0)]);
+        // Reverse it, save as version 5 and read it back: the order holds.
+        let mut doc = doc;
+        assert!(!doc.sort_by_time());
+        assert!(doc.move_step(S(0), false));
+        assert_eq!(doc.ordered(), [S(0), S(1)]);
+        let mut f = ProjectFile::new(None, None, doc.paths.clone());
+        f.shots = doc.shots.clone();
+        f.list = doc.list.clone();
+        let back = ProjectFile::from_ron(&f.to_ron().unwrap()).unwrap();
+        assert_eq!(back.version, 5);
+        assert_eq!(Document::from_project(&back), doc);
+        // A newer file is refused, never half-read.
+        let err = ProjectFile::from_ron("(version: 6)").unwrap_err();
+        assert!(err.to_string().contains("newer"), "{err}");
+    }
+
+    #[test]
+    fn new_items_go_after_the_anchor_or_at_the_end() {
+        let mut doc = listed(&[Some(100), Some(200)], &[300]);
+        assert_eq!(doc.ordered(), [P(0), P(1), S(0)]);
+        // A new shot with P(0) selected lands right after it.
+        doc.shots
+            .push(PovShot::new("new", 7, Tick::from_int(5), Tick::from_int(9)));
+        let anchor = doc.id_of(P(0));
+        assert!(doc.tidy(anchor));
+        assert_eq!(doc.ordered(), [P(0), S(1), P(1), S(0)]);
+        // With nothing selected it goes last.
+        doc.paths.push(CameraPath::new("late"));
+        assert!(doc.tidy(None));
+        assert_eq!(doc.ordered().last(), Some(&P(2)));
+        // A deleted item leaves the list; the rest keep their order.
+        doc.paths.remove(0);
+        doc.tidy(None);
+        assert_eq!(doc.ordered(), [S(1), P(0), S(0), P(1)]);
+    }
+
+    #[test]
+    fn a_copy_gets_its_own_id_right_after_its_source() {
+        let mut doc = listed(&[Some(100), Some(200)], &[]);
+        let copy = doc.paths[0].clone();
+        doc.paths.insert(1, copy);
+        doc.place_after(P(1), P(0));
+        assert_ne!(doc.paths[0].id, doc.paths[1].id);
+        assert_eq!(doc.ordered(), [P(0), P(1), P(2)]);
+    }
+
+    #[test]
+    fn moving_steps_and_drops() {
+        let mut doc = listed(&[Some(100), Some(200), Some(300)], &[]);
+        assert!(!doc.move_step(P(0), false), "already first");
+        assert!(!doc.move_step(P(2), true), "already last");
+        assert!(doc.move_step(P(0), true));
+        assert_eq!(doc.ordered(), [P(1), P(0), P(2)]);
+        // Drop P(2) before the first row, then after the last.
+        let first = doc.slot_of(doc.id_of(P(1)).unwrap()).unwrap();
+        assert!(doc.move_item(P(2), first));
+        assert_eq!(doc.ordered(), [P(2), P(1), P(0)]);
+        let end = Slot {
+            folder: None,
+            index: doc.list.len(),
+        };
+        assert!(doc.move_item(P(2), end));
+        assert_eq!(doc.ordered(), [P(1), P(0), P(2)]);
+        // Dropping in place changes nothing.
+        let here = doc.slot_of(doc.id_of(P(0)).unwrap()).unwrap();
+        assert!(!doc.move_item(P(0), here));
+        assert!(doc.sort_by_time());
+        assert_eq!(doc.ordered(), [P(0), P(1), P(2)]);
+    }
+
+    #[test]
+    fn folders_hold_items_and_deleting_one_keeps_them() {
+        let mut doc = listed(&[Some(100), Some(200), Some(300)], &[]);
+        let f = doc.new_folder(Some(P(0)));
+        assert_eq!(doc.folder(f).unwrap().name, "Folder 1");
+        // P(1) and P(2) into the folder, in that order.
+        for p in [P(1), P(2)] {
+            let end = doc.folder(f).unwrap().items.len();
+            assert!(doc.move_item(
+                p,
+                Slot {
+                    folder: Some(f),
+                    index: end
+                }
+            ));
+        }
+        assert_eq!(
+            doc.rows(),
+            [
+                Row::Item {
+                    item: P(0),
+                    folder: None
+                },
+                Row::Folder { id: f, len: 2 },
+                Row::Item {
+                    item: P(1),
+                    folder: Some(f)
+                },
+                Row::Item {
+                    item: P(2),
+                    folder: Some(f)
+                },
+            ]
+        );
+        // Moving up from a folder's first item leaves the folder.
+        assert!(doc.move_step(P(1), false));
+        assert_eq!(doc.folder_items(f), [P(2)]);
+        assert_eq!(doc.ordered(), [P(0), P(1), P(2)]);
+        // At the top level a step down goes over the folder as one row.
+        assert!(doc.move_step(P(1), true));
+        assert_eq!(doc.ordered(), [P(0), P(2), P(1)]);
+        assert!(doc.rename_folder(f, "  Intro "));
+        assert!(!doc.rename_folder(f, "   "));
+        assert_eq!(doc.folder(f).unwrap().name, "Intro");
+        assert_eq!(doc.folder_name(), "Folder 1");
+        // A deleted item leaves its folder; the folder stays, even empty.
+        doc.paths.remove(2);
+        doc.tidy(None);
+        assert!(doc.folder_items(f).is_empty());
+        assert!(doc.folder(f).is_some());
+        // Deleting the folder keeps what it held, where it was.
+        doc.move_item(
+            P(1),
+            Slot {
+                folder: Some(f),
+                index: 0,
+            },
+        );
+        assert!(doc.move_folder(f, 0));
+        assert!(doc.delete_folder(f));
+        assert_eq!(doc.ordered(), [P(1), P(0)]);
+        assert!(doc.list.iter().all(|r| !matches!(r, ListRow::Folder(_))));
+    }
+
+    #[test]
+    fn sort_by_time_sorts_folders_by_their_first_item() {
+        let mut doc = listed(&[Some(300), Some(100), Some(200)], &[]);
+        assert_eq!(doc.ordered(), [P(1), P(2), P(0)]);
+        let f = doc.new_folder(None);
+        doc.move_item(
+            P(0),
+            Slot {
+                folder: Some(f),
+                index: 0,
+            },
+        );
+        doc.move_item(
+            P(1),
+            Slot {
+                folder: Some(f),
+                index: 0,
+            },
+        );
+        doc.move_folder(f, doc.list.len());
+        // [P2, Folder[P0, P1]]: sorted, the folder (from tick 100) comes
+        // first, and inside it P1 (100) before P0 (300).
+        doc.move_item(
+            P(0),
+            Slot {
+                folder: Some(f),
+                index: 0,
+            },
+        );
+        assert!(doc.sort_by_time());
+        assert_eq!(doc.ordered(), [P(1), P(0), P(2)]);
+    }
+
+    #[test]
+    fn custom_names_are_saved_sanitised_on_load_and_undone() {
+        let mut f = ProjectFile::new(None, None, Vec::new());
+        assert!(f.names.set(76_561_197_960_287_930, "Closer"));
+        let text = f.to_ron().unwrap();
+        let back = ProjectFile::from_ron(&text).unwrap();
+        assert_eq!(back.names.get(76_561_197_960_287_930), Some("Closer"));
+        // A hand-edited name is cleaned on load; one with nothing left goes.
+        let edited = r#"(version: 5, names: {7: "a\"; quit", 8: ";;"})"#;
+        let p = ProjectFile::from_ron(edited).unwrap();
+        assert_eq!(p.names.iter().collect::<Vec<_>>(), [(7, "a quit")]);
+        // Without names nothing is written.
+        assert!(
+            !ProjectFile::new(None, None, Vec::new())
+                .to_ron()
+                .unwrap()
+                .contains("\n    names:")
+        );
+        // Renaming is an undo step like any edit.
+        let mut doc = Document::from_project(&back);
+        let mut h = History::default();
+        h.reset(&doc);
+        doc.names.reset(76_561_197_960_287_930);
+        assert!(h.commit(&doc));
+        assert!(h.undo(&mut doc));
+        assert_eq!(doc.names.get(76_561_197_960_287_930), Some("Closer"));
+    }
+
+    #[test]
+    fn a_reorder_is_one_undo_step() {
+        let mut doc = listed(&[Some(100), Some(200)], &[]);
+        let mut h = History::default();
+        h.reset(&doc);
+        let before = doc.clone();
+        doc.move_step(P(1), false);
+        assert!(h.commit(&doc));
+        assert!(h.undo(&mut doc));
+        assert_eq!(doc, before);
+        assert!(h.redo(&mut doc));
+        assert_eq!(doc.ordered(), [P(1), P(0)]);
     }
 }

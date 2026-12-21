@@ -80,7 +80,9 @@ fn open_configured_demo(cfg: Res<AppConfig>, mut open: MessageWriter<OpenDemo>) 
     }
 }
 
-fn start_loading(
+/// Starts the requested demo loading. `look_test`'s `--test-look` runs
+/// after it, so a configured demo is already `Loading` on the first frame.
+pub(crate) fn start_loading(
     mut requests: MessageReader<OpenDemo>,
     cfg: Res<AppConfig>,
     mut status: ResMut<DemoStatus>,

@@ -467,6 +467,7 @@ pub fn in_game_folder(dir: &Path, cs2_exe: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use sightline_core::path::CameraKey;
     use sightline_core::quat::QEulerAngles;
     use sightline_core::time::Tick;
@@ -641,7 +642,7 @@ mod tests {
 
     #[test]
     fn finds_a_sequence_and_counts_it() {
-        let dir = std::env::temp_dir().join(format!("sightline-seq-{}", std::process::id()));
+        let dir = TestDir::new("seq");
         let other = dir.join("other");
         fs::create_dir_all(&other).unwrap();
         assert_eq!(Sequence::find(&dir), None);
@@ -653,7 +654,10 @@ mod tests {
         fs::write(dir.join("audio.wav"), b"x").unwrap();
         fs::write(dir.join("notes.txt"), b"x").unwrap();
         let s = Sequence::find(&dir).unwrap();
-        assert_eq!((s.frames, s.ext.as_str(), s.dir), (3, "tga", dir.clone()));
+        assert_eq!(
+            (s.frames, s.ext.as_str(), s.dir),
+            (3, "tga", dir.to_path_buf())
+        );
         fs::write(dir.join("00000.png"), b"x").unwrap();
         assert_eq!(Sequence::of(&dir, "png").map(|s| s.frames), Some(1));
         assert_eq!(Sequence::of(&dir, "TGA").map(|s| s.frames), Some(3));
@@ -722,8 +726,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_junction_is_judged_by_the_folder_it_points_to() {
-        let root = std::env::temp_dir().join(format!("sightline-junction-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
+        let root = TestDir::new("junction");
         let real = root.join("real");
         fs::create_dir_all(&real).unwrap();
         let link = root.join("link");

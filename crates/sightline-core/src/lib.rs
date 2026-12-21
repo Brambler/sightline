@@ -18,6 +18,7 @@ pub mod coords;
 pub mod crosshair;
 pub mod grade;
 pub mod interp;
+pub mod names;
 pub mod path;
 pub mod pov;
 pub mod quat;
@@ -29,7 +30,7 @@ pub mod wall_fix;
 pub use crosshair::Crosshair;
 pub use grade::ColourGrade;
 pub use path::{CamPose, CameraKey, CameraPath, PathEvaluator};
-pub use pov::{AimSmoother, FollowCamera, FollowLook, FollowView, PovShot};
+pub use pov::{AimSmoother, BodyMount, FollowCamera, FollowLook, FollowView, PovShot};
 pub use quat::{QEulerAngles, Quaternion};
 pub use time::{Tick, TickRate};
 pub use visuals::{CrosshairChoice, VisualPreset, VisualSettings, Visuals};
@@ -38,4 +39,8 @@ pub use visuals::{CrosshairChoice, VisualPreset, VisualSettings, Visuals};
 #[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
 pub(crate) fn is_false(b: &bool) -> bool {
     !*b
+}
+
+pub(crate) fn is_zero(n: &u32) -> bool {
+    *n == 0
 }

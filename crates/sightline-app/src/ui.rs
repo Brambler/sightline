@@ -22,8 +22,8 @@ use sightline_core::grade::{
 use sightline_core::interp::{DoubleInterp, QuatInterp};
 use sightline_core::pov::FRAMINGS;
 use sightline_core::visuals::{
-    BLACK_SKY, DEFAULT_FIXED_EXPOSURE, EXPOSURE_RANGE, Exposure, Hand, MAX_VIEWMODEL_FOV, Radar,
-    Sky, VisualPreset, VisualSettings, Visuals, sky_name,
+    BLACK_SKY, DEFAULT_FIXED_EXPOSURE, DOF_FOCUS_RANGE, DepthOfField, EXPOSURE_RANGE, Exposure,
+    Hand, MAX_VIEWMODEL_FOV, Radar, Sky, VisualPreset, VisualSettings, Visuals, sky_name,
 };
 use sightline_core::{
     CameraKey, CameraPath, Crosshair, CrosshairChoice, FollowCamera, FollowLook, PovShot, Tick,
@@ -85,15 +85,22 @@ impl Plugin for UiPlugin {
                         .before(editor::watch_selected_shot),
                 ),
             )
-            .add_systems(EguiPrimaryContextPass, ui);
+            .add_systems(EguiPrimaryContextPass, ui.in_set(UiPass));
     }
 }
+
+/// The main UI system's set: overlays that paint after the panels (names
+/// over players, the player menu) run `.after(UiPass)`.
+#[derive(bevy::ecs::schedule::SystemSet, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct UiPass;
 
 #[derive(Resource, Default)]
 struct UiState {
     themed: bool,
     poses: Vec<PlayerPose>,
     timeline: crate::timeline::TimelineView,
+    /// The timeline's height while its top edge is dragged.
+    timeline_drag: Option<f32>,
     left: LeftTab,
     /// The Highlights tab's moments and filters.
     highlights: highlights::HighlightsTab,
@@ -140,6 +147,12 @@ pub struct Recording<'w> {
     pub skies: Res<'w, SkyList>,
     /// The loading panel and the missing-map prompt.
     pub loading: crate::loading::LoadingParams<'w>,
+    /// Play in CS2.
+    pub preview: ResMut<'w, crate::preview::Preview>,
+    /// Captured bodies, for a follow shot's card.
+    pub bodies: Res<'w, crate::bodies::DemoBodies>,
+    /// Test look's tests and viewer (research §34).
+    pub tests: ResMut<'w, crate::look_test::LookTests>,
 }
 
 impl Recording<'_> {
@@ -149,7 +162,7 @@ impl Recording<'_> {
         if self.user.settings.ask_before_render {
             self.ask.0 = Some(scope);
         } else {
-            self.start.write(StartRender { scope });
+            self.start.write(StartRender { scope, test: false });
         }
     }
 }
@@ -305,6 +318,7 @@ fn ui(
 ) -> Result {
     let ctx = contexts.ctx_mut()?.clone();
     skies::share(&ctx, &rec.skies);
+    crate::bodies::share(&ctx, &rec.bodies);
     if let Some((id, path)) = shell.windows.picked_lut.take() {
         ctx.data_mut(|d| d.insert_temp(lut_picked_id(&id), path));
     }
@@ -406,7 +420,7 @@ fn ui(
                 tl,
                 &playback,
                 &import,
-                &rec.rec.stage(),
+                (&rec.rec.stage(), rec.rec.test),
                 shell.memory.bytes(),
             );
         });
@@ -414,20 +428,33 @@ fn ui(
     ed.sequence
         .workspace(shell.windows.rendering(), &mut playback);
     if shell.windows.timeline {
-        egui::Panel::bottom("timeline")
-            .resizable(false)
-            .show(&mut root, |ui| {
-                crate::timeline::timeline_panel(
-                    ui,
-                    tl,
-                    &mut playback,
-                    &bindings,
-                    &mut shell.invoke,
-                    ed,
-                    &cam,
-                    &mut state.timeline,
-                )
-            });
+        // The height the top edge was dragged to (this drag, else the saved
+        // one), clamped to the window; none = fit the content.
+        let window = ctx.content_rect().height();
+        let height = crate::timeline::clamp_height(
+            state.timeline_drag.or(rec.user.settings.timeline_height),
+            window,
+        );
+        let mut panel = egui::Panel::bottom("timeline").resizable(false);
+        if let Some(h) = height.filter(|_| tl.is_some()) {
+            panel = panel.exact_size(h);
+        }
+        let shown = panel.show(&mut root, |ui| {
+            crate::timeline::timeline_panel(
+                ui,
+                tl,
+                &mut playback,
+                &bindings,
+                &mut shell.invoke,
+                ed,
+                &cam,
+                &mut state.timeline,
+                height.is_some(),
+            )
+        });
+        if tl.is_some() {
+            timeline_edge(&ctx, &root, shown.response.rect, window, state, &mut rec);
+        }
     }
     let rendering = shell.windows.rendering();
     render_view(
@@ -452,7 +479,9 @@ fn ui(
             .min_size(220.0)
             .show(&mut root, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    render_queue(ui, tl, &mut playback, ed, &rec.rec.past, &mut state.report)
+                    render_queue(ui, tl, &mut playback, ed, &rec.rec.past, &mut state.report);
+                    section(ui, "LOOK TESTS", &rec.tests.tests.len().to_string());
+                    crate::look_test::list(ui, &mut rec.tests, rec.rec.busy());
                 });
             });
     } else if shell.windows.outliner {
@@ -511,6 +540,7 @@ fn ui(
         tl.filter(|_| !rendering && shell.windows.properties),
         playback.tick,
         ed,
+        &scene_view.guides,
     );
     if let Some(tl) = tl
         && !grid
@@ -523,13 +553,32 @@ fn ui(
             ed.view.frame_aspect(),
         );
         let frame = egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.x, size.y));
-        crate::hud_preview::paint(
+        crate::hud_preview::paint_named(
             &ctx.layer_painter(egui::LayerId::background()),
             frame,
             shown,
             tl,
             playback.tick.0,
             true,
+            &ed.doc.names,
+        );
+    }
+    if tl.is_some()
+        && !grid
+        && let Some(pose) = ed.view.pose
+    {
+        let (min, size) = crate::camera::letterbox(
+            Vec2::new(rest.min.x, rest.min.y),
+            Vec2::new(rest.width(), rest.height()),
+            ed.view.frame_aspect(),
+        );
+        let frame = egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.x, size.y));
+        crate::guides::paint(
+            &ctx.layer_painter(egui::LayerId::background()),
+            frame,
+            &scene_view.guides,
+            Some(pose),
+            false,
         );
     }
     if let Some(_tl) = tl
@@ -561,6 +610,7 @@ fn ui(
             &ed.view,
             &mut ed.key_preview,
             scene_view.hud,
+            &scene_view.guides,
         );
     }
     // The empty-viewport card is an area like the windows, so it could sit
@@ -771,6 +821,10 @@ fn toolbar(
             {
                 rec.export.write(ExportCampath);
             }
+            let capturing = rec.bodies.lock().capturing.is_some();
+            let blocker =
+                crate::preview::play_blocker(tl.is_some(), &ed.doc, &ed.sel, rate, busy, capturing);
+            crate::preview::toolbar_buttons(ui, &mut rec.preview, blocker);
         });
     });
     ui.add_space(3.0);
@@ -957,11 +1011,7 @@ fn viewport_toolbar(
         &players,
     );
     let watched = ed.view.watch.map(|p| {
-        let name = tl
-            .players
-            .get(usize::from(p))
-            .map_or("?", |pl| pl.name.as_str())
-            .to_owned();
+        let name = crate::names::editor_name(&tl.players, Some(p), &ed.doc.names);
         let steamid = tl.players.get(usize::from(p)).and_then(|pl| pl.steamid);
         (p, name, steamid)
     });
@@ -1042,7 +1092,7 @@ fn viewport_toolbar(
                         );
                         }
                         ui.separator();
-                        show_menu(ui, scene_view, cam);
+                        show_menu(ui, scene_view, cam, &chord(Action::ToggleGuides));
                         if theme::big_button(ui, "? Controls")
                             .on_hover_text("Mouse and keyboard controls")
                             .clicked()
@@ -1211,7 +1261,7 @@ fn outliner(
 ) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.selectable_value(tab, LeftTab::Shots, "Shot schedule");
+        ui.selectable_value(tab, LeftTab::Shots, "Shot list");
         let label = match tab {
             LeftTab::Highlights => "Highlights",
             _ => "Match",
@@ -1375,8 +1425,9 @@ fn add_shot_menu(
                     continue;
                 };
                 any = true;
+                let label = crate::names::editor_name(&tl.players, Some(p.player), &ed.doc.names);
                 if ui
-                    .button(egui::RichText::new(&pl.name).color(theme::team_egui(p.team)))
+                    .button(egui::RichText::new(label).color(theme::team_egui(p.team)))
                     .on_hover_text(format!(
                         "{hover} from the playhead, {} s or until they die.",
                         editor::SHOT_SECONDS
@@ -1456,9 +1507,13 @@ fn match_tab(
         let rate = tl.tick_rate();
         let live = round_live_start(r);
         let muted = theme::egui_rgb(theme::MUTED);
+        let names = ed.doc.names.clone();
         let name = |i: Option<u16>, none: &'static str| {
-            i.and_then(|i| tl.players.get(usize::from(i)))
-                .map_or(none, |p| p.name.as_str())
+            if i.is_some_and(|i| tl.players.get(usize::from(i)).is_some()) {
+                crate::names::editor_name(&tl.players, i, &names)
+            } else {
+                none.to_owned()
+            }
         };
         let mut pov = None;
         for (k, kill) in kills {
@@ -1470,12 +1525,12 @@ fn match_tab(
                 &[
                     (&format!("{time}  "), fade(muted)),
                     (
-                        name(kill.attacker, "World"),
+                        &name(kill.attacker, "World"),
                         fade(theme::team_egui(kill.attacker_team)),
                     ),
                     ("  ›  ", fade(muted)),
                     (
-                        name(kill.victim, "?"),
+                        &name(kill.victim, "?"),
                         fade(theme::team_egui(kill.victim_team)),
                     ),
                 ],
@@ -1483,7 +1538,7 @@ fn match_tab(
             let detail = if kill.headshot { "HS" } else { "" };
             let r = list_row(ui, false, None, job, detail).on_hover_text(format!(
                 "{}. Click to jump there; right-click for a POV shot.",
-                crate::timeline::kill_line(kill, &tl.players)
+                crate::timeline::kill_line(kill, &tl.players, &ed.doc.names)
             ));
             if r.clicked() {
                 playback.playing = false;
@@ -1621,10 +1676,7 @@ fn player_row(
     cam: &mut FlyCam,
     ed: &mut Editor,
 ) {
-    let name = tl
-        .players
-        .get(usize::from(p.player))
-        .map_or("?", |pl| pl.name.as_str());
+    let name = crate::names::editor_name(&tl.players, Some(p.player), &ed.doc.names);
     let colour = theme::team_egui(p.team);
     let text = if p.alive {
         ui.visuals().text_color()
@@ -1640,7 +1692,7 @@ fn player_row(
         } else {
             colour.gamma_multiply(0.35)
         }),
-        runs(ui, &[(name, text)]),
+        runs(ui, &[(&name, text)]),
         if p.alive { "" } else { "dead" },
     )
     .on_hover_text(
@@ -1669,7 +1721,137 @@ fn player_row(
         }
         pov_from_here_button(ui, tl, p, playback, ed, false);
         pov_from_here_button(ui, tl, p, playback, ed, true);
+        ui.separator();
+        let pl = tl.players.get(usize::from(p.player));
+        match pl.and_then(|pl| pl.steamid.map(|id| (id, pl))) {
+            Some((id, pl)) => {
+                ui.menu_button("Rename…", |ui| {
+                    ui.label("Shown in Sightline and in recordings");
+                    name_field(ui, id, &pl.name, &mut ed.doc.names, &mut ed.project);
+                });
+                if ui
+                    .add_enabled(
+                        ed.doc.names.get(id).is_some(),
+                        egui::Button::new("Reset name"),
+                    )
+                    .on_hover_text(format!("Back to {}", pl.name))
+                    .clicked()
+                {
+                    ed.doc.names.reset(id);
+                    ui.close();
+                }
+            }
+            None => {
+                ui.add_enabled(false, egui::Button::new("Rename…"))
+                    .on_disabled_hover_text(
+                        "Bots can't be renamed: HLAE replaces names by SteamID.",
+                    );
+            }
+        }
     });
+}
+
+/// One player's custom name (project v5, `sightline_core::names`): a text
+/// field, saved as it is typed. A cleared field puts the
+/// player's own name back; a name with nothing left once quotes,
+/// semicolons, control and bidi characters are dropped is refused.
+pub(crate) fn name_field(
+    ui: &mut egui::Ui,
+    steamid: u64,
+    own: &str,
+    names: &mut sightline_core::names::PlayerNames,
+    project: &mut ProjectState,
+) {
+    let id = egui::Id::new(("player-name", steamid));
+    let current = names.get(steamid).unwrap_or_default().to_owned();
+    let mut text = ui
+        .data(|d| d.get_temp::<String>(id))
+        .unwrap_or(current.clone());
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut text)
+            .id(id.with("field"))
+            .hint_text(own)
+            .char_limit(sightline_core::names::MAX_CHARS * 2)
+            .desired_width(150.0),
+    );
+    // Saved as it is typed (one undo step once the field lets go), so a
+    // menu closed by a click elsewhere never loses it.
+    if field.changed() {
+        if text.trim().is_empty() {
+            names.reset(steamid);
+        } else {
+            let _ = names.set(steamid, &text);
+        }
+    }
+    if field.has_focus() {
+        ui.data_mut(|d| d.insert_temp(id, text));
+        return;
+    }
+    ui.data_mut(|d| d.remove::<String>(id));
+    if field.lost_focus() && !text.trim().is_empty() && !names.set(steamid, &text) {
+        project.info("That name has nothing left once quotes, semicolons and control characters are dropped.");
+    }
+}
+
+/// The Look tab's Player names card: every player in the demo with a
+/// SteamID and the name the project gives them. Custom names show
+/// everywhere Sightline names the player and in recordings' kill feed,
+/// whether or not Replace names is on (it covers the rest).
+fn player_names_card(
+    ui: &mut egui::Ui,
+    tl: Option<&Timeline>,
+    names: &mut sightline_core::names::PlayerNames,
+    project: &mut ProjectState,
+) {
+    let note = match names.len() {
+        0 => "Players' own names".to_owned(),
+        1 => "1 custom name".to_owned(),
+        n => format!("{n} custom names"),
+    };
+    widgets::card(
+        ui,
+        "look-names",
+        "Player names",
+        Some(&note),
+        false,
+        false,
+        |ui| {
+            ui.weak(
+                "Your names for players, in this project's lists, the HUD mock-up and the \
+             recorded kill feed. Replace names covers the others.",
+            );
+            let Some(tl) = tl else {
+                ui.weak("Open a demo to name its players.");
+                return;
+            };
+            egui::Grid::new("player-names")
+                .num_columns(3)
+                .spacing([6.0, 4.0])
+                .show(ui, |ui| {
+                    for p in tl.players.iter() {
+                        let Some(id) = p.steamid else {
+                            continue;
+                        };
+                        let own: String = p.name.chars().take(24).collect();
+                        ui.label(egui::RichText::new(own).color(theme::egui_rgb(theme::MUTED)));
+                        name_field(ui, id, &p.name, names, project);
+                        if ui
+                            .add_enabled(
+                                names.get(id).is_some(),
+                                egui::Button::new("Reset").small(),
+                            )
+                            .clicked()
+                        {
+                            names.reset(id);
+                        }
+                        ui.end_row();
+                    }
+                });
+            if tl.players.iter().any(|p| p.steamid.is_none()) {
+                ui.weak("Bots keep their names: HLAE replaces names by SteamID.");
+            }
+        },
+    );
 }
 
 /// "POV from here" for a player: a shot through their eyes from the
@@ -1725,13 +1907,23 @@ fn pov_from_here_button(
     }
 }
 
-/// A shot's player name, or a stand-in while no demo names them.
-pub(crate) fn shot_player_name(tl: Option<&Timeline>, shot: &PovShot) -> String {
+/// A shot's player name (the project's custom name first, through
+/// `names::editor_name`), or a stand-in while no demo names them.
+pub(crate) fn shot_player_name(
+    tl: Option<&Timeline>,
+    shot: &PovShot,
+    names: &sightline_core::names::PlayerNames,
+) -> String {
+    if let Some(name) = names.get(shot.player) {
+        return name.to_owned();
+    }
     tl.and_then(|tl| {
-        tl.players
+        let i = tl
+            .players
             .iter()
-            .find(|p| p.steamid == Some(shot.player))
-            .map(|p| p.name.clone())
+            .position(|p| p.steamid == Some(shot.player))?;
+        let i = u16::try_from(i).ok()?;
+        Some(crate::names::editor_name(&tl.players, Some(i), names))
     })
     .unwrap_or_else(|| "(player not in this demo)".to_owned())
 }
@@ -1769,7 +1961,7 @@ fn properties(
         render_panel(
             ui,
             rate,
-            tl.is_some(),
+            tl,
             patch_warning.as_deref(),
             cfg,
             playback,
@@ -1795,7 +1987,11 @@ fn properties(
             ui.add_space(4.0);
         }
         if ed.sel.active_shot(&ed.doc).is_some() {
-            shot_card(ui, rate, tl, playback, ed, &presets);
+            // While another project's demo loads, the timeline is still the
+            // old demo's: the shot card doesn't check or edit against it.
+            let matching =
+                matches!(status, DemoStatus::Ready { .. }) && ed.project.pending_view.is_none();
+            shot_card(ui, rate, tl.filter(|_| matching), playback, ed, &presets);
         } else {
             key_card(ui, rate, tl.is_some(), cam, playback, bindings, invoke, ed);
             let range = tl.and_then(Timeline::tick_range);
@@ -1906,7 +2102,7 @@ fn shot_card(
         return;
     };
     if let Some(player) = tl.and_then(|tl| editor::player_index(tl, shot.player))
-        && camera_choices(ui, ed, i, &shot, player)
+        && camera_choices(ui, ed, tl, i, &shot, player)
     {
         return;
     }
@@ -1930,6 +2126,7 @@ fn camera_name(f: Option<FollowCamera>) -> &'static str {
 fn camera_choices(
     ui: &mut egui::Ui,
     ed: &mut Editor,
+    tl: Option<&Timeline>,
     i: usize,
     shot: &PovShot,
     player: u16,
@@ -1995,7 +2192,13 @@ fn camera_choices(
         follow_card(ui, i, f);
     }
     if assign && let Some(trial) = ed.project.trial.take() {
-        trial.assign(&ed.sel, &mut ed.doc);
+        let changes = trial.changes_camera();
+        if !trial.assign(&ed.sel, &mut ed.doc, tl) && changes {
+            ed.project.error(
+                "That camera doesn't stay on the body, and the take would be too short \
+                 before the death.",
+            );
+        }
     } else if cancel {
         ed.project.trial = None;
     }
@@ -2042,9 +2245,11 @@ fn shot_inspector(
     shot: PovShot,
 ) {
     let life = tl.and_then(|tl| editor::shot_life(tl, &shot));
+    let shot_bounds = tl.and_then(|tl| editor::shot_bounds(tl, &shot));
     let mut new = shot.clone();
     let mut how = editor::ShotDrag::Trim;
     let mut player = shot.player;
+    let names = ed.doc.names.clone();
     egui::Grid::new("shot-grid")
         .num_columns(2)
         .spacing([8.0, 4.0])
@@ -2057,11 +2262,13 @@ fn shot_inspector(
             match tl {
                 Some(tl) => {
                     egui::ComboBox::from_id_salt("shot-player")
-                        .selected_text(shot_player_name(Some(tl), &shot))
+                        .selected_text(shot_player_name(Some(tl), &shot, &names))
                         .show_ui(ui, |ui| {
-                            for p in tl.players.iter() {
+                            for (i, p) in tl.players.iter().enumerate() {
                                 if let Some(id) = p.steamid {
-                                    ui.selectable_value(&mut player, id, &p.name);
+                                    let i = u16::try_from(i).ok();
+                                    let label = crate::names::editor_name(&tl.players, i, &names);
+                                    ui.selectable_value(&mut player, id, label);
                                 }
                             }
                         })
@@ -2084,9 +2291,8 @@ fn shot_inspector(
                     {
                         *t = Tick::from_int(v);
                     }
-                    let mark = life.as_ref().and_then(|l| {
-                        editor::mark_tick(&shot, playback.tick, (l.start, l.end), out)
-                    });
+                    let mark =
+                        shot_bounds.and_then(|b| editor::mark_tick(&shot, playback.tick, b, out));
                     if ui
                         .add_enabled(mark.is_some(), egui::Button::new(format!("Set {label}")))
                         .on_hover_text(format!("Mark {label} at tick {}", playback.tick.round()))
@@ -2108,7 +2314,7 @@ fn shot_inspector(
             ui.horizontal(|ui| {
                 ui.weak(format!("{:.2} s", rate.seconds(Tick::new(shot.ticks()))))
                     .on_hover_text(format!("{} ticks", shot.ticks()));
-                let bounds = life.as_ref().map(|l| (l.start, l.end));
+                let bounds = shot_bounds;
                 let cut = bounds.and_then(|range| editor::split_tick(&shot, playback.tick, range));
                 if ui
                     .add_enabled(cut.is_some(), egui::Button::new("Split here"))
@@ -2174,6 +2380,21 @@ fn shot_inspector(
     if let Some(f) = &mut new.follow {
         follow_card(ui, i, f);
     }
+    if new.follow.is_some()
+        && let Some(tl) = tl
+    {
+        body_card(ui, i, tl, &mut new);
+    }
+    // The body turned off in this edit (its checkbox, or the Camera card's
+    // Reset): the shot ends at the death at the latest, in the same edit
+    // (one undo step). Never because a card is shown.
+    let on_body = |s: &PovShot| s.follow.is_some_and(|f| f.body.is_some());
+    new.end = body_off_end(
+        new.end,
+        tl.and_then(|tl| editor::life_range(tl, new.player, new.start))
+            .map(|l| l.end),
+        on_body(&shot) && !on_body(&new),
+    );
     // The Player view card offers the shot's player's own crosshair code.
     let player_code = tl
         .and_then(|tl| tl.players.iter().find(|p| p.steamid == Some(shot.player)))
@@ -2226,10 +2447,17 @@ fn shot_inspector(
     if player != shot.player {
         // A new player: their life at the shot's start bounds it.
         let Some(tl) = tl else { return };
-        match editor::life_range(tl, player, shot.start) {
-            Some(l) => {
-                new.player = player;
-                if !editor::edit_shot(&mut ed.doc, i, new, Some((l.start, l.end)), how) {
+        new.player = player;
+        let bounds = editor::shot_bounds(
+            tl,
+            &PovShot {
+                start: shot.start,
+                ..new.clone()
+            },
+        );
+        match bounds {
+            Some(b) => {
+                if !editor::edit_shot(&mut ed.doc, i, new, Some(b), how) {
                     ed.project
                         .error("That player isn't alive long enough at the shot's start.");
                 }
@@ -2244,7 +2472,18 @@ fn shot_inspector(
         if new.start != shot.start && new.end != shot.end {
             how = editor::ShotDrag::Move;
         }
-        editor::edit_shot(&mut ed.doc, i, new, life.map(|l| (l.start, l.end)), how);
+        // Bounds from the shot's start as it was, with the camera as edited
+        // (turning "Stay on the body" off cuts the end back to the death).
+        let bounds = tl.and_then(|tl| {
+            editor::shot_bounds(
+                tl,
+                &PovShot {
+                    start: shot.start,
+                    ..new.clone()
+                },
+            )
+        });
+        editor::edit_shot(&mut ed.doc, i, new, bounds, how);
     }
 }
 
@@ -2289,6 +2528,173 @@ fn follow_card(ui: &mut egui::Ui, i: usize, f: &mut FollowCamera) {
             }
         },
     );
+}
+
+/// A follow shot's "After the death" card (research §30): stay on the
+/// body, which point of it, and the body's capture in CS2.
+fn body_card(ui: &mut egui::Ui, i: usize, tl: &Timeline, new: &mut PovShot) {
+    let Some(player) = tl
+        .players
+        .iter()
+        .position(|p| p.steamid == Some(new.player))
+        .and_then(|p| u16::try_from(p).ok())
+    else {
+        return;
+    };
+    let plain = editor::life_range(tl, new.player, new.start);
+    let death = plain.and_then(|l| l.death);
+    let Some(mut mount) = new.follow.map(|f| f.body) else {
+        return;
+    };
+    let bodies = crate::bodies::shown(ui.ctx());
+    let (track_end, capturing, busy, notice, too_old) = {
+        let s = bodies.lock();
+        let end = death.and_then(|d| s.bodies.find(player, d)?.end_tick());
+        (
+            end,
+            death.is_some() && s.capturing == death.map(|d| (player, d)),
+            s.capturing.is_some(),
+            s.notice.clone(),
+            s.hlae_too_old,
+        )
+    };
+    let rate = tl.tick_rate().hz();
+    let note = match (mount, track_end) {
+        (None, _) => "Ends at the death",
+        (Some(_), Some(_)) => "On the body · captured",
+        (Some(_), None) => "On the body · not captured",
+    };
+    let mut capture = false;
+    let mut run_on = None;
+    widgets::card(
+        ui,
+        &format!("body-{i}"),
+        "After the death",
+        Some(note),
+        false,
+        mount.is_some(),
+        |ui| {
+            let Some(death) = death else {
+                ui.weak("The player doesn't die in this life, so there is no body to stay on.");
+                return;
+            };
+            let mut on = mount.is_some();
+            if ui
+                .checkbox(&mut on, "Stay on the body after death")
+                .on_hover_text(
+                    "After the kill the camera rides the ragdoll, keeping its place relative to \
+                     the head or back, with the aim held. The shot can then run on to 10 s after \
+                     the death, within the round.",
+                )
+                .changed()
+            {
+                mount = on.then_some(sightline_core::BodyMount::default());
+            }
+            let Some(m) = &mut mount else {
+                return;
+            };
+            ui.horizontal(|ui| {
+                ui.label("Ride");
+                let options: Vec<_> = sightline_core::BodyMount::ALL
+                    .iter()
+                    .map(|b| {
+                        (
+                            *b,
+                            b.label(),
+                            match b {
+                                sightline_core::BodyMount::Head => "The head: follows every bounce",
+                                sightline_core::BodyMount::Back => {
+                                    "The upper back: steadier than the head"
+                                }
+                            },
+                        )
+                    })
+                    .collect();
+                widgets::segmented(ui, m, &options);
+            });
+            match track_end {
+                Some(end) => {
+                    ui.weak(format!(
+                        "Body captured: {:.1} s after the death.",
+                        (end - f64::from(death)) / rate
+                    ));
+                    if new.end.0 > end {
+                        ui.colored_label(
+                            theme::WARN,
+                            format!(
+                                "The capture ends at tick {end:.0}; after that the preview \
+                                 holds the camera."
+                            ),
+                        );
+                    }
+                }
+                None => {
+                    ui.weak(
+                        "Not captured: the preview holds the camera where they died. \
+                         The render follows the real body either way.",
+                    );
+                }
+            }
+            ui.horizontal(|ui| {
+                if capturing {
+                    ui.spinner();
+                    ui.weak("Capturing in CS2…");
+                } else if ui
+                    .add_enabled(!busy, egui::Button::new("Capture body in CS2"))
+                    .on_hover_text(
+                        "Launches CS2 through HLAE (windowed, -insecure), plays this death from \
+                         3 s before and logs the body, then closes CS2 and puts its settings \
+                         back. It gives up after 20 minutes; close CS2 to stop it sooner. CS2's ragdoll lands a \
+                         little differently each run (within about 12 u), so the preview is \
+                         close, not exact.",
+                    )
+                    .clicked()
+                {
+                    capture = true;
+                }
+                let end = editor::body_end(tl, death);
+                if new.end.0 < f64::from(end)
+                    && ui
+                        .button("Run on to the body's end")
+                        .on_hover_text(format!("Ends the shot at tick {end}"))
+                        .clicked()
+                {
+                    run_on = Some(end);
+                }
+            });
+            if capturing {
+                ui.weak(CAPTURING);
+            }
+            if let Some(n) = notice.filter(|_| !capturing) {
+                ui.weak(n);
+                if too_old {
+                    crate::hlae_setup::update_button(ui);
+                }
+            }
+        },
+    );
+    if let Some(f) = &mut new.follow {
+        f.body = mount;
+    }
+    if let (Some(end), Some(_)) = (run_on, mount) {
+        new.end = Tick::from_int(end);
+    }
+    if capture && let Some(d) = death {
+        bodies.request(player, d);
+    }
+}
+
+/// The body card's line while its capture runs, saying how to end it.
+const CAPTURING: &str = "Close CS2 to stop it; Sightline puts its settings back.";
+
+/// A shot's end once its follow camera stopped staying on the body in this
+/// edit (`turned_off`): cut to the last alive tick (`alive_end`) if it ran
+/// past it; otherwise unchanged.
+fn body_off_end(end: Tick, alive_end: Option<i32>, turned_off: bool) -> Tick {
+    match alive_end {
+        Some(l) if turned_off && end.0 > f64::from(l) => Tick::from_int(l),
+        _ => end,
+    }
 }
 
 /// The rows of a follow camera's grid.
@@ -2757,7 +3163,7 @@ fn map_textures(ui: &mut egui::Ui, scene_view: &mut SceneView, textures: &MapTex
 
 /// The viewport bar's Show menu: what the scene draws, and the free
 /// camera's numbers and fly speed (they were inspector cards before).
-fn show_menu(ui: &mut egui::Ui, scene_view: &mut SceneView, cam: &mut FlyCam) {
+fn show_menu(ui: &mut egui::Ui, scene_view: &mut SceneView, cam: &mut FlyCam, guides_key: &str) {
     let r =
         theme::big_button(ui, "Show ▾").on_hover_text("What the viewport shows; the free camera");
     egui::Popup::from_toggle_button_response(&r)
@@ -2777,6 +3183,11 @@ fn show_menu(ui: &mut egui::Ui, scene_view: &mut SceneView, cam: &mut FlyCam) {
                 .on_hover_text(
                     "Over a shot's camera: the kill feed from the demo, the crosshair and                      where CS2's HUD sits. Approximate; the render is the real thing",
                 );
+            ui.checkbox(&mut scene_view.names, "Player names")
+                .on_hover_text("Each living player's name over their head, in the viewport only");
+            ui.add_space(6.0);
+            section(ui, "GUIDES", "");
+            crate::guides::menu(ui, &mut scene_view.guides, guides_key);
             ui.add_space(6.0);
             section(ui, "FREE CAMERA", "");
             free_camera(ui, cam);
@@ -2816,6 +3227,9 @@ pub enum Fix {
     OpenDemo,
     /// The HLAE window (installs, FFmpeg).
     SetUpHlae,
+    /// HLAE is too old: the HLAE window, checking for the latest release
+    /// (`hlae_setup::ask_to_update`).
+    UpdateHlae,
     /// Settings > Paths.
     Paths,
     /// Browse for another render folder.
@@ -2826,6 +3240,10 @@ pub enum Fix {
     /// Select this path and put the playhead on where the wall check found it
     /// goes through a wall.
     ShowWall(usize),
+    /// The HLAE window's ReShade section.
+    InstallReShade,
+    /// Render only the selected path or shot.
+    RenderSelected,
 }
 
 impl Fix {
@@ -2835,6 +3253,9 @@ impl Fix {
             Self::OpenDemo => "Open demo",
             Self::ChooseFolder => "Choose",
             Self::SetUpHlae | Self::Paths => "Fix",
+            Self::UpdateHlae => "Update HLAE",
+            Self::InstallReShade => "Install",
+            Self::RenderSelected => "Render selected",
         }
     }
 }
@@ -2885,6 +3306,8 @@ pub struct CheckInput<'a> {
     pub checking: bool,
     /// Why HLAE, Steam or CS2 weren't found.
     pub installs_error: Option<&'a str>,
+    /// HLAE is older than `update::MIN_VERSION`: why.
+    pub hlae_too_old: Option<&'a str>,
     pub in_game_folder: bool,
     /// The render settings don't validate.
     pub settings_error: Option<String>,
@@ -2908,6 +3331,12 @@ pub struct CheckInput<'a> {
     /// Whether a colour grade's LUT file is there (`files::is_file_cached`
     /// in the app, so a slow drive can't stall each frame).
     pub lut_exists: fn(&std::path::Path) -> bool,
+    /// ReShade is installed and verified; `None` while that is being
+    /// checked (`reshade_setup`).
+    pub reshade: Option<bool>,
+    /// A `ReShade.ini` beside `cs2.exe`, which refuses depth of field
+    /// (`reshade::game_ini`).
+    pub game_reshade_ini: Option<&'a std::path::Path>,
 }
 
 /// The Render workspace's checklist: what is ready (green) and what isn't
@@ -2930,10 +3359,9 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
             None,
         ));
     }
-    items.extend(match c.installs_error {
+    items.extend(match (c.installs_error, c.hlae_too_old) {
         _ if c.checking => None,
-        None => Some(CheckItem::ok("HLAE and CS2 found")),
-        Some(e) => Some(CheckItem {
+        (Some(e), _) => Some(CheckItem {
             tip: Some(e.to_owned()),
             ..CheckItem::problem(
                 Dot::Error,
@@ -2941,6 +3369,19 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
                 Some(Fix::Paths),
             )
         }),
+        // The HLAE window downloads, verifies and installs the update.
+        (None, Some(e)) => Some(CheckItem {
+            tip: Some(e.to_owned()),
+            ..CheckItem::problem(
+                Dot::Error,
+                format!(
+                    "HLAE is too old: Sightline needs {} or later",
+                    sightline_hlae::update::Version(sightline_hlae::update::MIN_VERSION.to_vec())
+                ),
+                Some(Fix::UpdateHlae),
+            )
+        }),
+        (None, None) => Some(CheckItem::ok("HLAE and CS2 found")),
     });
     if let Some(e) = &c.settings_error {
         items.push(CheckItem::problem(Dot::Error, e.clone(), None));
@@ -3078,6 +3519,55 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
     if pov > 0 {
         let s = if pov == 1 { "" } else { "s" };
         items.push(CheckItem::ok(format!("{pov} POV shot{s} ready")));
+    }
+    // Depth of field: one ReShade preset per CS2 launch (research §33.9).
+    let dof_looks = c
+        .scope
+        .iter()
+        .filter_map(|&i| c.paths.get(i))
+        .map(|p| own(&p.visuals))
+        .chain(c.shots.iter().map(|s| own(&s.visuals)));
+    match sightline_hlae::render::batch_dof(dof_looks) {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            items.push(match c.reshade {
+                Some(true) => CheckItem::ok("ReShade ready for depth of field"),
+                Some(false) => CheckItem::problem(
+                    Dot::Error,
+                    "Depth of field needs ReShade",
+                    Some(Fix::InstallReShade),
+                ),
+                None => CheckItem::problem(Dot::Busy, "Checking ReShade", None),
+            });
+            // Refused at launch too (`launch::launch_with`); Sightline
+            // never touches CS2's folder, so the user moves it.
+            if let Some(ini) = c.game_reshade_ini {
+                items.push(CheckItem {
+                    tip: Some(
+                        "ReShade would read its settings from there instead of Sightline's"
+                            .to_owned(),
+                    ),
+                    ..CheckItem::problem(
+                        Dot::Error,
+                        format!("Rename or move {} to use depth of field", ini.display()),
+                        None,
+                    )
+                });
+            }
+        }
+        Err(_) => items.push(CheckItem {
+            tip: Some(
+                "ReShade's settings are fixed for each CS2 launch, so every shot with depth \
+                 of field in one render needs the same focus and blur. Untick the others, \
+                 give them the same values, or render the selected shot alone."
+                    .to_owned(),
+            ),
+            ..CheckItem::problem(
+                Dot::Error,
+                "Shots with different depth of field need separate renders",
+                Some(Fix::RenderSelected),
+            )
+        }),
     }
     let mut untested: Vec<&str> = Vec::new();
     let looks = c
@@ -3253,16 +3743,38 @@ fn scope_estimate(
     if !RenderFormat::of(s).is_sequence() || (paths.is_empty() && shots.is_empty()) {
         return None;
     }
-    let pov: usize = shots
-        .iter()
-        .map(|p| {
-            let fps = p.fps.unwrap_or(s.fps);
-            sightline_hlae::render::expected_frames(rate.seconds(p.start), rate.seconds(p.end), fps)
-        })
-        .sum();
+    let shot_frames = |p: &PovShot| {
+        // Lead-in included, as `RenderJob::expected_frames` counts it.
+        let fps = p.fps.unwrap_or(s.fps);
+        let first = rate.seconds(p.start) - sightline_hlae::script::LEAD_IN_FRAMES / fps;
+        sightline_hlae::render::expected_frames(first, rate.seconds(p.end), fps)
+    };
+    let pov: usize = shots.iter().map(shot_frames).sum();
     let n = batch_frames(paths, rate, s.fps) + pov;
     (n > 0).then_some(())?;
-    estimate_bytes(s, n).map(|b| (b, n))
+    // A take with a colour grade or a drawn crosshair is retouched through
+    // a scratch copy of its frames, one take at a time after CS2 closes
+    // (`ffmpeg::Retouch`): the largest such take is counted once more.
+    fn own<'a>(v: &'a Option<Visuals>, project: &'a VisualSettings) -> &'a VisualSettings {
+        v.as_ref().map_or(project, |v| &v.settings)
+    }
+    let project = &s.visuals.settings;
+    let scratch = paths
+        .iter()
+        .filter(|p| own(&p.visuals, project).grade.is_set())
+        .map(|p| batch_frames(std::slice::from_ref(p), rate, s.fps))
+        .chain(
+            shots
+                .iter()
+                .filter(|p| {
+                    let v = own(&p.visuals, project);
+                    v.grade.is_set() || v.drawn_crosshair(!p.is_follow()).is_some()
+                })
+                .map(shot_frames),
+        )
+        .max()
+        .unwrap_or(0);
+    estimate_bytes(s, n + scratch).map(|b| (b, n))
 }
 
 /// The Render workspace's settings tabs.
@@ -3275,6 +3787,19 @@ enum RenderTab {
 }
 
 /// What "Start render" records: the ticked paths (indices) and POV shots.
+/// The selected path or shot as a checklist's scope: what Test look and
+/// Render selected record (the selected shot, else the active path; ticked
+/// or not, `record::render_scope`).
+pub fn selected_scope(doc: &Document, sel: &Selection) -> (Vec<usize>, Vec<PovShot>) {
+    match sel.active_shot(doc) {
+        Some(s) => (Vec::new(), vec![s.clone()]),
+        None => (
+            sel.active(doc).map(|_| sel.path).into_iter().collect(),
+            Vec::new(),
+        ),
+    }
+}
+
 pub fn queued(doc: &Document) -> (Vec<usize>, Vec<PovShot>) {
     let paths = doc
         .paths
@@ -3339,7 +3864,18 @@ fn render_queue(
         ui.weak("Nothing to render yet. Add a camera path or a POV shot in Edit.");
     }
     let mut pick = None;
-    for item in schedule::ordered(&ed.doc) {
+    for row in ed.doc.rows() {
+        let item = match row {
+            crate::project::Row::Folder { id, .. } => {
+                queue_folder(ui, ed, id);
+                continue;
+            }
+            crate::project::Row::Item {
+                folder: Some(f), ..
+            } if ed.project.collapsed.contains(&f) => continue,
+            crate::project::Row::Item { item, folder } => (item, folder.is_some()),
+        };
+        let (item, in_folder) = item;
         let active = item == schedule::Item::selected(&ed.sel);
         let (name, left_out, dot, kind, seconds) = match item {
             schedule::Item::Path(i) => {
@@ -3364,6 +3900,9 @@ fn render_queue(
         };
         ui.push_id(item, |ui| {
             ui.horizontal(|ui| {
+                if in_folder {
+                    ui.add_space(14.0);
+                }
                 let mut on = !*left_out;
                 if ui
                     .checkbox(&mut on, "")
@@ -3429,6 +3968,109 @@ fn render_queue(
         }
     }
     // "N min ago" moves on by itself: `redraw::IDLE_WAKE` redraws it.
+}
+
+/// The timeline's top edge: drag it to set the timeline's height (saved in
+/// `settings.ron` when the drag ends), double-click to fit the content
+/// again.
+fn timeline_edge(
+    ctx: &egui::Context,
+    root: &egui::Ui,
+    panel: Rect,
+    window: f32,
+    state: &mut UiState,
+    rec: &mut Recording,
+) {
+    let edge = Rect::from_x_y_ranges(panel.x_range(), panel.top() - 3.0..=panel.top() + 3.0);
+    let resp = root
+        .interact(
+            edge,
+            egui::Id::new("timeline-top-edge"),
+            Sense::click_and_drag(),
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text("Drag to resize the timeline · double-click to fit its tracks");
+    if resp.hovered() || resp.dragged() {
+        root.painter().hline(
+            panel.x_range(),
+            panel.top(),
+            Stroke::new(2.0, theme::egui_rgb(theme::ACCENT)),
+        );
+    }
+    if resp.dragged()
+        && let Some(p) = ctx.pointer_latest_pos()
+    {
+        state.timeline_drag = crate::timeline::clamp_height(Some(panel.bottom() - p.y), window);
+    }
+    let save = if resp.double_clicked() {
+        state.timeline_drag = None;
+        Some(None)
+    } else if resp.drag_stopped() {
+        state.timeline_drag.take().map(Some)
+    } else {
+        None
+    };
+    if let Some(h) = save
+        && rec.user.settings.timeline_height != h
+    {
+        rec.user.settings.timeline_height = h;
+        if let Err(e) = rec.user.save() {
+            rec.user.notice = Some(editor::Notice::Error(format!("{e:#}")));
+        }
+    }
+}
+
+/// A shot-list folder in the Render queue: its tick sets every item in it
+/// (shown part-ticked when only some are queued), its chevron hides them.
+fn queue_folder(ui: &mut egui::Ui, ed: &mut Editor, id: u32) {
+    let items = ed.doc.folder_items(id);
+    let left_out = |doc: &Document, item: schedule::Item| match item {
+        schedule::Item::Path(i) => doc.paths[i].left_out,
+        schedule::Item::Shot(i) => doc.shots[i].left_out,
+    };
+    let ticked = items.iter().filter(|&&i| !left_out(&ed.doc, i)).count();
+    let name = ed
+        .doc
+        .folder(id)
+        .map_or_else(String::new, |f| f.name.clone());
+    let open = !ed.project.collapsed.contains(&id);
+    ui.push_id(("queue-folder", id), |ui| {
+        ui.horizontal(|ui| {
+            let mut all = !items.is_empty() && ticked == items.len();
+            if ui
+                .add_enabled(
+                    !items.is_empty(),
+                    egui::Checkbox::without_text(&mut all)
+                        .indeterminate(ticked > 0 && ticked < items.len()),
+                )
+                .on_hover_text("Include everything in this folder in the render")
+                .changed()
+            {
+                for &item in &items {
+                    match item {
+                        schedule::Item::Path(i) => ed.doc.paths[i].left_out = !all,
+                        schedule::Item::Shot(i) => ed.doc.shots[i].left_out = !all,
+                    }
+                }
+            }
+            let (r, resp) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+            crate::timeline::expander(
+                ui.painter(),
+                r.center(),
+                open,
+                theme::egui_rgb(theme::MUTED),
+            );
+            let label = ui.add(
+                egui::Label::new(egui::RichText::new(&name).font(theme::semibold(13.0)))
+                    .sense(Sense::click())
+                    .truncate(),
+            );
+            ui.weak(format!("{ticked} of {}", items.len()));
+            if (resp.clicked() || label.clicked()) && !ed.project.collapsed.remove(&id) {
+                ed.project.collapsed.insert(id);
+            }
+        });
+    });
 }
 
 /// A past render's report in its own window: the results, or why it
@@ -3620,7 +4262,7 @@ fn render_view_label(ctx: &egui::Context, rest: Rect, ed: &Editor) {
 fn render_panel(
     ui: &mut egui::Ui,
     rate: TickRate,
-    demo_ready: bool,
+    tl: Option<&Timeline>,
     patch_warning: Option<&str>,
     cfg: &AppConfig,
     playback: &mut Playback,
@@ -3629,7 +4271,9 @@ fn render_panel(
     ed: &mut Editor,
     rec: &mut Recording,
 ) {
+    let demo_ready = tl.is_some();
     let busy = rec.rec.busy();
+    crate::look_test::set_column(ui.ctx(), ui.max_rect());
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Render").font(theme::semibold(17.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3650,37 +4294,58 @@ fn render_panel(
     let in_scope: Vec<CameraPath> = scope.iter().map(|&i| ed.doc.paths[i].clone()).collect();
     let estimate = scope_estimate(&ed.doc.render, rate, &in_scope, &shots);
     let seconds = queue_seconds(rate, &in_scope, &shots);
-    let mut items = render_checklist(&CheckInput {
-        rate,
-        demo_ready,
-        patch_warning,
-        checking: !rec.env.ready,
-        installs_error: rec.env.installs_error.as_deref(),
-        in_game_folder: rec.env.in_game_folder,
-        settings_error: ed.doc.render.validate().err().map(|e| format!("{e:#}")),
-        ffmpeg_missing: needs_ffmpeg(&ed.doc.render) && rec.env.ffmpeg.is_none(),
-        ffmpeg_found: rec.env.ffmpeg.is_some(),
-        custom_preset: RenderFormat::of(&ed.doc.render) == RenderFormat::Custom,
-        short_of_space: estimate.is_some_and(|(b, _)| rec.env.free.is_some_and(|f| b > f)),
-        paths: &ed.doc.paths,
-        scope: &scope,
-        shots: &shots,
-        visuals: &ed.doc.render.visuals.settings,
-        lut_exists: crate::files::is_file_cached,
-    });
+    let reshade = match crate::reshade_setup::shown(ui.ctx()) {
+        crate::reshade_setup::Status::Working => None,
+        crate::reshade_setup::Status::Installed(_) => Some(true),
+        crate::reshade_setup::Status::Missing(_) => Some(false),
+    };
+    let check = |scope: &[usize], shots: &[PovShot]| {
+        render_checklist(&CheckInput {
+            rate,
+            demo_ready,
+            patch_warning,
+            checking: !rec.env.ready,
+            installs_error: rec.env.installs_error.as_deref(),
+            hlae_too_old: rec.env.hlae_too_old.as_deref(),
+            in_game_folder: rec.env.in_game_folder,
+            settings_error: ed.doc.render.validate().err().map(|e| format!("{e:#}")),
+            ffmpeg_missing: needs_ffmpeg(&ed.doc.render) && rec.env.ffmpeg.is_none(),
+            ffmpeg_found: rec.env.ffmpeg.is_some(),
+            custom_preset: RenderFormat::of(&ed.doc.render) == RenderFormat::Custom,
+            short_of_space: estimate.is_some_and(|(b, _)| rec.env.free.is_some_and(|f| b > f)),
+            paths: &ed.doc.paths,
+            scope,
+            shots,
+            visuals: &ed.doc.render.visuals.settings,
+            lut_exists: crate::files::is_file_cached,
+            reshade,
+            game_reshade_ini: rec.env.game_reshade_ini.as_deref(),
+        })
+    };
+    let mut items = check(&scope, &shots);
+    // Test look of the selection is checked for it alone: other paths and
+    // shots, ticked or not, never block it (`look_test::blocked_reason`).
+    let (test_scope, test_shots) = selected_scope(&ed.doc, &ed.sel);
+    let mut test_items = check(&test_scope, &test_shots);
     items.extend(crate::wall_check::checklist(
         &ed.wall,
         &ed.doc.paths,
         &scope,
         rate,
     ));
+    // One CS2 at a time: a body capture owns the game and its settings.
+    if rec.bodies.lock().capturing.is_some() {
+        let line = CheckItem::problem(widgets::Dot::Error, "Capturing a body in CS2", None);
+        items.push(line.clone());
+        test_items.push(line);
+    }
 
     egui::Panel::bottom("render-footer")
         .resizable(false)
         .show(ui, |ui| {
             render_footer(
                 ui,
-                &items,
+                (&items, &test_items),
                 (scope.len(), shots.len()),
                 seconds,
                 playback,
@@ -3731,6 +4396,8 @@ fn render_panel(
             RenderTab::Look => {
                 let presets = rec.user.settings.all_visual_presets();
                 look_tab(ui, &mut rec.user, &mut r.visuals, &presets);
+                ui.add_space(6.0);
+                player_names_card(ui, tl, &mut ed.doc.names, &mut ed.project);
             }
             RenderTab::Advanced => advanced_settings(ui, &mut rec.user, r),
         }
@@ -3742,7 +4409,7 @@ fn render_panel(
 #[allow(clippy::too_many_arguments)]
 fn render_footer(
     ui: &mut egui::Ui,
-    items: &[CheckItem],
+    (items, test_items): (&[CheckItem], &[CheckItem]),
     (paths, shots): (usize, usize),
     seconds: f64,
     playback: &mut Playback,
@@ -3836,7 +4503,9 @@ fn render_footer(
         Some(Fix::OpenDemo) => {
             commands.write(AppCommand::OpenDemoDialog);
         }
-        Some(Fix::SetUpHlae) => windows.open_hlae(),
+        Some(Fix::SetUpHlae | Fix::InstallReShade) => windows.open_hlae(),
+        Some(Fix::UpdateHlae) => crate::hlae_setup::ask_to_update(),
+        Some(Fix::RenderSelected) => rec.request(RenderScope::Selected),
         Some(Fix::Paths) => windows.open_settings(SettingsPage::Paths),
         Some(Fix::ChooseFolder) => {
             commands.write(AppCommand::Pick(PickFor::RenderFolder));
@@ -3882,6 +4551,15 @@ fn render_footer(
     onboarding::anchor(ui.ctx(), onboarding::Anchor::RenderFooter, start.rect);
     if start.clicked() {
         rec.request(RenderScope::Queued);
+    }
+    if let Some(scope) = crate::look_test::buttons(
+        ui,
+        (items, test_items),
+        rec.env.ffmpeg.is_some(),
+        ed.sel.active_shot(&ed.doc).is_some() || ed.sel.active(&ed.doc).is_some(),
+        paths + shots > 0,
+    ) {
+        rec.tests.start(scope, &mut rec.start);
     }
     let w = ui.available_width();
     if ui
@@ -3930,9 +4608,13 @@ fn render_progress(ui: &mut egui::Ui, rec: &Recording) {
     let steps = progress_steps(&stage, matches!(guard, GuardStage::Waiting(_)), after);
     let fraction = render_progress_fraction(&steps, &stage);
     ui.add_space(6.0);
-    ui.label(
-        egui::RichText::new(format!("Rendering {}", rec.rec.label)).font(theme::semibold(15.0)),
-    );
+    let title = if rec.rec.test {
+        format!("Testing the look of {}", rec.rec.label)
+    } else {
+        format!("Rendering {}", rec.rec.label)
+    };
+    ui.label(egui::RichText::new(title).font(theme::semibold(15.0)));
+    crate::look_test::cancel_button(ui, &rec.rec);
     ui.add_space(4.0);
     ui.weak(rec.rec.output.display().to_string());
     let current = match &stage {
@@ -4436,8 +5118,7 @@ fn hud_help(m: HudMode) -> &'static str {
             "No HUD, but the kill feed stays (cl_drawhud 0, cl_drawhud_force_deathnotices 1)"
         }
         HudMode::CrosshairKillFeed => {
-            "The crosshair and the kill feed only (cl_drawhud 1, cl_draw_only_deathnotices 1). \
-             CS2 still shows the bomb-planted message"
+            "The crosshair and the kill feed only (cl_drawhud 1, cl_draw_only_deathnotices 1)"
         }
         HudMode::Game => "Leave the HUD as CS2 has it (your configs and commands still run)",
     }
@@ -4865,6 +5546,7 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
                 ));
         },
     );
+    dof_options(ui, &mut s.dof, id);
     let summary = hidden_summary(s);
     widgets::card(
         ui,
@@ -4895,7 +5577,11 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
                 &mut s.replace_names,
                 "Replace names with Player 1, Player 2, …",
             )
-            .on_hover_text("mirv_replace_name for every player, removed after the take");
+            .on_hover_text(
+                "In the recording (and the HUD mock-up that previews it): mirv_replace_name \
+                 for every player, removed after the take. Sightline's own lists keep real \
+                 or custom names.",
+            );
         },
     );
     grade_options(ui, &mut s.grade, id);
@@ -4906,6 +5592,109 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
             format!("Not checked in CS2 yet: {}", untested.join(", ")),
         );
     }
+}
+
+/// The Depth of field card's one-line summary.
+fn dof_summary(d: &DepthOfField) -> String {
+    if !d.on {
+        return "Off".into();
+    }
+    let d = d.sanitized();
+    format!(
+        "Focus {:.0} u ({:.1} m) · blur {:.0}%",
+        d.focus,
+        d.focus * sightline_hlae::reshade::METRES_PER_UNIT,
+        d.blur * 100.0
+    )
+}
+
+/// The Depth of field card (research §33): drawn in CS2 by ReShade, greyed
+/// with Install ReShade while ReShade isn't installed.
+fn dof_options(ui: &mut egui::Ui, d: &mut DepthOfField, id: &str) {
+    use crate::reshade_setup::{self, Status};
+    let status = reshade_setup::shown(ui.ctx());
+    let ready = matches!(status, Status::Installed(_));
+    let summary = dof_summary(d);
+    widgets::card(
+        ui,
+        &format!("look-dof-{id}"),
+        "Depth of field",
+        Some(&summary),
+        false,
+        false,
+        |ui| {
+            match &status {
+                Status::Installed(_) => {}
+                Status::Working => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Checking ReShade...");
+                    });
+                }
+                Status::Missing(why) => {
+                    // A folder that doesn't verify is reinstalled.
+                    let label = if why.is_some() {
+                        "Reinstall ReShade..."
+                    } else {
+                        "Install ReShade..."
+                    };
+                    ui.horizontal(|ui| {
+                        ui.colored_label(WARN, "Depth of field needs ReShade.");
+                        if ui.button(label).clicked() {
+                            reshade_setup::request_install(ui.ctx());
+                        }
+                    });
+                }
+            }
+            // Kept enabled while on, so a project with depth of field can turn
+            // it off without installing ReShade.
+            ui.add_enabled_ui(ready || d.on, |ui| {
+                ui.checkbox(&mut d.on, "Blur what's out of focus")
+                    .on_hover_text(
+                        "ReShade's CinematicDOF on HLAE's depth, in the recorded frames. \
+                     ReShade is loaded only for shots with this on.",
+                    );
+                ui.add_enabled_ui(d.on, |ui| {
+                    egui::Grid::new(("sightline-dof", id))
+                        .num_columns(2)
+                        .spacing(vec2(8.0, 4.0))
+                        .show(ui, |ui| {
+                            ui.label("Focus at");
+                            ui.add(
+                                egui::Slider::new(&mut d.focus, DOF_FOCUS_RANGE)
+                                    .logarithmic(true)
+                                    .clamping(egui::SliderClamping::Edits)
+                                    .suffix(" u")
+                                    .max_decimals(0),
+                            )
+                            .on_hover_text(
+                                "Distance from the camera that stays sharp, in game units \
+                                 (a player is 72 u tall). Only what's farther away blurs: \
+                                 the gun and anything nearer stay sharp. Fixed for the \
+                                 whole shot.",
+                            );
+                            ui.end_row();
+                            ui.label("Blur");
+                            ui.add(
+                                egui::Slider::new(&mut d.blur, 0.0..=1.0)
+                                    .clamping(egui::SliderClamping::Edits)
+                                    .custom_formatter(|v, _| format!("{:.0}%", v * 100.0))
+                                    .custom_parser(|t| {
+                                        t.trim()
+                                            .trim_end_matches('%')
+                                            .parse::<f64>()
+                                            .ok()
+                                            .map(|v| v / 100.0)
+                                    }),
+                            )
+                            .on_hover_text("A 100 mm lens from f/8 (0%) to f/1.4 (100%)");
+                            ui.end_row();
+                        });
+                });
+            });
+            ui.weak("Shown in CS2 and in the render, not in Sightline's own view.");
+        },
+    );
 }
 
 /// Where the `ui` system leaves a LUT picked for the Look card `id`
@@ -5435,7 +6224,9 @@ fn render_prompt(ctx: &egui::Context, ed: &mut Editor, rec: &mut Recording) {
             }
         });
     });
-    if modal.should_close() && go.is_none() {
+    // Install ReShade... in the Depth of field card opens the HLAE window,
+    // which would sit behind this modal: close the prompt instead.
+    if (modal.should_close() || crate::reshade_setup::install_requested(ctx)) && go.is_none() {
         go = Some(false);
     }
     if ask != rec.user.settings.ask_before_render {
@@ -5447,7 +6238,7 @@ fn render_prompt(ctx: &egui::Context, ed: &mut Editor, rec: &mut Recording) {
     if let Some(go) = go {
         rec.ask.0 = None;
         if go {
-            rec.start.write(StartRender { scope });
+            rec.start.write(StartRender { scope, test: false });
         }
     }
 }
@@ -6085,7 +6876,12 @@ fn combo<T: Copy + PartialEq + std::fmt::Debug>(
 const CONTROL_GROUPS: [(&str, &[Action]); 4] = [
     (
         "Camera",
-        &[Action::ToggleCamera, Action::PrevPlayer, Action::NextPlayer],
+        &[
+            Action::ToggleCamera,
+            Action::PrevPlayer,
+            Action::NextPlayer,
+            Action::ToggleGuides,
+        ],
     ),
     (
         "Keyframes",
@@ -6101,6 +6897,8 @@ const CONTROL_GROUPS: [(&str, &[Action]); 4] = [
             Action::Copy,
             Action::Paste,
             Action::DuplicatePath,
+            Action::MoveItemUp,
+            Action::MoveItemDown,
         ],
     ),
     (
@@ -6247,6 +7045,22 @@ fn key_cap(ui: &mut egui::Ui, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_end_is_cut_only_when_the_body_is_turned_off() {
+        let end = Tick::new(900.0);
+        // Shown (any demo, a follow shot without the body): untouched.
+        assert_eq!(body_off_end(end, Some(599), false), end);
+        assert_eq!(body_off_end(end, None, true), end);
+        // Turned off by the checkbox or the Camera card's Reset (which
+        // clears `body` too: `FollowCamera::default()`).
+        assert_eq!(FollowCamera::default().body, None);
+        assert_eq!(body_off_end(end, Some(599), true), Tick::new(599.0));
+        assert_eq!(
+            body_off_end(Tick::new(500.0), Some(599), true),
+            Tick::new(500.0)
+        );
+    }
     use sightline_hlae::render::FrameProgress;
 
     /// Every ranged number field and slider in the app's UI, by source:
@@ -6444,6 +7258,7 @@ mod tests {
             patch_warning: None,
             checking: false,
             installs_error: None,
+            hlae_too_old: None,
             in_game_folder: false,
             settings_error: None,
             ffmpeg_missing: false,
@@ -6455,7 +7270,201 @@ mod tests {
             shots: &[],
             visuals: Box::leak(Box::default()),
             lut_exists: |p| p.ends_with("film.cube"),
+            reshade: Some(true),
+            game_reshade_ini: None,
         }
+    }
+
+    #[test]
+    fn test_look_of_the_selection_is_blocked_only_by_its_own_problems() {
+        let test_blocked = |items: &[CheckItem], reel: bool| {
+            crate::look_test::blocked_reason(items, reel, &[]).is_some()
+        };
+        // "Short" has one key of the two it needs; "Ready" is fine.
+        let paths = [path("Short", &[100]), path("Ready", &[300, 400])];
+        let queue = render_checklist(&input(&paths, &[0, 1]));
+        // The queue (Test all looks, Start render) is blocked by "Short".
+        assert!(test_blocked(&queue, true), "{queue:?}");
+        // Test look of "Ready" alone: the other path doesn't block it,
+        // ticked or not.
+        let ready = render_checklist(&input(&paths, &[1]));
+        assert!(!test_blocked(&ready, false), "{ready:?}");
+        // A selected shot, with nothing ticked: fine.
+        let shot = PovShot::new(
+            "Entry",
+            sightline_core::pov::STEAMID64_BASE + 22,
+            Tick::from_int(100),
+            Tick::from_int(400),
+        );
+        let shots = [shot];
+        let one = render_checklist(&CheckInput {
+            shots: &shots,
+            ..input(&paths, &[])
+        });
+        assert!(!test_blocked(&one, false), "{one:?}");
+        // Test look of "Short" itself: blocked, with its reason.
+        let short = render_checklist(&input(&paths, &[0]));
+        assert!(test_blocked(&short, false));
+        assert!(
+            short
+                .iter()
+                .any(|i| i.blocks() && i.text.contains("Short needs 1 more key"))
+        );
+        // Install-level lines still block a single test.
+        let no_hlae = render_checklist(&CheckInput {
+            installs_error: Some("no HLAE"),
+            ..input(&paths, &[1])
+        });
+        assert!(test_blocked(&no_hlae, false));
+        // The render folder doesn't matter to a test (it records in temp).
+        let in_game = render_checklist(&CheckInput {
+            in_game_folder: true,
+            ..input(&paths, &[1])
+        });
+        assert!(in_game.iter().any(CheckItem::blocks));
+        assert!(!test_blocked(&in_game, false));
+    }
+
+    #[test]
+    fn a_graded_render_needs_space_for_the_retouch_copy() {
+        let rate = TickRate::CS2_DEMO;
+        let mut s = RenderSettings::default();
+        RenderFormat::Tga.apply(&mut s);
+        let paths = [path("Long", &[100, 1100]), path("Short", &[2000, 2200])];
+        let (plain, n) = scope_estimate(&s, rate, &paths, &[]).unwrap();
+        let mut graded = paths.clone();
+        let mut v = Visuals::default();
+        v.settings.grade.contrast = 1.2;
+        graded[1].visuals = Some(v);
+        let (more, m) = scope_estimate(&s, rate, &graded, &[]).unwrap();
+        assert_eq!(n, m, "the frames recorded are the same");
+        // The graded path's frames once more (only it is retouched).
+        let short = sightline_hlae::output::batch_frames(&paths[1..], rate, s.fps);
+        assert_eq!(more, plain + estimate_bytes(&s, short).unwrap());
+        // Graded project-wide: the largest take is counted once more.
+        s.visuals.settings.grade.contrast = 1.2;
+        let (all, _) = scope_estimate(&s, rate, &paths, &[]).unwrap();
+        let long = sightline_hlae::output::batch_frames(&paths[..1], rate, s.fps);
+        assert_eq!(all, plain + estimate_bytes(&s, long).unwrap());
+    }
+
+    #[test]
+    fn a_graded_pov_shots_estimate_counts_its_lead_in() {
+        let rate = TickRate::CS2_DEMO;
+        let mut s = RenderSettings::default();
+        RenderFormat::Tga.apply(&mut s);
+        s.fps = 60.0;
+        // 2 s at 64 tick/s.
+        let mut shot = PovShot::new(
+            "Entry",
+            sightline_core::pov::STEAMID64_BASE + 22,
+            Tick::from_int(1600),
+            Tick::from_int(1728),
+        );
+        let (_, n) = scope_estimate(&s, rate, &[], std::slice::from_ref(&shot)).unwrap();
+        // 120 frames, both ends, and the 3 lead-in frames, as the job expects.
+        assert_eq!(n, 124);
+        let mut v = Visuals::default();
+        v.settings.grade.contrast = 1.2;
+        shot.visuals = Some(v);
+        let (graded, m) = scope_estimate(&s, rate, &[], &[shot]).unwrap();
+        assert_eq!(m, 124);
+        // The retouch copy counts the lead-in too.
+        assert_eq!(graded, estimate_bytes(&s, 2 * 124).unwrap());
+    }
+
+    #[test]
+    fn the_selected_scope_is_the_shot_else_the_active_path() {
+        let mut doc = Document::default();
+        doc.paths.push(path("A", &[100, 200]));
+        doc.paths.push(path("B", &[300, 400]));
+        doc.paths[1].left_out = true;
+        let mut sel = Selection::default();
+        sel.path = 1;
+        assert_eq!(selected_scope(&doc, &sel), (vec![1], vec![]));
+        doc.shots.push(PovShot::new(
+            "S",
+            sightline_core::pov::STEAMID64_BASE + 22,
+            Tick::from_int(10),
+            Tick::from_int(90),
+        ));
+        sel.shot = Some(0);
+        let (p, s) = selected_scope(&doc, &sel);
+        assert!(p.is_empty() && s.len() == 1);
+        sel = Selection::default();
+        sel.path = 9;
+        assert_eq!(selected_scope(&doc, &sel), (vec![], vec![]));
+    }
+
+    #[test]
+    fn checklist_needs_reshade_and_one_depth_of_field_per_launch() {
+        let paths = [path("Entry", &[100, 200]), path("Exit", &[300, 400])];
+        let with = |focus: f64| {
+            let mut v = Visuals::default();
+            v.settings.dof.on = true;
+            v.settings.dof.focus = focus;
+            Some(v)
+        };
+        let mut blurred = paths.clone();
+        blurred[0].visuals = with(300.0);
+        let items = render_checklist(&input(&blurred, &[0, 1]));
+        assert!(!items.iter().any(CheckItem::blocks), "{items:?}");
+        assert!(
+            items
+                .iter()
+                .any(|i| i.text == "ReShade ready for depth of field")
+        );
+        let items = render_checklist(&CheckInput {
+            reshade: Some(false),
+            ..input(&blurred, &[0, 1])
+        });
+        let line = items
+            .iter()
+            .find(|i| i.fix == Some(Fix::InstallReShade))
+            .unwrap();
+        assert!(line.blocks());
+        let items = render_checklist(&CheckInput {
+            reshade: None,
+            ..input(&blurred, &[0, 1])
+        });
+        assert!(items.iter().any(|i| i.dot == widgets::Dot::Busy));
+        // A ReShade.ini beside cs2.exe blocks depth of field, and only it.
+        let ini = std::path::Path::new(r"C:\CS2\game\bin\win64\ReShade.ini");
+        let items = render_checklist(&CheckInput {
+            game_reshade_ini: Some(ini),
+            ..input(&blurred, &[0, 1])
+        });
+        let line = items
+            .iter()
+            .find(|i| i.text.starts_with("Rename or move"))
+            .unwrap();
+        assert!(line.blocks());
+        assert!(
+            line.text
+                .ends_with(r"win64\ReShade.ini to use depth of field")
+        );
+        let items = render_checklist(&CheckInput {
+            game_reshade_ini: Some(ini),
+            ..input(&paths, &[0, 1])
+        });
+        assert!(!items.iter().any(|i| i.text.starts_with("Rename or move")));
+        // Two values in one launch: refused, with "Render selected".
+        blurred[1].visuals = with(900.0);
+        let items = render_checklist(&input(&blurred, &[0, 1]));
+        let line = items
+            .iter()
+            .find(|i| i.fix == Some(Fix::RenderSelected))
+            .unwrap();
+        assert!(line.blocks() && line.text.contains("separate renders"));
+        // Unticking one leaves one value.
+        let items = render_checklist(&input(&blurred, &[1]));
+        assert!(!items.iter().any(CheckItem::blocks), "{items:?}");
+        // Nothing with depth of field: no ReShade line at all.
+        let items = render_checklist(&CheckInput {
+            reshade: Some(false),
+            ..input(&paths, &[0, 1])
+        });
+        assert!(!items.iter().any(|i| i.text.contains("ReShade")));
     }
 
     #[test]
@@ -6535,6 +7544,28 @@ mod tests {
         let empty = [path("Empty", &[])];
         let items = render_checklist(&input(&empty, &[0]));
         assert!(items.iter().any(|i| i.text == "Empty needs 2 more keys"));
+    }
+
+    #[test]
+    fn checklist_offers_the_hlae_update_when_hlae_is_too_old() {
+        let paths = [path("Entry", &[100, 200])];
+        let mut c = input(&paths, &[0]);
+        c.hlae_too_old = Some("HLAE 2.190.0 is too old");
+        let items = render_checklist(&c);
+        let old = items
+            .iter()
+            .find(|i| i.text.starts_with("HLAE is too old"))
+            .expect("too-old line");
+        assert!(old.blocks());
+        assert_eq!(old.fix, Some(Fix::UpdateHlae));
+        assert_eq!(Fix::UpdateHlae.label(), "Update HLAE");
+        assert_eq!(old.tip.as_deref(), Some("HLAE 2.190.0 is too old"));
+        assert!(old.text.contains("2.191.0"), "{}", old.text);
+        assert!(!items.iter().any(|i| i.text == "HLAE and CS2 found"));
+        // Not found wins: the fix is then the paths.
+        c.installs_error = Some("HLAE not found");
+        let items = render_checklist(&c);
+        assert!(!items.iter().any(|i| i.text.starts_with("HLAE is too old")));
     }
 
     #[test]

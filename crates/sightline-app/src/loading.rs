@@ -1654,6 +1654,7 @@ fn prompt(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     fn loaded() -> Inputs {
         Inputs {
@@ -2339,14 +2340,8 @@ mod tests {
         assert_eq!(c.get(), (2, 3));
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "sightline-loading-test-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> TestDir {
+        TestDir::new(&format!("loading-test-{name}"))
     }
 
     #[test]

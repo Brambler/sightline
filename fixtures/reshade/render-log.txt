@@ -1,0 +1,32 @@
+09:46:45:991 [31024] | INFO  | Initializing crosire's ReShade version '6.9.1.2251' (64-bit) loaded from '<path>\dxgi.dll' into '<path>\cs2.exe' (0xCB069B3) ...
+09:46:46:050 [31024] | INFO  | Initialized.
+09:46:50:082 [ 4016] | INFO  | Searching for add-ons (*.addon, *.addon64) in '<path>\addons' ...
+09:46:50:082 [ 4016] | INFO  | Loading add-on from '<path>\ReShade_advancedfx.addon' ...
+09:46:50:083 [ 4016] | INFO  | Registered add-on "ReShade_advancedfx" v1.4.1.0 using ReShade API version 16.
+09:46:50:566 [ 4016] | INFO  | Using feature level b100.
+09:46:50:567 [ 4016] | INFO  | Unloading add-on "ReShade_advancedfx" ...
+09:46:50:569 [ 4016] | INFO  | Unregistered add-on "ReShade_advancedfx".
+09:46:50:636 [ 4016] | INFO  | Searching for add-ons (*.addon, *.addon64) in '<path>\addons' ...
+09:46:50:636 [ 4016] | INFO  | Loading add-on from '<path>\ReShade_advancedfx.addon' ...
+09:46:50:638 [ 4016] | INFO  | Registered add-on "ReShade_advancedfx" v1.4.1.0 using ReShade API version 16.
+09:46:50:950 [ 4016] | INFO  | Using feature level b100.
+09:46:51:686 [ 3876] | INFO  | Successfully compiled '<path>\CinematicDOF.fx' in 0.459000 s.
+09:47:06:085 [29204] | ERROR | Source 'monochrome_gaussnoise.png' for texture 'V__CinematicDOF__texCDNoise' was not found in any of the texture search paths!
+09:47:06:085 [29204] | ERROR | Source 'bokehshapes/moyheart.png' for texture 'V__CinematicDOF__texBokehShape1' was not found in any of the texture search paths!
+09:47:06:085 [29204] | ERROR | Source 'bokehshapes/hex.png' for texture 'V__CinematicDOF__texBokehShape2' was not found in any of the texture search paths!
+09:47:06:086 [29204] | ERROR | Source 'bokehshapes/fringy_soft_chr_rb.png' for texture 'V__CinematicDOF__texBokehShape3' was not found in any of the texture search paths!
+09:47:06:087 [29204] | ERROR | Source 'bokehshapes/hex_fringy_soft.png' for texture 'V__CinematicDOF__texBokehShape4' was not found in any of the texture search paths!
+09:47:06:087 [29204] | ERROR | Source 'bokehshapes/cutestar.png' for texture 'V__CinematicDOF__texBokehShape5' was not found in any of the texture search paths!
+09:47:06:087 [29204] | ERROR | Source 'bokehshapes/square.png' for texture 'V__CinematicDOF__texBokehShape6' was not found in any of the texture search paths!
+09:47:12:739 [19376] | INFO  | Successfully compiled '<path>\CinematicDOF.fx' permutation in 0.286000 s.
+09:47:12:807 [29204] | ERROR | Source 'monochrome_gaussnoise.png' for texture 'V__CinematicDOF__texCDNoise' was not found in any of the texture search paths!
+09:47:12:807 [29204] | ERROR | Source 'bokehshapes/moyheart.png' for texture 'V__CinematicDOF__texBokehShape1' was not found in any of the texture search paths!
+09:47:12:808 [29204] | ERROR | Source 'bokehshapes/hex.png' for texture 'V__CinematicDOF__texBokehShape2' was not found in any of the texture search paths!
+09:47:12:808 [29204] | ERROR | Source 'bokehshapes/fringy_soft_chr_rb.png' for texture 'V__CinematicDOF__texBokehShape3' was not found in any of the texture search paths!
+09:47:12:808 [29204] | ERROR | Source 'bokehshapes/hex_fringy_soft.png' for texture 'V__CinematicDOF__texBokehShape4' was not found in any of the texture search paths!
+09:47:12:808 [29204] | ERROR | Source 'bokehshapes/cutestar.png' for texture 'V__CinematicDOF__texBokehShape5' was not found in any of the texture search paths!
+09:47:12:809 [29204] | ERROR | Source 'bokehshapes/square.png' for texture 'V__CinematicDOF__texBokehShape6' was not found in any of the texture search paths!
+09:47:28:050 [ 4016] | INFO  | Unregistered add-on "ReShade_advancedfx".
+09:47:28:329 [ 4016] | INFO  | Exiting ...
+09:47:28:330 [ 4016] | INFO  | Uninstalling 48 hook(s) ...
+09:47:28:360 [ 4016] | INFO  | Finished exiting.

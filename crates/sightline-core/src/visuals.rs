@@ -25,8 +25,8 @@ pub enum HudMode {
     /// feed.
     KillFeed,
     /// `cl_drawhud 1`, `cl_draw_only_deathnotices 1`: the crosshair and
-    /// the kill feed ("used for moviemaking"). CS2 still shows the
-    /// bomb-planted message (research §22.11).
+    /// the kill feed ("used for moviemaking"). CS2's centre alerts are
+    /// hidden, as in every HUD but the game's (research §12).
     CrosshairKillFeed,
     /// Leave the HUD as CS2, the configs and the commands have it.
     Game,
@@ -255,6 +255,53 @@ pub const DEFAULT_FIXED_EXPOSURE: f64 = 1.0;
 /// The range the UI offers for [`Exposure::Fixed`].
 pub const EXPOSURE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=4.0;
 
+/// Depth of field, drawn in CS2 by ReShade's CinematicDOF on HLAE's depth
+/// (research §33). Off by default; ReShade is loaded only for shots that
+/// have it on.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DepthOfField {
+    pub on: bool,
+    /// The distance in focus, in Source units from the camera.
+    pub focus: f64,
+    /// How strong the blur is, 0 (slight) to 1 (strong).
+    pub blur: f64,
+}
+
+/// The focus distances CinematicDOF can reach in CS2, in Source units
+/// (`sightline_hlae::reshade::FOCUS_RANGE_UNITS`, research §33.5).
+pub const DOF_FOCUS_RANGE: std::ops::RangeInclusive<f64> = 11.0..=5_400.0;
+
+impl Default for DepthOfField {
+    fn default() -> Self {
+        Self {
+            on: false,
+            focus: 300.0,
+            blur: 0.5,
+        }
+    }
+}
+
+impl DepthOfField {
+    /// The focus and blur as used: clamped to their ranges, a value that
+    /// isn't a number taken as the default.
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        let fix = |v: f64, r: &std::ops::RangeInclusive<f64>, or: f64| {
+            if v.is_finite() {
+                v.clamp(*r.start(), *r.end())
+            } else {
+                or
+            }
+        };
+        Self {
+            on: self.on,
+            focus: fix(self.focus, &DOF_FOCUS_RANGE, d.focus),
+            blur: fix(self.blur, &(0.0..=1.0), d.blur),
+        }
+    }
+}
+
 /// Everything a render shows besides the scene. Every field has a default,
 /// so older files still load.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -308,6 +355,8 @@ pub struct VisualSettings {
     /// Brightness, contrast, saturation and a LUT, put on by FFmpeg after
     /// CS2 closes (research §23.13).
     pub grade: ColourGrade,
+    /// Depth of field through ReShade (research §33).
+    pub dof: DepthOfField,
 }
 
 impl Default for VisualSettings {
@@ -334,6 +383,7 @@ impl Default for VisualSettings {
             replace_names: false,
             crosshair: CrosshairChoice::Own,
             grade: ColourGrade::default(),
+            dof: DepthOfField::default(),
         }
     }
 }
@@ -344,8 +394,10 @@ impl VisualSettings {
     /// radar, kill feed options, viewmodel, sky swap and tint, fog,
     /// exposure and replaced names were checked on 2026-12-02, no flash
     /// and no post-processing on 2026-12-03 at real flashbangs; clouds off
-    /// had no cloud layer to act on (research §23.9). `pov`: the shot is a POV shot; the crosshair
-    /// options act only then.
+    /// had no cloud layer to act on (research §23.9); depth of field in
+    /// renders, Play in CS2, follow shots and switched on mid-batch on
+    /// 2026-12-21 (research §33.13). `pov`: the shot is a POV shot; the
+    /// crosshair options act only then.
     pub fn untested(&self, pov: bool) -> Vec<&'static str> {
         let mut out = Vec::new();
         if !self.sky_clouds {
@@ -473,6 +525,31 @@ mod tests {
         assert!(v.sky_clouds && v.sky_tint.is_none() && v.sky_brightness == 1.0);
         assert_eq!(v.exposure, Exposure::Auto);
         assert!(v.untested(true).is_empty(), "the default is all tested");
+    }
+
+    #[test]
+    fn depth_of_field_is_off_by_default_and_kept_in_range() {
+        let v = VisualSettings::default();
+        assert!(!v.dof.on);
+        let d = DepthOfField {
+            on: true,
+            focus: f64::NAN,
+            blur: 7.0,
+        }
+        .sanitized();
+        assert_eq!((d.on, d.focus, d.blur), (true, 300.0, 1.0));
+        let d = DepthOfField {
+            on: true,
+            focus: 1.0,
+            blur: -1.0,
+        }
+        .sanitized();
+        assert_eq!((d.focus, d.blur), (*DOF_FOCUS_RANGE.start(), 0.0));
+        // Checked in CS2 (research §33.13): no longer listed.
+        let mut v = VisualSettings::default();
+        v.dof.on = true;
+        assert!(v.untested(true).is_empty());
+        assert!(v.untested(false).is_empty());
     }
 
     #[test]

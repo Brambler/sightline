@@ -56,6 +56,11 @@ pub struct PovShot {
     /// files have no field: everything is queued.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub left_out: bool,
+    /// Sightline's stable id for the project's shot list (project format
+    /// 5). 0 means not given one yet; the project gives each shot a unique
+    /// id.
+    #[serde(default, skip_serializing_if = "crate::is_zero")]
+    pub id: u32,
 }
 
 /// The shortest shot: one tick to the next.
@@ -74,6 +79,7 @@ impl PovShot {
             visuals: None,
             follow: None,
             left_out: false,
+            id: 0,
         };
         shot.normalize();
         shot
@@ -158,6 +164,45 @@ pub struct FollowCamera {
     /// the aim, 0 to 1: 1 looks up and down with the player, 0 keeps the
     /// camera level.
     pub follow_pitch: f64,
+    /// Stay on the body after death (research §30): the camera rides this
+    /// point of the ragdoll, keeping the eye's offset from it at the death,
+    /// with the aim held. `None` ends the shot at the death. Older files
+    /// have no field.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<BodyMount>,
+}
+
+/// The point of a dead player's body a follow camera rides (research §30).
+/// Each is one of the agents' model attachments, read in CS2 from the dead
+/// pawn; there is no pelvis attachment.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BodyMount {
+    /// The head (`clip_limit`).
+    #[default]
+    Head,
+    /// The upper back (`c4`, on `spine_3`): steadier than the head.
+    Back,
+}
+
+impl BodyMount {
+    /// Both, in the order the app offers them.
+    pub const ALL: [Self; 2] = [Self::Head, Self::Back];
+
+    /// The model attachment it reads.
+    pub fn attachment(self) -> &'static str {
+        match self {
+            Self::Head => "clip_limit",
+            Self::Back => "c4",
+        }
+    }
+
+    /// The name shown in the app.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Head => "Head",
+            Self::Back => "Back",
+        }
+    }
 }
 
 /// What a follow camera points at.
@@ -182,6 +227,7 @@ pub const SHOULDER: FollowCamera = FollowCamera {
     tilt: 0.0,
     roll: 0.0,
     follow_pitch: 1.0,
+    body: None,
 };
 
 /// Named framings offered in the app: (name, what it looks like, camera).
@@ -355,6 +401,7 @@ impl FollowCamera {
     pub fn framed_as(&self, framing: &FollowCamera) -> FollowCamera {
         FollowCamera {
             smoothing: self.smoothing,
+            body: self.body,
             ..*framing
         }
     }
@@ -374,8 +421,8 @@ impl FollowCamera {
     }
 
     /// Seconds of aim history that bring an [`AimSmoother`] to within
-    /// e^-8 of where it would be with any longer history: the app's preview
-    /// smooths over this much before the tick it shows.
+    /// e^-8 of where it would be with any longer history. (The app's
+    /// preview steps from the shot's start instead, `follow_aim`.)
     pub fn warmup(&self) -> f64 {
         8.0 * self.smoothing.clamp(0.0, MAX_SMOOTHING)
     }
@@ -397,6 +444,11 @@ pub struct AimSmoother {
 }
 
 impl AimSmoother {
+    /// The smoothed aim after the last step, `None` before the first.
+    pub fn aim(&self) -> Option<(f64, f64)> {
+        self.aim
+    }
+
     /// Smooth towards `pitch`/`yaw` over `dt` seconds with time constant
     /// `tau` (0: no smoothing). Returns the smoothed pitch and yaw, yaw in
     /// [-180, 180).

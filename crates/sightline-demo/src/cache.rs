@@ -32,7 +32,7 @@ const MAGIC: &[u8; 4] = b"SLTL";
 /// 3: body yaw, agent, crouched and airborne per sample (Phase 8).
 /// 4: eye height per sample (POV preview, research §22.10).
 /// 6: the weapon in hand per sample (player models, research §19.10).
-const FORMAT_VERSION: u32 = 6;
+pub(crate) const FORMAT_VERSION: u32 = 6;
 const EXTENSION: &str = "sltimeline";
 
 /// `%LOCALAPPDATA%\Sightline\cache` on Windows, `$XDG_CACHE_HOME/sightline`
@@ -62,12 +62,12 @@ pub struct Loaded {
 
 /// Identity of the demo file the cache must match.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Stamp {
-    size: u64,
-    mtime_ns: u64,
+pub(crate) struct Stamp {
+    pub(crate) size: u64,
+    pub(crate) mtime_ns: u64,
 }
 
-fn stamp(demo: &Path) -> Result<Stamp> {
+pub(crate) fn stamp(demo: &Path) -> Result<Stamp> {
     let meta = fs::metadata(demo).with_context(|| format!("reading {}", demo.display()))?;
     let mtime_ns = meta
         .modified()
@@ -81,7 +81,7 @@ fn stamp(demo: &Path) -> Result<Stamp> {
 }
 
 /// FNV-1a 64, stable across Rust versions (unlike `DefaultHasher`).
-fn fnv1a64(bytes: &[u8]) -> u64 {
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
         (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
     })
@@ -388,60 +388,60 @@ fn grenade_kind(c: u8) -> GrenadeKind {
 }
 
 #[derive(Default)]
-struct Writer(Vec<u8>);
+pub(crate) struct Writer(pub(crate) Vec<u8>);
 
 impl Writer {
-    fn u8(&mut self, v: u8) {
+    pub(crate) fn u8(&mut self, v: u8) {
         self.0.push(v);
     }
-    fn u16(&mut self, v: u16) {
+    pub(crate) fn u16(&mut self, v: u16) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn u32(&mut self, v: u32) {
+    pub(crate) fn u32(&mut self, v: u32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn i32(&mut self, v: i32) {
+    pub(crate) fn i32(&mut self, v: i32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn u64(&mut self, v: u64) {
+    pub(crate) fn u64(&mut self, v: u64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn f32(&mut self, v: f32) {
+    pub(crate) fn f32(&mut self, v: f32) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn f64(&mut self, v: f64) {
+    pub(crate) fn f64(&mut self, v: f64) {
         self.0.extend_from_slice(&v.to_le_bytes());
     }
-    fn vec3(&mut self, v: [f32; 3]) {
+    pub(crate) fn vec3(&mut self, v: [f32; 3]) {
         v.into_iter().for_each(|c| self.f32(c));
     }
-    fn len(&mut self, n: usize) {
+    pub(crate) fn len(&mut self, n: usize) {
         self.u32(u32::try_from(n).expect("list under 4G items"));
     }
-    fn str(&mut self, s: &str) {
+    pub(crate) fn str(&mut self, s: &str) {
         self.len(s.len());
         self.0.extend_from_slice(s.as_bytes());
     }
-    fn opt_u64(&mut self, v: Option<u64>) {
+    pub(crate) fn opt_u64(&mut self, v: Option<u64>) {
         self.u8(u8::from(v.is_some()));
         self.u64(v.unwrap_or(0));
     }
-    fn opt_i32(&mut self, v: Option<i32>) {
+    pub(crate) fn opt_i32(&mut self, v: Option<i32>) {
         self.u8(u8::from(v.is_some()));
         self.i32(v.unwrap_or(0));
     }
-    fn opt_u16(&mut self, v: Option<u16>) {
+    pub(crate) fn opt_u16(&mut self, v: Option<u16>) {
         self.u8(u8::from(v.is_some()));
         self.u16(v.unwrap_or(0));
     }
 }
 
-struct Reader<'a> {
-    b: &'a [u8],
+pub(crate) struct Reader<'a> {
+    pub(crate) b: &'a [u8],
 }
 
 impl<'a> Reader<'a> {
-    fn take(&mut self, n: usize) -> Result<&'a [u8]> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8]> {
         if self.b.len() < n {
             bail!("truncated cache");
         }
@@ -449,55 +449,58 @@ impl<'a> Reader<'a> {
         self.b = rest;
         Ok(head)
     }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N]> {
         Ok(self.take(N)?.try_into().expect("take returned N bytes"))
     }
-    fn u8(&mut self) -> Result<u8> {
+    pub(crate) fn u8(&mut self) -> Result<u8> {
         Ok(self.take(1)?[0])
     }
-    fn u16(&mut self) -> Result<u16> {
+    pub(crate) fn u16(&mut self) -> Result<u16> {
         Ok(u16::from_le_bytes(self.array()?))
     }
-    fn u32(&mut self) -> Result<u32> {
+    pub(crate) fn u32(&mut self) -> Result<u32> {
         Ok(u32::from_le_bytes(self.array()?))
     }
-    fn i32(&mut self) -> Result<i32> {
+    pub(crate) fn i32(&mut self) -> Result<i32> {
         Ok(i32::from_le_bytes(self.array()?))
     }
-    fn u64(&mut self) -> Result<u64> {
+    pub(crate) fn u64(&mut self) -> Result<u64> {
         Ok(u64::from_le_bytes(self.array()?))
     }
-    fn f32(&mut self) -> Result<f32> {
+    pub(crate) fn f32(&mut self) -> Result<f32> {
         Ok(f32::from_le_bytes(self.array()?))
     }
-    fn f64(&mut self) -> Result<f64> {
+    pub(crate) fn f64(&mut self) -> Result<f64> {
         Ok(f64::from_le_bytes(self.array()?))
     }
-    fn vec3(&mut self) -> Result<[f32; 3]> {
+    pub(crate) fn vec3(&mut self) -> Result<[f32; 3]> {
         Ok([self.f32()?, self.f32()?, self.f32()?])
     }
-    fn str(&mut self) -> Result<String> {
+    pub(crate) fn str(&mut self) -> Result<String> {
         let n = self.u32()? as usize;
         Ok(std::str::from_utf8(self.take(n)?)?.to_owned())
     }
-    fn opt_u64(&mut self) -> Result<Option<u64>> {
+    pub(crate) fn opt_u64(&mut self) -> Result<Option<u64>> {
         let some = self.u8()? != 0;
         let v = self.u64()?;
         Ok(some.then_some(v))
     }
-    fn opt_i32(&mut self) -> Result<Option<i32>> {
+    pub(crate) fn opt_i32(&mut self) -> Result<Option<i32>> {
         let some = self.u8()? != 0;
         let v = self.i32()?;
         Ok(some.then_some(v))
     }
-    fn opt_u16(&mut self) -> Result<Option<u16>> {
+    pub(crate) fn opt_u16(&mut self) -> Result<Option<u16>> {
         let some = self.u8()? != 0;
         let v = self.u16()?;
         Ok(some.then_some(v))
     }
     /// A u32 count, then that many items. The count is checked against the
     /// remaining bytes so a corrupt file cannot request a huge allocation.
-    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+    pub(crate) fn list<T>(
+        &mut self,
+        mut item: impl FnMut(&mut Self) -> Result<T>,
+    ) -> Result<Vec<T>> {
         let n = self.u32()? as usize;
         if n > self.b.len() {
             bail!("truncated cache");
@@ -597,11 +600,28 @@ mod tests {
         ])
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
+    /// `%TEMP%\sightline-test-<name>-<pid>`, removed when the test ends,
+    /// passed or failed.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
         let d = std::env::temp_dir().join(format!("sightline-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
-        d
+        TempDir(d)
     }
 
     #[test]
@@ -619,7 +639,7 @@ mod tests {
         let mut out = Vec::new();
         back.players_at(Tick::new(7.0), &mut out);
         assert_eq!(out[0].pos[0], 2.5);
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(&*dir).unwrap();
     }
 
     #[test]
@@ -636,7 +656,7 @@ mod tests {
             mtime_ns: 3,
         };
         assert!(read_cache(&path, other).unwrap().is_none());
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(&*dir).unwrap();
     }
 
     #[test]
@@ -651,7 +671,7 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
         assert!(read_cache(&path, st).is_err());
-        fs::remove_dir_all(dir).unwrap();
+        fs::remove_dir_all(&*dir).unwrap();
     }
 
     #[test]

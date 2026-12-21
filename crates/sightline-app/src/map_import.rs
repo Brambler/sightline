@@ -1067,6 +1067,7 @@ fn poll_import(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn a_worker_publishes_once_even_when_it_panics() {
@@ -1182,14 +1183,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "sightline-import-test-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> TestDir {
+        TestDir::new(&format!("import-test-{name}"))
     }
 
     /// A fake CS2 install with one map VPK; returns cs2.exe.

@@ -67,11 +67,16 @@ fn capture(
     mut cap: ResMut<Capture>,
     status: Res<DemoStatus>,
     map: Res<MapStatus>,
-    (import, models): (Res<MapImport>, Res<PlayerModels>),
-    (textures, hlae, model_textures): (
+    (import, models, tests): (
+        Res<MapImport>,
+        Res<PlayerModels>,
+        Option<Res<crate::look_test::LookTests>>,
+    ),
+    (textures, hlae, model_textures, reshade): (
         Res<MapTextures>,
         Res<HlaeSetup>,
         Res<crate::model_textures::ModelTextures>,
+        Option<Res<crate::reshade_setup::ReShadeSetup>>,
     ),
     pipelines: Res<PipelinesReady>,
 ) {
@@ -85,7 +90,9 @@ fn capture(
         && !matches!(*map, MapStatus::Loading { .. })
         && textures.state != TextureState::Reading
         && !model_textures.is_reading()
-        && !hlae.is_working();
+        && !hlae.is_working()
+        && !reshade.is_some_and(|r| r.is_working())
+        && !tests.is_some_and(|t| t.working());
     if !settled {
         cap.frames = 0;
         return;

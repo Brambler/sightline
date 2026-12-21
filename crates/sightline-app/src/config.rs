@@ -71,6 +71,14 @@ Options:
                      fails its checks)
   --render-all       Like --render, but record every camera path and POV shot
                      in the project, in one CS2 launch
+  --play-in-cs2      Once the demo is loaded, show the selected POV shot, else
+                     the active camera path, in CS2 (Play in CS2; CS2 stays
+                     open until closed)
+  --test-look        Once the demo is loaded, test the look of the selected POV
+                     shot, else the active camera path: 2 s recorded in CS2
+                     with its look and plain, then shown (with --screenshot,
+                     the result is captured)
+  --test-all-looks   Like --test-look, for every ticked path and POV shot
   --render-dir <DIR> Where render folders go (default: the project's output
                      folder, else %TEMP%\\Sightline\\renders)
   --import-map       If the map folder has no glTF for the demo's map, export
@@ -105,6 +113,12 @@ pub struct Args {
     pub render: bool,
     pub render_all: bool,
     pub render_dir: Option<PathBuf>,
+    /// `--play-in-cs2`: Play the selection once the demo is loaded.
+    pub play_in_cs2: bool,
+    /// `--test-look`: test the selection's look once the demo is loaded.
+    pub test_look: bool,
+    /// `--test-all-looks`: test every ticked path and shot.
+    pub test_all_looks: bool,
     pub import_map: bool,
     /// Open the HLAE window and check for updates at once.
     pub hlae_check: bool,
@@ -192,6 +206,18 @@ impl Args {
                     out.import_map = true;
                     continue;
                 }
+                "--play-in-cs2" => {
+                    out.play_in_cs2 = true;
+                    continue;
+                }
+                "--test-look" => {
+                    out.test_look = true;
+                    continue;
+                }
+                "--test-all-looks" => {
+                    out.test_all_looks = true;
+                    continue;
+                }
                 "--hlae-check" => {
                     out.hlae_check = true;
                     continue;
@@ -237,6 +263,12 @@ impl Args {
         }
         if out.render && out.screenshot.is_some() {
             bail!("--render and --screenshot can't be used together\n\n{USAGE}");
+        }
+        if (out.test_look || out.test_all_looks) && (out.render || out.play_in_cs2) {
+            bail!("--test-look can't be used with --render or --play-in-cs2\n\n{USAGE}");
+        }
+        if out.play_in_cs2 && (out.render || out.screenshot.is_some()) {
+            bail!("--play-in-cs2 can't be used with --render or --screenshot\n\n{USAGE}");
         }
         Ok(out)
     }
@@ -458,6 +490,7 @@ pub fn map_asset_path(rel: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     fn args(list: &[&str]) -> Result<Args> {
         Args::parse(list.iter().map(OsString::from))
@@ -483,6 +516,13 @@ mod tests {
         assert!(a.render && a.render_all);
         assert!(args(&["--render", "--screenshot", "x.png"]).is_err());
         assert!(args(&["--render-all", "--screenshot", "x.png"]).is_err());
+        assert!(args(&["--play-in-cs2"]).unwrap().play_in_cs2);
+        assert!(args(&["--test-look"]).unwrap().test_look);
+        assert!(args(&["--test-all-looks"]).unwrap().test_all_looks);
+        assert!(args(&["--test-look", "--render"]).is_err());
+        assert!(args(&["--test-look", "--screenshot", "x.png"]).is_ok());
+        assert!(args(&["--play-in-cs2", "--render"]).is_err());
+        assert!(args(&["--play-in-cs2", "--screenshot", "x.png"]).is_err());
         assert!(args(&["--workspace", "Render"]).unwrap().render_workspace);
         assert!(!args(&["--workspace", "edit"]).unwrap().render_workspace);
         assert!(args(&["--workspace", "queue"]).is_err());
@@ -553,13 +593,13 @@ mod tests {
 
     #[test]
     fn finds_maps_by_name() {
-        let dir = std::env::temp_dir().join(format!("sightline-maps-{}", std::process::id()));
+        let dir = TestDir::new("maps");
         std::fs::create_dir_all(dir.join("de_b")).unwrap();
         std::fs::write(dir.join("de_a.glb"), b"").unwrap();
         std::fs::write(dir.join("de_b").join("de_b.gltf"), b"").unwrap();
         let cfg = Config {
-            maps_dir: Some(dir.clone()),
-            map_root: Some(dir.clone()),
+            maps_dir: Some(dir.to_path_buf()),
+            map_root: Some(dir.to_path_buf()),
             ..Config::default()
         };
         assert_eq!(find_map(&cfg, "de_a"), Some(PathBuf::from("de_a.glb")));

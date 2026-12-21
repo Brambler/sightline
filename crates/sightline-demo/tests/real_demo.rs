@@ -15,6 +15,7 @@ fn parse_cache_and_seek_a_real_demo() {
     let demo = std::path::PathBuf::from(demo);
     let cache = std::env::temp_dir().join(format!("sightline-real-demo-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&cache);
+    let _cleanup = RemoveOnDrop(cache.clone());
 
     let t = Instant::now();
     let parsed = load_or_parse(&demo, Some(&cache)).unwrap();
@@ -142,4 +143,13 @@ fn parse_cache_and_seek_a_real_demo() {
     );
     assert!(body_differs > 0, "body yaw never differs from eye yaw");
     std::fs::remove_dir_all(&cache).unwrap();
+}
+
+/// Removes the cache folder when the test ends, passed or failed.
+struct RemoveOnDrop(std::path::PathBuf);
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

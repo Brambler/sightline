@@ -434,6 +434,7 @@ pub fn big_button(ui: &mut egui::Ui, text: impl Into<egui::WidgetText>) -> egui:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn breathe_stays_gentle() {
@@ -492,8 +493,7 @@ mod tests {
 
     #[test]
     fn system_fallbacks_skip_missing_and_bad_fonts_and_come_last() {
-        let dir = std::env::temp_dir().join(format!("sightline-fonts-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("fonts");
         // Inter stands in for a real system font; a file that isn't a font
         // must be skipped, or egui would panic on it.
         std::fs::write(

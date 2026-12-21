@@ -48,11 +48,14 @@ pub enum Action {
     Copy,
     Paste,
     DuplicatePath,
+    ToggleGuides,
+    MoveItemUp,
+    MoveItemDown,
 }
 
 impl Action {
     /// Every action, in the order the Keys page lists them.
-    pub const ALL: [Action; 30] = [
+    pub const ALL: [Action; 33] = [
         Self::PlayPause,
         Self::TickBack,
         Self::TickForward,
@@ -83,6 +86,9 @@ impl Action {
         Self::Copy,
         Self::Paste,
         Self::DuplicatePath,
+        Self::ToggleGuides,
+        Self::MoveItemUp,
+        Self::MoveItemDown,
     ];
 
     pub fn label(self) -> &'static str {
@@ -117,6 +123,9 @@ impl Action {
             Self::Copy => "Copy selected keys",
             Self::Paste => "Paste keys at the playhead",
             Self::DuplicatePath => "Duplicate path",
+            Self::ToggleGuides => "Composition guides on / off",
+            Self::MoveItemUp => "Move the selected shot up the list",
+            Self::MoveItemDown => "Move the selected shot down the list",
         }
     }
 }
@@ -284,6 +293,9 @@ impl Default for Bindings {
                 (Action::Copy, Chord::ctrl(KeyCode::KeyC)),
                 (Action::Paste, Chord::ctrl(KeyCode::KeyV)),
                 (Action::DuplicatePath, Chord::ctrl(KeyCode::KeyD)),
+                (Action::ToggleGuides, Chord::key(KeyCode::KeyG)),
+                (Action::MoveItemUp, Chord::alt(KeyCode::ArrowUp)),
+                (Action::MoveItemDown, Chord::alt(KeyCode::ArrowDown)),
                 (Action::NudgeBack, Chord::alt(KeyCode::ArrowLeft)),
                 (Action::NudgeForward, Chord::alt(KeyCode::ArrowRight)),
                 (
@@ -309,6 +321,14 @@ impl Bindings {
             b.actions.retain(|(a, _)| a != action);
             b.actions.extend(chords.iter().map(|&c| (*action, c)));
         }
+        // A newer default (G, Alt+↑/↓ in 0.1.7) gives way to a chord the
+        // user saved for another action, so one chord never fires two.
+        // Only defaults give way: two saved actions sharing a chord (a
+        // hand-edited file) keep it as saved.
+        b.actions.retain(|(a, c)| {
+            o.actions.iter().any(|(sa, _)| sa == a)
+                || o.actions.iter().all(|(_, chords)| !chords.contains(c))
+        });
         b
     }
 
@@ -496,6 +516,31 @@ pub mod key_name {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_default_gives_way_to_a_saved_chord() {
+        let g = Chord::key(KeyCode::KeyG);
+        let up = Chord::alt(KeyCode::ArrowUp);
+        let o = KeyOverrides {
+            actions: vec![(Action::AddKeyframe, vec![g, up])],
+        };
+        let b = Bindings::from_overrides(&o);
+        let has = |a: Action, c: Chord| b.actions.contains(&(a, c));
+        assert!(has(Action::AddKeyframe, g) && has(Action::AddKeyframe, up));
+        assert!(!has(Action::ToggleGuides, g), "G stays the user's");
+        assert!(!has(Action::MoveItemUp, up));
+        assert!(has(Action::MoveItemDown, Chord::alt(KeyCode::ArrowDown)));
+        // Two saved actions on one chord both keep it.
+        let o = KeyOverrides {
+            actions: vec![
+                (Action::AddKeyframe, vec![g]),
+                (Action::ToggleGuides, vec![g]),
+            ],
+        };
+        let b = Bindings::from_overrides(&o);
+        assert!(b.actions.contains(&(Action::AddKeyframe, g)));
+        assert!(b.actions.contains(&(Action::ToggleGuides, g)));
+    }
 
     #[test]
     fn shift_must_match() {
@@ -724,7 +769,38 @@ mod tests {
         // Without Ctrl they are free for flying (D) or nothing (C, V).
         assert!(b.fired(only(KeyCode::KeyC), false, false, false).is_empty());
         assert!(b.fired(only(KeyCode::KeyV), false, false, false).is_empty());
-        assert_eq!(Action::ALL.len(), 30);
+        assert_eq!(Action::ALL.len(), 33);
+        // The guides key is free: nothing else fires on G, with or without Shift.
+        assert_eq!(
+            b.fired(only(KeyCode::KeyG), false, false, false),
+            vec![Action::ToggleGuides]
+        );
+        assert!(b.fired(only(KeyCode::KeyG), true, false, false).is_empty());
+    }
+
+    #[test]
+    fn move_item_keys_are_alt_up_and_down_only() {
+        let b = Bindings::default();
+        let only = |key| move |k| k == key;
+        assert_eq!(
+            b.fired(only(KeyCode::ArrowUp), false, false, true),
+            vec![Action::MoveItemUp]
+        );
+        assert_eq!(
+            b.fired(only(KeyCode::ArrowDown), false, false, true),
+            vec![Action::MoveItemDown]
+        );
+        // Plain, Shift and Ctrl arrows stay free.
+        for (shift, ctrl) in [(false, false), (true, false), (false, true)] {
+            assert!(
+                b.fired(only(KeyCode::ArrowUp), shift, ctrl, false)
+                    .is_empty()
+            );
+            assert!(
+                b.fired(only(KeyCode::ArrowDown), shift, ctrl, false)
+                    .is_empty()
+            );
+        }
     }
 
     #[test]

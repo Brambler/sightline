@@ -888,6 +888,7 @@ fn tags_of(json: &str) -> (String, Vec<String>) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::test_dir::TestFile;
 
     /// CS2's node matrix: world = (y, z, x) * 0.0254 (research §26).
     pub const CS2_MATRIX: [f32; 16] = [
@@ -1019,21 +1020,10 @@ pub(crate) mod tests {
         out
     }
 
-    pub fn temp_file(name: &str, bytes: &[u8]) -> PathBuf {
-        // One folder per file name: tests run in parallel and clean up.
-        let dir = std::env::temp_dir().join(format!(
-            "sightline-collision-{}-{}",
-            std::process::id(),
-            name.trim_end_matches(".glb")
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
-    }
-
-    pub fn clean(path: &Path) {
-        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    /// One folder per file name (tests run in parallel), removed on drop.
+    pub fn temp_file(name: &str, bytes: &[u8]) -> TestFile {
+        let dir = format!("collision-{}", name.trim_end_matches(".glb"));
+        TestFile::new(&dir, name, bytes)
     }
 
     fn tri(z: f32) -> [[f32; 3]; 3] {
@@ -1053,7 +1043,6 @@ pub(crate) mod tests {
     fn node_matrices_come_back_to_source_units() {
         let p = temp_file("units.glb", &glb(&[node(None, vec![tri(300.0)], false)]));
         let g = load(&p, Source::Collision).unwrap();
-        clean(&p);
         assert_eq!(g.triangles, 1);
         // A point above the triangle's plane, in Source units.
         let near = g
@@ -1109,7 +1098,6 @@ pub(crate) mod tests {
         assert_eq!(kind_at(500.0), Some(wall::WALL));
         // The drawn map counts everything.
         let all = load(&p, Source::Drawn).unwrap();
-        clean(&p);
         assert_eq!(all.triangles, 7);
         assert_eq!(all.left_out_nodes, 0);
     }
@@ -1141,7 +1129,6 @@ pub(crate) mod tests {
         bad[n - 2..].copy_from_slice(&u16::MAX.to_le_bytes());
         let p = temp_file("index.glb", &bad);
         let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-        clean(&p);
         assert!(err.contains("vertex index 65535"), "{err}");
     }
 
@@ -1156,7 +1143,6 @@ pub(crate) mod tests {
             bad[n - 2..].copy_from_slice(&bad_index.to_le_bytes());
             let p = temp_file("index-at-end.glb", &bad);
             let r = load(&p, Source::Collision);
-            clean(&p);
             assert!(r.is_err(), "index {bad_index} loaded");
         }
         // The last vertex is fine.
@@ -1164,7 +1150,6 @@ pub(crate) mod tests {
         ok[n - 2..].copy_from_slice(&5u16.to_le_bytes());
         let p = temp_file("index-last.glb", &ok);
         let g = load(&p, Source::Collision).unwrap();
-        clean(&p);
         assert_eq!(g.triangles, 2);
     }
 
@@ -1183,7 +1168,6 @@ pub(crate) mod tests {
                     &glb(&[node(None, vec![tri(1.0), t], indexed)]),
                 );
                 let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-                clean(&p);
                 assert!(err.contains("finite"), "{name} {indexed}: {err}");
             }
         }
@@ -1232,12 +1216,10 @@ pub(crate) mod tests {
         for (from, to) in cases {
             let p = temp_file("badindex.glb", &patch(&good, from, to));
             let err = load(&p, Source::Collision).err();
-            clean(&p);
             assert!(err.is_some(), "{from} -> {to} loaded");
         }
         let p = temp_file("goodindex.glb", &good);
         assert!(load(&p, Source::Collision).is_ok());
-        clean(&p);
     }
 
     #[test]
@@ -1250,7 +1232,6 @@ pub(crate) mod tests {
             &patch(&good, r#""count":3,"#, r#""count":99999999,"#),
         );
         let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-        clean(&p);
         assert!(err.contains("triangles"), "{err}");
     }
 
@@ -1266,7 +1247,6 @@ pub(crate) mod tests {
             &patch(&good, r#""count":3,"#, r#""count":100000000,"#),
         );
         let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-        clean(&p);
         assert!(
             err.contains(&format!(
                 "more than the {} MiB allowed",
@@ -1280,7 +1260,6 @@ pub(crate) mod tests {
             &patch(&good, r#""count":3,"#, r#""count":80000000,"#),
         );
         let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-        clean(&p);
         assert!(err.contains("past the end"), "{err}");
     }
 
@@ -1320,7 +1299,6 @@ pub(crate) mod tests {
             ),
         );
         let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-        clean(&p);
         assert!(
             err.contains(&format!(
                 "more than the {} MiB allowed",
@@ -1338,7 +1316,6 @@ pub(crate) mod tests {
             ),
         );
         let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-        clean(&p);
         assert!(err.contains("stride shorter"), "{err}");
     }
 
@@ -1365,7 +1342,6 @@ pub(crate) mod tests {
         for (from, to) in cases {
             let p = temp_file("overflow.glb", &patch(&good, from, to));
             let err = load(&p, Source::Collision).err();
-            clean(&p);
             assert!(err.is_some(), "{to} loaded");
         }
     }
@@ -1385,7 +1361,6 @@ pub(crate) mod tests {
         g = patch(&g, r#""nodes":[0,1,2,3,4,5]}]"#, r#""nodes":[0]}]"#);
         let p = temp_file("dag.glb", &g);
         let err = format!("{:#}", load(&p, Source::Collision).err().unwrap());
-        clean(&p);
         assert!(err.contains("nodes"), "{err}");
     }
 
@@ -1431,7 +1406,6 @@ pub(crate) mod tests {
             let started = std::time::Instant::now();
             let r = load(&p, Source::Collision);
             let took = started.elapsed();
-            clean(&p);
             let err = format!("{:#}", r.err().expect("loaded"));
             assert!(err.contains("primitive"), "{err}");
             assert!(took < std::time::Duration::from_secs(10), "{took:?}");
@@ -1448,7 +1422,6 @@ pub(crate) mod tests {
         let err = load_cancellable(&p, Source::Collision, &stop)
             .err()
             .unwrap();
-        clean(&p);
         assert!(err.downcast_ref::<Cancelled>().is_some(), "{err:#}");
     }
 
@@ -1463,7 +1436,6 @@ pub(crate) mod tests {
             )]),
         );
         assert!(load(&p, Source::Collision).is_err());
-        clean(&p);
     }
 
     #[test]
@@ -1577,7 +1549,6 @@ pub(crate) mod tests {
         ] {
             let path = temp_file(&format!("{name}.glb"), &glb_of(&[p, beside()]));
             let g = load(&path, Source::Collision);
-            clean(&path);
             let g = g.unwrap_or_else(|e| panic!("{name}: {e:#}"));
             assert_eq!(g.triangles, 3, "{name}: both halves and the one beside");
             let under = |x: f32, y: f32| g.bvh.nearest([x, y, 10.0], 20.0, wall::SOLID);
@@ -1599,7 +1570,6 @@ pub(crate) mod tests {
         let p = prim(None, 5, strip_square(0.0), Some(vec![0, 1, 2, 2, 3]));
         let path = temp_file("strip-stitched.glb", &glb_of(&[p, beside()]));
         let g = load(&path, Source::Collision).unwrap();
-        clean(&path);
         assert_eq!(g.triangles, 4);
         assert!(
             g.bvh
@@ -1618,7 +1588,6 @@ pub(crate) mod tests {
             p.position = false;
             let path = temp_file("no-position.glb", &glb_of(&[p, beside()]));
             let r = load(&path, Source::Collision);
-            clean(&path);
             let err = format!(
                 "{:#}",
                 r.err().expect("a primitive with no POSITION loaded")
@@ -1654,7 +1623,6 @@ pub(crate) mod tests {
         ] {
             let path = temp_file(&format!("{name}.glb"), &glb_of(&[p, beside()]));
             let r = load(&path, Source::Collision);
-            clean(&path);
             let err = format!("{:#}", r.err().unwrap_or_else(|| panic!("{name} loaded")));
             assert!(err.contains("triangle"), "{name}: {err}");
         }
@@ -1673,7 +1641,6 @@ pub(crate) mod tests {
         };
         let path = temp_file("lines.glb", &glb_of(&skipped()));
         let g = load(&path, Source::Collision).unwrap();
-        clean(&path);
         assert_eq!((g.triangles, g.skipped_primitives), (1, 3));
         // The card says so, with the sidecar and with the drawn map.
         let map = temp_file("lines-de_y.glb", &glb_of(&skipped()));
@@ -1688,7 +1655,6 @@ pub(crate) mod tests {
         std::fs::write(&side, glb_of(&skipped())).unwrap();
         record_sidecar(&side, &map);
         let (g, note) = crate::wall_check::load_best(&map).unwrap();
-        clean(&map);
         assert_eq!(g.source, Source::Collision);
         assert!(
             note.as_deref()
@@ -1771,7 +1737,6 @@ pub(crate) mod tests {
             ),
         );
         let r = load(&p, Source::Collision);
-        clean(&p);
         let err = format!("{:#}", r.err().expect("loaded"));
         assert!(err.contains("its JSON needs about"), "{err}");
     }

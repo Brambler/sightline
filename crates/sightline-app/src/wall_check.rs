@@ -1341,9 +1341,16 @@ fn fix_buttons(
     });
 }
 
+/// Whether the last export was refused because the map file doesn't match
+/// CS2's (the error says to import it again, `collision_export::IMPORT_AGAIN`):
+/// no button that would only refuse again. Other errors, such as a VPK that
+/// can't be read, keep it, since trying again can work. Pure.
+fn needs_import(error: Option<&str>) -> bool {
+    error.is_some_and(|e| e.contains(crate::collision_export::IMPORT_AGAIN))
+}
+
 /// "Get collision from CS2" while the check runs on the drawn map, its
-/// progress and the last error. The button is hidden while that error says
-/// the map must be imported again (`collision_export::IMPORT_AGAIN`).
+/// progress and the last error. The button is hidden while [`needs_import`].
 fn collision_row(ui: &mut egui::Ui, wall: &mut WallCheck, status: &Status) {
     if let Some(p) = wall.import.clone() {
         ui.horizontal(|ui| {
@@ -1365,12 +1372,7 @@ fn collision_row(ui: &mut egui::Ui, wall: &mut WallCheck, status: &Status) {
         status,
         Status::Clear(Source::Drawn) | Status::Found(Source::Drawn, ..)
     );
-    // Refused because the map file doesn't match CS2's (it says what to do):
-    // no button that would only refuse again, until the map is imported.
-    let refused = wall
-        .import_error
-        .as_deref()
-        .is_some_and(|e| e.contains(crate::collision_export::IMPORT_AGAIN));
+    let refused = needs_import(wall.import_error.as_deref());
     if drawn
         && !refused
         && ui
@@ -1524,7 +1526,7 @@ pub fn checklist(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::collision::tests::{CS2_MATRIX, TestNode, clean, glb, temp_file};
+    use crate::collision::tests::{CS2_MATRIX, TestNode, glb, temp_file};
 
     /// A collision export's error shows (and hides the offer) only on the map
     /// it was for: a refusal on de_a never hides "Get collision" on de_b.
@@ -1540,6 +1542,15 @@ mod tests {
         let ok = ("de_a".to_owned(), Ok(()));
         assert_eq!(import_error_for(Some(&ok), Some("de_a")), None);
         assert_eq!(import_error_for(None, Some("de_a")), None);
+    }
+
+    /// Only a refusal that says to import the map again hides the offer.
+    #[test]
+    fn only_an_import_again_refusal_hides_the_offer() {
+        let again = format!("… {}", crate::collision_export::IMPORT_AGAIN);
+        assert!(needs_import(Some(&again)));
+        assert!(!needs_import(Some("Can't read de_a.vpk in CS2, …")));
+        assert!(!needs_import(None));
     }
     use sightline_core::interp::{DoubleInterp, QuatInterp};
     use sightline_core::wall::{GLASS, WALL};
@@ -2292,7 +2303,6 @@ mod tests {
         // A record that isn't Sightline's (too long) doesn't count either.
         std::fs::write(collision::sidecar_record(&side), vec![b'1'; 4096]).unwrap();
         assert_eq!(load_best(&map).unwrap().0.source, Source::Drawn);
-        clean(&map);
     }
 
     #[test]
@@ -2353,7 +2363,5 @@ mod tests {
         std::fs::write(&map, b"junk").unwrap();
         std::fs::remove_file(&side).unwrap();
         assert!(load_best(&map).is_err());
-        clean(&map);
-        clean(&side);
     }
 }

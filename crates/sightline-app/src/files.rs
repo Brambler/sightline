@@ -82,6 +82,13 @@ pub enum AppCommand {
     Save,
     SaveAs,
     Exit,
+    /// Play in CS2's CS2 has closed after an Exit (`preview::status`): exit
+    /// now, after the same checks as Exit, asking about unsaved changes
+    /// again only if the project changed since the first answer.
+    FinishExit,
+    /// That CS2 never opened: Sightline stays open, and the Exit is
+    /// forgotten (`preview::status`).
+    CancelExit,
     /// Close Sightline and install the downloaded update (`app_update`).
     InstallUpdate,
     /// Open a dialog for something else (a setting, a moved project, a
@@ -313,6 +320,9 @@ pub struct UnsavedGuard {
     pub prompt: Option<Then>,
     /// Saving; run this once the save succeeds.
     waiting: Option<Then>,
+    /// The document as it was when Exit was confirmed while Play in CS2's
+    /// CS2 closes first.
+    exit_as: Option<Document>,
 }
 
 /// A file being dragged over the window (for the drop hint).
@@ -462,12 +472,22 @@ struct Exports<'w> {
     map: Res<'w, MapImport>,
     collision: Res<'w, CollisionImport>,
     models: Res<'w, PlayerModels>,
+    /// Play in CS2: closing Sightline closes CS2 first.
+    preview: ResMut<'w, crate::preview::Preview>,
+    capture: Res<'w, crate::bodies::CaptureJob>,
 }
 
 impl Exports<'_> {
     /// What stops Sightline closing, in words, if anything: closing mid-export
-    /// would leave the CLI and its scratch folder behind.
+    /// would leave the CLI and its scratch folder behind, and closing during
+    /// a body capture would leave CS2's settings unrestored.
     fn blocking(&self) -> Option<&'static str> {
+        if self.capture.running() {
+            return Some(
+                "A body capture is running in CS2; wait for it to finish, or close CS2 to \
+                 stop it; Sightline puts its settings back.",
+            );
+        }
         close_blocker(
             self.map.is_running(),
             self.collision.is_running(),
@@ -475,6 +495,12 @@ impl Exports<'_> {
             crate::loading::copy_running(),
         )
     }
+}
+
+/// After CS2 closed for an Exit: ask about unsaved changes again only if
+/// the project changed since that Exit was confirmed.
+fn finish_needs_prompt(dirty: bool, unchanged_since: bool) -> bool {
+    dirty && !unchanged_since
 }
 
 /// Why closing is refused while a map import, a collision export, a
@@ -552,13 +578,26 @@ impl Doers<'_> {
             }
             Then::OpenDialog => self.pick(PickFor::OpenProject),
             Then::Exit => {
-                if self.can_close() {
+                if !self.can_close() {
+                    // `can_close` said why.
+                } else if self.exports.preview.alive() {
+                    // CS2's settings go back once it has exited; then
+                    // `preview::status` asks again (`FinishExit`).
+                    self.guard.exit_as = Some(self.doc.clone());
+                    self.exports.preview.exit_after = true;
+                    self.exports.preview.want = Some(crate::preview::Want::Close);
+                    self.state
+                        .info("Closing CS2 first; Sightline closes once CS2's settings are back.");
+                } else {
                     self.exit.write(AppExit::Success);
                 }
             }
             // `app_update` starts the installer and closes Sightline.
             Then::InstallUpdate => {
-                if self.can_close() {
+                if self.exports.preview.alive() {
+                    self.state
+                        .error("Close the preview CS2 first (Close CS2 in the toolbar).");
+                } else if self.can_close() {
                     self.windows.install_update = true;
                 }
             }
@@ -737,6 +776,19 @@ fn run_commands(mut commands: MessageReader<AppCommand>, mut d: Doers) {
             AppCommand::Save => d.save(),
             AppCommand::SaveAs => d.pick(PickFor::SaveAs),
             AppCommand::Exit => d.guarded(Then::Exit),
+            AppCommand::FinishExit => {
+                let Some(confirmed) = d.guard.exit_as.take() else {
+                    continue;
+                };
+                if !d.can_close() {
+                    // `can_close` said why; Sightline stays open.
+                } else if finish_needs_prompt(d.state.is_dirty(&d.doc), *d.doc == confirmed) {
+                    d.guard.prompt = Some(Then::Exit);
+                } else {
+                    d.exit.write(AppExit::Success);
+                }
+            }
+            AppCommand::CancelExit => d.guard.exit_as = None,
             AppCommand::InstallUpdate => d.guarded(Then::InstallUpdate),
             AppCommand::Pick(what) => d.pick(what),
             AppCommand::SetPath(s, v) => d.set_path(s, v),
@@ -845,6 +897,16 @@ fn window_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_exit_after_cs2_closed_asks_again_only_about_new_changes() {
+        assert!(!finish_needs_prompt(false, false), "saved since");
+        assert!(
+            !finish_needs_prompt(true, true),
+            "Don't save was the answer"
+        );
+        assert!(finish_needs_prompt(true, false), "edited while CS2 closed");
+    }
 
     #[test]
     fn only_primary_close_requests_exit() {

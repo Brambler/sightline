@@ -29,6 +29,7 @@
 //!                               into the video when there is one
 //! ```
 
+use sightline_core::names::PlayerNames;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,8 +42,8 @@ use sightline_core::quat::Quaternion;
 use sightline_core::time::{Tick, TickRate};
 pub use sightline_core::visuals::HudMode;
 use sightline_core::visuals::{
-    DEFAULT_FIXED_EXPOSURE, EXPOSURE_RANGE, Exposure, Hand, Radar, Sky, VisualSettings, Visuals,
-    sky_material_ok,
+    DEFAULT_FIXED_EXPOSURE, DepthOfField, EXPOSURE_RANGE, Exposure, Hand, Radar, Sky,
+    VisualSettings, Visuals, sky_material_ok,
 };
 
 use crate::Cs2CommandLine;
@@ -648,6 +649,14 @@ impl ShotKind {
             Self::Pov(s) => s.normalize(),
         }
     }
+
+    /// The visual settings this take records with.
+    pub fn visuals_in<'a>(&'a self, settings: &'a RenderSettings) -> &'a VisualSettings {
+        match self {
+            Self::Path(p) => settings.visuals_of(p.visuals.as_ref()),
+            Self::Pov(s) => settings.visuals_of(s.visuals.as_ref()),
+        }
+    }
 }
 
 /// One shot of a batch.
@@ -659,18 +668,29 @@ pub struct RenderJob {
     pub tick_rate: f64,
     pub fps: f64,
     pub shot: ShotConfig,
+    /// The shot records with depth of field on, so the launch's ReShade has
+    /// to have loaded it ([`RenderReport::dof_error`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dof: bool,
 }
 
+/// A render folder's ReShade folder (`ReShade.ini`, the preset and
+/// `ReShade.log`), for a batch with depth of field.
+pub const RESHADE_DIR: &str = "reshade";
+
 impl RenderJob {
+    /// `reshade`: the launch loads ReShade, so the shot switches it on or
+    /// off.
     fn prepare(
         kind: &ShotKind,
         rate: TickRate,
         settings: &RenderSettings,
         dir: PathBuf,
+        reshade: bool,
     ) -> Result<Self> {
         match kind {
-            ShotKind::Path(p) => Self::prepare_path(p, rate, settings, dir),
-            ShotKind::Pov(s) => Self::prepare_pov(s, rate, settings, dir),
+            ShotKind::Path(p) => Self::prepare_path(p, rate, settings, dir, reshade),
+            ShotKind::Pov(s) => Self::prepare_pov(s, rate, settings, dir, reshade),
         }
     }
 
@@ -680,6 +700,7 @@ impl RenderJob {
         rate: TickRate,
         settings: &RenderSettings,
         dir: PathBuf,
+        reshade: bool,
     ) -> Result<Self> {
         let (first, last) = path
             .tick_range()
@@ -689,7 +710,8 @@ impl RenderJob {
         let xml = campath::write_campath(&shot, rate)?;
         let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
         let preroll_tick = preroll_tick(first, settings.preroll_ticks);
-        let config = ShotConfig {
+        let visuals = settings.visuals_of(path.visuals.as_ref());
+        let mut config = ShotConfig {
             dir: dir.to_string_lossy().into_owned(),
             shot: file(SHOT),
             roundtrip: file(ROUNDTRIP),
@@ -704,14 +726,18 @@ impl RenderJob {
             lead_in: LEAD_IN_FRAMES / settings.fps,
             audio: settings.path_audio,
             pov: None,
-            look: look(settings.visuals_of(path.visuals.as_ref()), None),
+            look: look(visuals, None),
         };
+        if reshade {
+            switch_reshade(&mut config.look, visuals.dof.on);
+        }
         let job = Self {
             dir,
             kind: ShotKind::Path(shot),
             tick_rate: rate.hz(),
             fps: settings.fps,
             shot: config,
+            dof: reshade && visuals.dof.on,
         };
         write(&job.dir.join(SHOT), &xml)?;
         job.write()?;
@@ -725,6 +751,7 @@ impl RenderJob {
         rate: TickRate,
         settings: &RenderSettings,
         dir: PathBuf,
+        reshade: bool,
     ) -> Result<Self> {
         let mut pov = pov.clone();
         pov.normalize();
@@ -748,7 +775,8 @@ impl RenderJob {
         }
         let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
         let preroll_tick = preroll_tick(pov.start, settings.preroll_ticks);
-        let config = ShotConfig {
+        let visuals = settings.visuals_of(pov.visuals.as_ref());
+        let mut config = ShotConfig {
             dir: dir.to_string_lossy().into_owned(),
             shot: String::new(),
             roundtrip: String::new(),
@@ -767,21 +795,38 @@ impl RenderJob {
                 fov: pov.fov,
                 follow: pov.follow,
             }),
-            look: look_for(
-                settings.visuals_of(pov.visuals.as_ref()),
-                Some(pov.player),
-                !pov.is_follow(),
-            ),
+            look: look_for(visuals, Some(pov.player), !pov.is_follow()),
         };
+        let dof = reshade && visuals.dof.on;
+        if reshade {
+            switch_reshade(&mut config.look, visuals.dof.on);
+        }
         let job = Self {
             dir,
             kind: ShotKind::Pov(pov),
             tick_rate: rate.hz(),
             fps,
             shot: config,
+            dof,
         };
         job.write()?;
         Ok(job)
+    }
+
+    /// Record only `window` (whole ticks inside the take) of this shot, for
+    /// a look test (`crate::look_test`): the preroll, start and end move;
+    /// a path keeps its whole campath, so HLAE's curve is the same.
+    fn set_window(&mut self, window: (Tick, Tick), rate: TickRate, preroll: u32) -> Result<()> {
+        let (start, end) = window;
+        self.shot.preroll_tick = preroll_tick(start, preroll);
+        self.shot.start_tick = start.0;
+        self.shot.start_time = rate.seconds(start);
+        self.shot.end_time = rate.seconds(end);
+        if let ShotKind::Pov(p) = &mut self.kind {
+            p.start = start;
+            p.end = end;
+        }
+        self.write()
     }
 
     fn write(&self) -> Result<()> {
@@ -800,6 +845,12 @@ impl RenderJob {
         let mut job: Self = read_json(&dir.join(JOB))?;
         job.kind.normalize();
         Ok(job)
+    }
+
+    /// The shot is retouched after CS2 closes (a colour grade, or a drawn
+    /// crosshair): its frames are rewritten through a scratch copy.
+    pub fn retouches(&self) -> bool {
+        self.shot.look.grade.is_some() || self.shot.look.crosshair.is_some()
     }
 
     /// Frames this shot records, lead-in included: what the receipt check
@@ -925,6 +976,44 @@ impl RenderJob {
     }
 }
 
+/// Why a batch can't render: ReShade's preset is written once per CS2
+/// launch, so every shot with depth of field in one launch must share its
+/// values (research §33.9).
+pub const DOF_MISMATCH: &str = "shots with different depth of field need separate renders";
+
+/// The depth of field a launch loads ReShade with: the one every shot with
+/// it on shares (values as used, [`DepthOfField::sanitized`]), `None` when
+/// no shot has it on. An error when two shots differ ([`DOF_MISMATCH`]).
+pub fn batch_dof<'a>(
+    looks: impl IntoIterator<Item = &'a VisualSettings>,
+) -> Result<Option<DepthOfField>> {
+    let mut found: Option<DepthOfField> = None;
+    for d in looks
+        .into_iter()
+        .filter(|v| v.dof.on)
+        .map(|v| v.dof.sanitized())
+    {
+        match found {
+            None => found = Some(d),
+            Some(f) if f == d => {}
+            Some(_) => bail!("{DOF_MISMATCH}"),
+        }
+    }
+    Ok(found)
+}
+
+/// In a launch with ReShade: switch it on for a shot with depth of field
+/// and off for one without (`mirv_reshade enabled`, on by default in HLAE;
+/// research §33.9), put back on after the shot.
+pub fn switch_reshade(l: &mut ShotLook, on: bool) {
+    l.commands
+        .push(format!("mirv_reshade enabled {}", u8::from(on)));
+    let undo = "mirv_reshade enabled 1";
+    if !l.undo.iter().any(|u| u == undo) {
+        l.undo.push(undo.into());
+    }
+}
+
 /// A prepared batch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RenderBatch {
@@ -935,6 +1024,10 @@ pub struct RenderBatch {
     pub script: ScriptConfig,
     /// In recording order (by first recorded tick).
     pub shots: Vec<RenderJob>,
+    /// The depth of field ReShade is loaded with for this launch, if any
+    /// shot has it on ([`batch_dof`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dof: Option<DepthOfField>,
 }
 
 /// Every cvar any shot's look sets, first per name: what the script saves,
@@ -960,11 +1053,52 @@ impl RenderBatch {
         settings: &RenderSettings,
         root: &Path,
     ) -> Result<Self> {
+        Self::prepare_in_order(
+            ShotKind::ordered(paths, shots),
+            &PlayerNames::default(),
+            rate,
+            demo,
+            settings,
+            root,
+        )
+    }
+
+    /// The same, recording the shots in the order given (Sightline's shot
+    /// list, project version 5) rather than by first tick. The script seeks
+    /// before every shot, backwards as well as forwards (research §22.11).
+    /// `names` are the project's custom player names, shown in the
+    /// recording's kill feed (`ScriptConfig::names`).
+    pub fn prepare_in_order(
+        order: Vec<ShotKind>,
+        names: &PlayerNames,
+        rate: TickRate,
+        demo: &Path,
+        settings: &RenderSettings,
+        root: &Path,
+    ) -> Result<Self> {
+        let takes = order.into_iter().map(|k| (k, None)).collect();
+        Self::prepare_takes(takes, names, rate, demo, settings, root)
+    }
+
+    /// The same, each take recording only its window when it has one (a
+    /// look test, `crate::look_test`).
+    pub fn prepare_takes(
+        takes: Vec<(ShotKind, Option<(Tick, Tick)>)>,
+        names: &PlayerNames,
+        rate: TickRate,
+        demo: &Path,
+        settings: &RenderSettings,
+        root: &Path,
+    ) -> Result<Self> {
+        let (order, windows): (Vec<ShotKind>, Vec<_>) = takes.into_iter().unzip();
         settings.validate()?;
-        if paths.is_empty() && shots.is_empty() {
+        if order.is_empty() {
             bail!("there are no camera paths or POV shots to render");
         }
-        for p in paths {
+        for kind in &order {
+            let ShotKind::Path(p) = kind else {
+                continue;
+            };
             if p.tick_range().is_none() {
                 bail!("camera path {:?} has no keys", p.name);
             }
@@ -975,8 +1109,8 @@ impl RenderBatch {
                 );
             }
         }
-        let order = ShotKind::ordered(paths, shots);
         let commands = Commands::gather(settings)?;
+        let dof = batch_dof(order.iter().map(|k| k.visuals_in(settings)))?;
 
         let demo = std::path::absolute(demo).context("resolving the demo path")?;
         let name = if order.len() == 1 {
@@ -994,11 +1128,15 @@ impl RenderBatch {
             }
         }
         let mut jobs = Vec::new();
-        for (i, kind) in order.iter().enumerate() {
+        for (i, (kind, window)) in order.iter().zip(windows).enumerate() {
             let shot_dir = dir.join(format!("{:02}-{}", i + 1, slug(kind.name())));
             fs::create_dir(&shot_dir)
                 .with_context(|| format!("creating {}", shot_dir.display()))?;
-            jobs.push(RenderJob::prepare(kind, rate, settings, shot_dir)?);
+            let mut job = RenderJob::prepare(kind, rate, settings, shot_dir, dof.is_some())?;
+            if let Some(w) = window {
+                job.set_window(w, rate, settings.preroll_ticks)?;
+            }
+            jobs.push(job);
         }
         let shots = jobs;
         let mut cvars = commands.cvars();
@@ -1033,6 +1171,7 @@ impl RenderBatch {
             options: union_options(&shots),
             quit_after: settings.quit_after,
             shots: shots.iter().map(|s| s.shot.clone()).collect(),
+            names: crate::script::script_names(names),
         };
         let batch = Self {
             dir,
@@ -1040,6 +1179,7 @@ impl RenderBatch {
             skipped: commands.skipped,
             script,
             shots,
+            dof,
         };
         write(
             &batch.dir.join(SCRIPT),
@@ -1113,7 +1253,16 @@ impl RenderBatch {
 
     /// Every shot's result. Call once the batch is over: a shot still
     /// running then was never finished.
+    ///
+    /// With depth of field, the launch's `ReShade.log` is read once: a shot
+    /// with it on fails unless ReShade, HLAE's add-on and CinematicDOF are
+    /// confirmed there (research §33.11).
     pub fn report(&self) -> BatchReport {
+        let reshade = if self.shots.iter().any(|s| s.dof) {
+            crate::reshade::check_session_log(&self.dir.join(RESHADE_DIR)).err()
+        } else {
+            None
+        };
         let shots = self
             .shots
             .iter()
@@ -1123,6 +1272,10 @@ impl RenderBatch {
                 state: match s.poll() {
                     RenderState::Running => {
                         RenderState::Failed("CS2 stopped before this shot was recorded".into())
+                    }
+                    RenderState::Finished(mut r) if s.dof => {
+                        r.dof_error = reshade.clone();
+                        RenderState::Finished(r)
                     }
                     other => other,
                 },
@@ -1284,6 +1437,11 @@ pub struct RenderReport {
     pub graded: bool,
     /// Why grading failed.
     pub grade_error: Option<String>,
+    /// The shot has depth of field on, but the launch's `ReShade.log`
+    /// doesn't show ReShade with HLAE's add-on and CinematicDOF ready, so
+    /// the frames may have none (`reshade::check_session_log`, research
+    /// §33.11).
+    pub dof_error: Option<String>,
 }
 
 impl RenderReport {
@@ -1363,6 +1521,11 @@ impl RenderReport {
         }
         if let Some(e) = &self.grade_error {
             p.push(format!("grading the colour: {e}"));
+        }
+        if let Some(e) = &self.dof_error {
+            p.push(format!(
+                "depth of field may be missing from the frames: {e}"
+            ));
         }
         if self.audio_wanted && self.audio.is_none() {
             p.push("sound was asked for but HLAE wrote no audio.wav".to_string());
@@ -1609,6 +1772,7 @@ fn failure_text(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use sightline_core::path::{CameraKey, DEFAULT_FOV};
     use sightline_core::quat::QEulerAngles;
     use sightline_core::time::Tick;
@@ -1630,11 +1794,10 @@ mod tests {
         path_at("Door shot", 2000)
     }
 
-    fn temp_root(test: &str) -> PathBuf {
-        let d = std::env::temp_dir()
-            .join("sightline-tests")
-            .join(format!("{test}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+    /// Removed when the test ends; not made yet (`prepare` makes it).
+    fn temp_root(test: &str) -> TestDir {
+        let d = TestDir::new(&format!("render-{test}"));
+        fs::remove_dir(&d).unwrap();
         d
     }
 
@@ -2209,6 +2372,138 @@ mod tests {
     }
 
     #[test]
+    fn a_look_test_records_only_each_takes_window() {
+        let root = temp_root("window");
+        let p = path_at("Door", 2000);
+        let mut held = p.clone();
+        held.hold = true;
+        let full_campath = campath::write_campath(&held, TickRate::CS2_DEMO).unwrap();
+        let batch = RenderBatch::prepare_takes(
+            vec![
+                (ShotKind::Path(p), Some((Tick(2064.0), Tick(2128.0)))),
+                (
+                    ShotKind::Pov(pov("Entry", 1500, 1800)),
+                    Some((Tick(1600.0), Tick(1664.0))),
+                ),
+                (ShotKind::Pov(pov("Whole", 1500, 1800)), None),
+            ],
+            &PlayerNames::default(),
+            TickRate::CS2_DEMO,
+            Path::new("demo.dem"),
+            &RenderSettings::default(),
+            &root,
+        )
+        .unwrap();
+        let (door, entry, whole) = (&batch.shots[0], &batch.shots[1], &batch.shots[2]);
+        // The path records 1 s of its 3 s, on its whole campath.
+        assert_eq!(door.shot.preroll_tick, 2064 - 128);
+        assert_eq!(door.shot.start_tick, 2064.0);
+        assert_eq!(
+            (door.shot.start_time, door.shot.end_time),
+            (2064.0 / 64.0, 2128.0 / 64.0)
+        );
+        assert_eq!(
+            fs::read_to_string(door.dir.join(SHOT)).unwrap(),
+            full_campath
+        );
+        // The POV shot is cut to its window, in the job and the script.
+        let ShotKind::Pov(e) = &entry.kind else {
+            panic!("a POV shot")
+        };
+        assert_eq!((e.start, e.end), (Tick(1600.0), Tick(1664.0)));
+        assert_eq!(entry.shot.preroll_tick, 1600 - 128);
+        assert_eq!(batch.script.shots[1].start_tick, 1600.0);
+        assert_eq!(RenderJob::open(&entry.dir).unwrap(), *entry);
+        // Without a window nothing changes.
+        assert_eq!(
+            (whole.shot.start_time, whole.shot.end_time),
+            (1500.0 / 64.0, 1800.0 / 64.0)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_look_tests_disk_estimate_counts_each_takes_own_frame_rate() {
+        let root = temp_root("tga-bytes");
+        let settings = RenderSettings {
+            fps: 60.0,
+            width: 1920,
+            height: 1080,
+            ..RenderSettings::default()
+        };
+        let mut fast = pov("Fast", 1500, 1800);
+        fast.fps = Some(240.0);
+        let mut plain = pov("Plain", 1500, 1800);
+        plain.fps = None;
+        // 2 s windows (128 ticks at 64 tps): a 240 fps POV in a 60 fps project.
+        let w = Some((Tick(1600.0), Tick(1728.0)));
+        let batch = RenderBatch::prepare_takes(
+            vec![(ShotKind::Pov(fast), w), (ShotKind::Pov(plain), w)],
+            &PlayerNames::default(),
+            TickRate::CS2_DEMO,
+            Path::new("demo.dem"),
+            &settings,
+            &root,
+        )
+        .unwrap();
+        let (f, p) = (&batch.shots[0], &batch.shots[1]);
+        assert_eq!((f.fps, p.fps), (240.0, 60.0));
+        // 2 s plus 3 lead-in frames, both ends counted.
+        assert_eq!(f.expected_frames(), 2 * 240 + 3 + 1);
+        assert_eq!(p.expected_frames(), 2 * 60 + 3 + 1);
+        let frame = 1920 * 1080 * 3;
+        let slack = crate::look_test::SLACK_FRAMES;
+        assert_eq!(
+            crate::look_test::tga_bytes(&settings, &batch.shots),
+            frame * (484 + slack) + frame * (124 + slack)
+        );
+        // The project's rate for both would be a quarter of the fast take.
+        assert!(crate::look_test::tga_bytes(&settings, &batch.shots) > frame * 2 * 300);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_graded_look_tests_estimate_counts_the_retouch_scratch_copy() {
+        let root = temp_root("tga-bytes-graded");
+        let mut settings = RenderSettings {
+            fps: 240.0,
+            width: 1920,
+            height: 1080,
+            ..RenderSettings::default()
+        };
+        let w = Some((Tick(1600.0), Tick(1728.0)));
+        let prepare = |settings: &RenderSettings, name: &str| {
+            let mut shot = pov("Shot", 1500, 1800);
+            shot.fps = None;
+            let kind = ShotKind::Pov(shot);
+            RenderBatch::prepare_takes(
+                vec![(kind.clone(), w), (crate::look_test::plain(&kind), w)],
+                &PlayerNames::default(),
+                TickRate::CS2_DEMO,
+                Path::new("demo.dem"),
+                settings,
+                &root.join(name),
+            )
+            .unwrap()
+        };
+        let plain = prepare(&settings, "plain");
+        settings.visuals.settings.grade.contrast = 1.15;
+        let graded = prepare(&settings, "graded");
+        // Only the look take is retouched; the plain one never is.
+        assert!(graded.shots[0].retouches() && !graded.shots[1].retouches());
+        assert!(!plain.shots[0].retouches());
+        let take = (graded.shots[0].expected_frames() as u64 + crate::look_test::SLACK_FRAMES)
+            * 1920
+            * 1080
+            * 3;
+        assert_eq!(
+            crate::look_test::tga_bytes(&settings, &graded.shots),
+            crate::look_test::tga_bytes(&settings, &plain.shots) + take
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn prepares_pov_shots_beside_paths() {
         let root = temp_root("pov");
         let batch = RenderBatch::prepare(
@@ -2252,6 +2547,163 @@ mod tests {
         assert_eq!(reopened.script, batch.script);
         let js = fs::read_to_string(batch.dir.join(SCRIPT)).unwrap();
         assert!(js.contains(r#""steamid": "76561197960265750""#));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_batch_loads_one_depth_of_field_and_switches_reshade_per_shot() {
+        let root = temp_root("dof");
+        let rate = TickRate::CS2_DEMO;
+        let demo = Path::new("demo.dem");
+        let dof = DepthOfField {
+            on: true,
+            focus: 400.0,
+            blur: 0.7,
+        };
+        let mut settings = RenderSettings::default();
+        let mut blurred = path_at("Door", 2000);
+        let mut own = settings.visuals.clone();
+        own.settings.dof = dof;
+        blurred.visuals = Some(own.clone());
+        let mut eyes = pov("Entry", 1500, 1800);
+        eyes.visuals = Some(own.clone());
+        let plain = path_at("Long", 3000);
+        let batch = RenderBatch::prepare(
+            &[blurred.clone(), plain.clone()],
+            &[eyes],
+            rate,
+            demo,
+            &settings,
+            &root,
+        )
+        .unwrap();
+        assert_eq!(batch.dof, Some(dof));
+        let switch = |name: &str| {
+            let s = batch.shots.iter().find(|s| s.name() == name).unwrap();
+            let on = s
+                .shot
+                .look
+                .commands
+                .iter()
+                .find(|c| c.starts_with("mirv_reshade"));
+            assert!(
+                s.shot
+                    .look
+                    .undo
+                    .iter()
+                    .any(|u| u == "mirv_reshade enabled 1")
+            );
+            on.cloned()
+        };
+        assert_eq!(switch("Door").as_deref(), Some("mirv_reshade enabled 1"));
+        assert_eq!(switch("Entry").as_deref(), Some("mirv_reshade enabled 1"));
+        assert_eq!(switch("Long").as_deref(), Some("mirv_reshade enabled 0"));
+        assert_eq!(RenderBatch::open(&batch.dir).unwrap().dof, Some(dof));
+        let flags = |b: &RenderBatch| {
+            b.shots
+                .iter()
+                .map(|s| (s.name().to_owned(), s.dof))
+                .collect::<Vec<_>>()
+        };
+        let mut want = flags(&batch);
+        want.sort();
+        assert_eq!(
+            want,
+            [
+                ("Door".to_owned(), true),
+                ("Entry".to_owned(), true),
+                ("Long".to_owned(), false)
+            ]
+        );
+        assert_eq!(
+            flags(&RenderBatch::open(&batch.dir).unwrap()),
+            flags(&batch)
+        );
+
+        // The report: a shot with depth of field fails unless the launch's
+        // ReShade.log confirms ReShade, the add-on and CinematicDOF.
+        for s in batch.shots.iter().filter(|s| s.name() != "Entry") {
+            fake_render(s, LEAD_IN_FRAMES);
+            fs::write(s.dir.join(DONE), "").unwrap();
+        }
+        let verdict = |b: &BatchReport, name: &str| {
+            let s = b.shots.iter().find(|s| s.name == name).unwrap();
+            let RenderState::Finished(r) = &s.state else {
+                panic!("{:?}", s.state);
+            };
+            (r.passed(), r.dof_error.clone())
+        };
+        let report = batch.report();
+        let (passed, why) = verdict(&report, "Door");
+        assert!(!passed);
+        assert!(why.unwrap().contains("no log"));
+        assert!(
+            report
+                .shots
+                .iter()
+                .find(|s| s.name == "Door")
+                .map(|s| match &s.state {
+                    RenderState::Finished(r) => r.problems().join(" "),
+                    _ => String::new(),
+                })
+                .unwrap()
+                .contains("depth of field may be missing")
+        );
+        assert_eq!(
+            verdict(&report, "Long"),
+            (true, None),
+            "no depth of field, no check"
+        );
+        let logs = batch.dir.join(RESHADE_DIR);
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(
+            logs.join("ReShade.log"),
+            include_str!("../../../fixtures/reshade/render-log.txt"),
+        )
+        .unwrap();
+        let report = batch.report();
+        assert_eq!(verdict(&report, "Door"), (true, None));
+        assert_eq!(verdict(&report, "Long"), (true, None));
+
+        // Without depth of field nothing changes: no ReShade, no command.
+        let batch = RenderBatch::prepare(
+            std::slice::from_ref(&plain),
+            &[],
+            rate,
+            demo,
+            &settings,
+            &root,
+        )
+        .unwrap();
+        assert_eq!(batch.dof, None);
+        assert!(
+            !batch.shots[0]
+                .shot
+                .look
+                .commands
+                .iter()
+                .any(|c| c.contains("reshade"))
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(batch.dir.join(BATCH)).unwrap()).unwrap();
+        assert!(json.get("dof").is_none(), "no batch-level field without it");
+
+        // Two values in one launch are refused before any folder is made.
+        let mut other = own.clone();
+        other.settings.dof.focus = 900.0;
+        let mut second = path_at("Mid", 4000);
+        second.visuals = Some(other);
+        let before = fs::read_dir(&root).unwrap().count();
+        let err = RenderBatch::prepare(&[blurred, second], &[], rate, demo, &settings, &root)
+            .unwrap_err();
+        assert!(err.to_string().contains(DOF_MISMATCH), "{err}");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+        // The project's look counts for shots without their own.
+        settings.visuals.settings.dof = dof;
+        assert_eq!(
+            batch_dof([&settings.visuals.settings, &VisualSettings::default()]).unwrap(),
+            Some(dof)
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

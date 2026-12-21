@@ -56,9 +56,10 @@ impl Plugin for ScenePlugin {
     }
 }
 
-/// Approximate player hull: 72 units tall, 16 units radius.
-const HULL_HEIGHT: f64 = 72.0;
-const HULL_RADIUS: f64 = 16.0;
+/// Approximate player hull: 72 units tall, 16 units radius (no source
+/// found for CS2's own, research §31.4; `player_pick` clicks on it too).
+pub const HULL_HEIGHT: f64 = 72.0;
+pub const HULL_RADIUS: f64 = 16.0;
 const VIEW_ARROW: f64 = 48.0;
 /// Approximate on-screen sizes for grenade effects (visual only).
 const GRENADE_RADIUS: f64 = 6.0;
@@ -84,6 +85,11 @@ pub struct SceneView {
     /// A dimmed marker where each player killed this round died (owner,
     /// 2026-12-02), so it's clear who is alive while framing shots.
     pub dead_players: bool,
+    /// Composition guides over camera frames (`guides`; saved).
+    pub guides: crate::guides::Guides,
+    /// Each living player's name over their head (`names`; saved, off by
+    /// default).
+    pub names: bool,
 }
 
 impl Default for SceneView {
@@ -93,6 +99,8 @@ impl Default for SceneView {
             textures: true,
             hud: true,
             dead_players: true,
+            guides: crate::guides::Guides::default(),
+            names: false,
         }
     }
 }

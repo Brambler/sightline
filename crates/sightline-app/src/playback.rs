@@ -192,6 +192,9 @@ pub(crate) fn hotkeys(
             | Action::Copy
             | Action::Paste
             | Action::DuplicatePath
+            | Action::ToggleGuides
+            | Action::MoveItemUp
+            | Action::MoveItemDown
             | Action::DebugOverlay => {}
         }
     }

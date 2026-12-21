@@ -21,6 +21,11 @@
 //! A follow shot shows its camera behind the player instead
 //! (`editor::shot_pose`), with their body drawn.
 //!
+//! While playback runs, or with no key or shot selected, it shows the
+//! active path's camera at the playhead ([`Subject::Path`]), so Play in
+//! the free view plays the path here and in the Pop out. Outside the path
+//! (with `hold` off) it says so and offers Go to start.
+//!
 //! The camera is off (`is_active = false`) whenever the preview isn't
 //! showing, so it costs nothing then. Hide tucks it into a small button.
 
@@ -34,6 +39,7 @@ use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
 use sightline_core::{CamPose, CameraKey, Tick, TickRate};
 use sightline_demo::Timeline;
 
+use crate::bodies::DemoBodies;
 use crate::camera::{PathView, shown_from_source};
 use crate::demo::DemoTimeline;
 use crate::editor::{self, Selection};
@@ -85,6 +91,9 @@ pub struct KeyPreview {
     /// The wall check's fix under the mouse: the preview shows its camera
     /// instead of the key's (`wall_check`, which sets and clears it).
     pub fix: Option<FixPreview>,
+    /// What `update_preview` found to look through this frame (the panels
+    /// draw from it, so their picture and words agree).
+    pub subject: Option<Subject>,
 }
 
 /// What the wall check's hovered fix shows in the preview.
@@ -128,6 +137,14 @@ pub enum Subject {
         player: Option<u16>,
         pose: Option<CamPose>,
     },
+    /// The active path's camera at the playhead (`index` into the paths).
+    /// `pose` is `None` outside the path (with `hold` off) or while it has
+    /// too few keys, `needs` (have, need) then.
+    Path {
+        index: usize,
+        pose: Option<CamPose>,
+        needs: Option<(usize, usize)>,
+    },
 }
 
 impl Subject {
@@ -139,24 +156,53 @@ impl Subject {
                 rot: key.rot,
                 fov: key.fov,
             }),
-            Subject::Shot { pose, .. } => pose,
+            Subject::Shot { pose, .. } | Subject::Path { pose, .. } => pose,
         }
     }
 }
 
-/// The selected key, else the selected POV shot's eyes at `tick`.
-pub fn subject(doc: &Document, sel: &Selection, tl: &Timeline, tick: Tick) -> Option<Subject> {
-    if let Some((index, key)) = selected_key(doc, sel) {
+/// The selected POV shot's camera at `tick`; else, while paused, the
+/// selected key; else the active path's camera at `tick`, so Play in the
+/// free view plays the path in the preview. `shot_pose` poses a shot as
+/// its player (`editor::shot_pose_with`: shared follow aims, and a follow
+/// shot that stays on the body after the death, from the captured bodies).
+pub fn subject(
+    doc: &Document,
+    sel: &Selection,
+    tl: &Timeline,
+    tick: Tick,
+    playing: bool,
+    shot_pose: impl FnOnce(&sightline_core::PovShot, u16) -> Option<CamPose>,
+) -> Option<Subject> {
+    if let Some(index) = sel.shot
+        && let Some(shot) = doc.shots.get(index)
+    {
+        let player = editor::player_index(tl, shot.player);
+        let pose = player.and_then(|player| shot_pose(shot, player));
+        return Some(Subject::Shot {
+            index,
+            player,
+            pose,
+        });
+    }
+    if !playing && let Some((index, key)) = selected_key(doc, sel) {
         return Some(Subject::Key { index, key });
     }
-    let index = sel.shot?;
-    let shot = doc.shots.get(index)?;
-    let player = editor::player_index(tl, shot.player);
-    let pose = player.and_then(|player| editor::shot_pose(tl, shot, player, tick));
-    Some(Subject::Shot {
-        index,
-        player,
+    let path = doc.paths.get(sel.path).filter(|p| !p.keys().is_empty())?;
+    if !path.can_eval() {
+        return Some(Subject::Path {
+            index: sel.path,
+            pose: None,
+            needs: Some((path.keys().len(), editor::keys_needed(path))),
+        });
+    }
+    let pose = path
+        .evaluator(tl.tick_rate())
+        .and_then(|e| e.eval_tick(tick));
+    Some(Subject::Path {
+        index: sel.path,
         pose,
+        needs: None,
     })
 }
 
@@ -222,6 +268,7 @@ fn spawn_preview(
         hidden: false,
         eyes: None,
         fix: None,
+        subject: None,
     });
 }
 
@@ -296,10 +343,17 @@ fn popup_frame(
     let limit = 2048.0 * aspect.min(1.0);
     preview.want = image_size((width * ppp).min(limit), aspect, 1.0);
     if !camera.is_active {
+        let text = match preview.subject {
+            _ if view.pose.is_some() => "Shows in Free view",
+            Some(Subject::Shot { pose: None, .. }) => "Not alive at the playhead",
+            Some(Subject::Path { needs: Some(_), .. }) => "The path needs more keys",
+            Some(Subject::Path { pose: None, .. }) => "Outside the path",
+            _ => "Select a key, a path or a shot in Free view",
+        };
         painter.text(
             bounds.center(),
             egui::Align2::CENTER_CENTER,
-            "Select a key or shot in Free view",
+            text,
             egui::FontId::proportional(15.0),
             theme::egui_rgb(theme::MUTED),
         );
@@ -312,17 +366,43 @@ fn popup_frame(
         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1., 1.)),
         egui::Color32::WHITE,
     );
+    let pose = preview
+        .fix
+        .map(|f| f.pose)
+        .or_else(|| preview.subject.and_then(|s| s.pose()));
+    crate::guides::paint(&painter, frame, &scene.guides, pose, false);
     if scene.hud
         && preview.fix.is_none()
-        && let Some(shot) = sel.active_shot(&doc)
         && let Some(demo) = demo
     {
-        let shown = crate::hud_preview::Shown {
-            visuals: doc.render.visuals_of(shot.visuals.as_ref()),
-            pov: editor::player_index(&demo.0, shot.player),
-            eyes: !shot.is_follow(),
+        let shown = match preview.subject {
+            Some(Subject::Shot { .. }) => {
+                sel.active_shot(&doc).map(|shot| crate::hud_preview::Shown {
+                    visuals: doc.render.visuals_of(shot.visuals.as_ref()),
+                    pov: editor::player_index(&demo.0, shot.player),
+                    eyes: !shot.is_follow(),
+                })
+            }
+            Some(Subject::Path { index, .. }) => {
+                doc.paths.get(index).map(|path| crate::hud_preview::Shown {
+                    visuals: doc.render.visuals_of(path.visuals.as_ref()),
+                    pov: None,
+                    eyes: false,
+                })
+            }
+            _ => None,
         };
-        crate::hud_preview::paint(&painter, frame, shown, &demo.0, playback.tick.0, false);
+        if let Some(shown) = shown {
+            crate::hud_preview::paint_named(
+                &painter,
+                frame,
+                shown,
+                &demo.0,
+                playback.tick.0,
+                false,
+                &doc.names,
+            );
+        }
     }
 }
 
@@ -339,14 +419,37 @@ fn update_preview(
     view: Res<PathView>,
     playback: Res<Playback>,
     demo: Option<Res<DemoTimeline>>,
+    mut aims: ResMut<crate::follow_aim::FollowAims>,
+    bodies: Option<Res<DemoBodies>>,
     mut preview: ResMut<KeyPreview>,
     mut images: ResMut<Assets<Image>>,
     mut cam: Single<(&mut Camera, &mut Transform, &mut Projection), With<KeyPreviewCamera>>,
 ) {
     let (camera, transform, projection) = &mut *cam;
-    let subject = demo
-        .as_ref()
-        .and_then(|d| subject(&doc, &sel, &d.0, playback.tick));
+    let held = bodies.as_ref().map(|b| b.lock());
+    let subject = demo.as_ref().and_then(|d| {
+        subject(
+            &doc,
+            &sel,
+            &d.0,
+            playback.tick,
+            playback.playing,
+            |shot, p| {
+                editor::shot_pose_with(
+                    &mut aims,
+                    &d.0,
+                    held.as_ref().map(|h| &h.bodies),
+                    shot,
+                    p,
+                    playback.tick,
+                )
+            },
+        )
+    });
+    drop(held);
+    if preview.subject != subject {
+        preview.subject = subject;
+    }
     let fix = preview.fix;
     let pose = fix
         .map(|f| f.pose)
@@ -403,6 +506,22 @@ pub fn header(index: usize, key: &CameraKey, first: Tick, rate: TickRate) -> Str
         index + 1,
         key.tick.0.round()
     )
+}
+
+/// "Path 1 · tick 12 480 · +2.50 s": the path's name, the playhead's tick
+/// and its time from the path's first key.
+pub fn path_header(name: &str, tick: Tick, first: Tick, rate: TickRate) -> String {
+    let secs = rate.seconds(Tick::new(tick.0 - first.0));
+    format!("{name} · tick {} · {secs:+.2} s", tick.0.round())
+}
+
+/// Whether what `subject` points at is still in `doc`.
+fn still_there(subject: &Subject, doc: &Document, sel: &Selection) -> bool {
+    match *subject {
+        Subject::Key { .. } => selected_key(doc, sel).is_some(),
+        Subject::Shot { index, .. } => index < doc.shots.len(),
+        Subject::Path { index, .. } => doc.paths.get(index).is_some_and(|p| !p.keys().is_empty()),
+    }
 }
 
 /// The panel while a wall-check fix is hovered: its camera at the worst spot.
@@ -477,6 +596,7 @@ pub fn panel(
     view: &PathView,
     preview: &mut KeyPreview,
     hud: bool,
+    guides: &crate::guides::Guides,
 ) {
     if preview.detached {
         egui::Area::new("return-preview".into())
@@ -496,14 +616,27 @@ pub fn panel(
         fix_panel(ctx, rest, view, preview, fix, tl.tick_rate(), doc, sel);
         return;
     }
-    let Some(subject) = subject(doc, sel, tl, playback.tick) else {
+    // As found in Update this frame; the UI drawn before this may have
+    // deleted what it points at.
+    let Some(subject) = preview.subject.filter(|s| still_there(s, doc, sel)) else {
         return;
     };
     if view.pose.is_some() {
         return;
     }
     let corner = egui::pos2(rest.min.x + 10.0, rest.max.y - 10.0);
-    if preview.hidden {
+    // Paused with no key selected and the playhead outside the path, there
+    // is nothing to show: only the small button, which goes to the path.
+    let outside = !playback.playing
+        && matches!(
+            subject,
+            Subject::Path {
+                pose: None,
+                needs: None,
+                ..
+            }
+        );
+    if preview.hidden || outside {
         preview.want = UVec2::ZERO;
         egui::Area::new(egui::Id::new("show-key-preview"))
             .pivot(egui::Align2::LEFT_BOTTOM)
@@ -512,9 +645,24 @@ pub fn panel(
                 let (label, tip) = match subject {
                     Subject::Key { .. } => ("Key preview", "Show what the selected key sees"),
                     Subject::Shot { .. } => ("Eyes preview", "Show what the shot's player sees"),
+                    Subject::Path { .. } => {
+                        ("Path preview", "Show the path's camera at the playhead")
+                    }
+                };
+                let tip = if outside {
+                    "The playhead is outside the path: go to its first key"
+                } else {
+                    tip
                 };
                 if theme::big_button(ui, label).on_hover_text(tip).clicked() {
                     preview.hidden = false;
+                    if outside
+                        && let Subject::Path { index, .. } = subject
+                        && let Some(first) = doc.paths.get(index).and_then(|p| p.keys().first())
+                    {
+                        playback.playing = false;
+                        playback.tick = first.tick;
+                    }
                 }
             });
         return;
@@ -543,6 +691,15 @@ pub fn panel(
         Subject::Key { index, key } => {
             let first = doc.paths[sel.path].keys()[0].tick;
             (header(index, &key, first, rate), key.tick, "Go to key")
+        }
+        Subject::Path { index, .. } => {
+            let path = &doc.paths[index];
+            let first = path.keys()[0].tick;
+            (
+                path_header(&path.name, playback.tick, first, rate),
+                first,
+                "Go to start",
+            )
         }
         Subject::Shot { index, .. } => {
             let shot = &doc.shots[index];
@@ -593,50 +750,116 @@ pub fn panel(
                     });
                 });
                 let size = egui::vec2(width, width / aspect);
+                // Nothing to look through: keep the panel's size.
+                let empty = |ui: &mut egui::Ui, text: &str| {
+                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(rect, 4, theme::egui_rgb(theme::S0));
+                    ui.painter().text(
+                        rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        egui::FontId::proportional(13.0),
+                        theme::egui_rgb(theme::MUTED),
+                    );
+                };
                 let note = match subject {
                     Subject::Shot { pose: None, .. } => {
-                        // Nothing to look through: keep the panel's size.
-                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                        ui.painter()
-                            .rect_filled(rect, 4, theme::egui_rgb(theme::S0));
-                        ui.painter().text(
-                            rect.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "Not alive at the playhead",
-                            egui::FontId::proportional(13.0),
-                            theme::egui_rgb(theme::MUTED),
-                        );
+                        empty(ui, "Not alive at the playhead");
                         Some("The shot's player isn't alive here".to_owned())
                     }
-                    Subject::Shot { player, .. } => {
+                    Subject::Path {
+                        needs: Some((have, need)),
+                        ..
+                    } => {
+                        empty(ui, &format!("Needs {need} keys to preview"));
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "This path has {have}; its smoothing needs {need}"
+                            ))
+                            .small()
+                            .color(theme::egui_rgb(theme::MUTED)),
+                        );
+                        None
+                    }
+                    Subject::Path { pose: None, .. } => {
+                        empty(ui, "Outside the path");
+                        Some("The playhead is outside the path".to_owned())
+                    }
+                    Subject::Path { index, .. } => {
                         let image = ui.add(egui::Image::new(egui::load::SizedTexture::new(
                             preview.texture,
                             size,
                         )));
-                        let shot = &doc.shots[sel.shot.unwrap_or_default()];
+                        crate::guides::paint(
+                            ui.painter(),
+                            image.rect,
+                            guides,
+                            subject.pose(),
+                            true,
+                        );
                         if hud {
                             let shown = crate::hud_preview::Shown {
-                                visuals: doc.render.visuals_of(shot.visuals.as_ref()),
-                                pov: player,
-                                eyes: !shot.is_follow(),
+                                visuals: doc.render.visuals_of(doc.paths[index].visuals.as_ref()),
+                                pov: None,
+                                eyes: false,
                             };
-                            crate::hud_preview::paint(
+                            crate::hud_preview::paint_named(
                                 ui.painter(),
                                 image.rect,
                                 shown,
                                 tl,
                                 playback.tick.0,
                                 false,
+                                &doc.names,
+                            );
+                        }
+                        None
+                    }
+                    Subject::Shot { index, player, .. } => {
+                        let image = ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                            preview.texture,
+                            size,
+                        )));
+                        crate::guides::paint(
+                            ui.painter(),
+                            image.rect,
+                            guides,
+                            subject.pose(),
+                            true,
+                        );
+                        let shot = &doc.shots[index];
+                        if hud {
+                            let shown = crate::hud_preview::Shown {
+                                visuals: doc.render.visuals_of(shot.visuals.as_ref()),
+                                pov: player,
+                                eyes: !shot.is_follow(),
+                            };
+                            crate::hud_preview::paint_named(
+                                ui.painter(),
+                                image.rect,
+                                shown,
+                                tl,
+                                playback.tick.0,
+                                false,
+                                &doc.names,
                             );
                         }
                         (playback.tick < shot.start || playback.tick > shot.end)
                             .then(|| "The playhead is outside the shot".to_owned())
                     }
                     Subject::Key { key, .. } => {
-                        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        let image = ui.add(egui::Image::new(egui::load::SizedTexture::new(
                             preview.texture,
                             size,
                         )));
+                        crate::guides::paint(
+                            ui.painter(),
+                            image.rect,
+                            guides,
+                            subject.pose(),
+                            true,
+                        );
                         (playback.tick != key.tick).then(|| {
                             format!(
                                 "Players shown at the playhead (tick {})",
@@ -729,6 +952,7 @@ mod tests {
                 hidden: false,
                 eyes: None,
                 fix: None,
+                subject: None,
             })
             .add_systems(Update, popup_window);
         app.update();
@@ -820,6 +1044,84 @@ mod tests {
         assert!(
             !showing(true, true, &path, false),
             "looking through the path"
+        );
+    }
+
+    #[test]
+    fn the_preview_plays_the_path_unless_paused_on_a_key() {
+        let tl = Timeline::new(default(), vec![], vec![], vec![], vec![], vec![]);
+        let mut doc = Document::default();
+        let mut p = CameraPath::new("p");
+        p.insert(key(100, 0.0, 0.0, 90.0));
+        p.insert(key(260, 100.0, 0.0, 90.0));
+        p.position_interp = sightline_core::interp::DoubleInterp::Linear;
+        p.rotation_interp = sightline_core::interp::QuatInterp::SLinear;
+        p.fov_interp = sightline_core::interp::DoubleInterp::Linear;
+        doc.paths.push(p.clone());
+        let no_shot = |_: &sightline_core::PovShot, _: u16| None;
+        let at = |sel: &Selection, tick: i32, playing: bool, doc: &Document| {
+            subject(doc, sel, &tl, Tick::from_int(tick), playing, no_shot)
+        };
+        let key_sel = Selection::path_key(0, Some(1));
+        // Paused with a key selected: the key, as before.
+        assert!(matches!(
+            at(&key_sel, 180, false, &doc),
+            Some(Subject::Key { index: 1, .. })
+        ));
+        // Playing: the path's camera at the playhead, halfway along.
+        let Some(Subject::Path {
+            index: 0,
+            pose: Some(pose),
+            needs: None,
+        }) = at(&key_sel, 180, true, &doc)
+        else {
+            panic!("path while playing")
+        };
+        assert!((pose.pos[0] - 50.0).abs() < 1e-6, "{:?}", pose.pos);
+        // No key selected, paused: the path too.
+        let path_sel = Selection::path_key(0, None);
+        assert!(matches!(
+            at(&path_sel, 180, false, &doc),
+            Some(Subject::Path { pose: Some(_), .. })
+        ));
+        // Outside the keys with hold off: said, no pose.
+        assert!(matches!(
+            at(&path_sel, 400, false, &doc),
+            Some(Subject::Path {
+                pose: None,
+                needs: None,
+                ..
+            })
+        ));
+        // With hold on, the last pose is held.
+        doc.paths[0].hold = true;
+        assert!(matches!(
+            at(&path_sel, 400, false, &doc),
+            Some(Subject::Path { pose: Some(_), .. })
+        ));
+        // Cubic with two keys: says how many it needs.
+        let mut cubic = p.clone();
+        cubic.position_interp = sightline_core::interp::DoubleInterp::Cubic;
+        doc.paths[0] = cubic;
+        assert!(matches!(
+            at(&path_sel, 180, true, &doc),
+            Some(Subject::Path {
+                pose: None,
+                needs: Some((2, 4)),
+                ..
+            })
+        ));
+        // No keys at all: nothing to preview.
+        doc.paths[0] = CameraPath::new("empty");
+        assert_eq!(at(&path_sel, 180, true, &doc), None);
+        assert_eq!(
+            path_header(
+                "Path 1",
+                Tick::from_int(228),
+                Tick::from_int(100),
+                TickRate::CS2_DEMO
+            ),
+            "Path 1 · tick 228 · +2.00 s"
         );
     }
 

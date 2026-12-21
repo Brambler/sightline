@@ -79,11 +79,17 @@ pub struct CameraPath {
     /// files have no field: everything is queued.
     #[serde(default, skip_serializing_if = "crate::is_false")]
     pub left_out: bool,
+    /// Sightline's stable id for the project's shot list (project format
+    /// 5). 0 means not given one yet; the project gives each path a unique
+    /// id. HLAE never sees it.
+    #[serde(default, skip_serializing_if = "crate::is_zero")]
+    pub id: u32,
 }
 
 impl CameraPath {
     pub fn new(name: impl Into<String>) -> Self {
         Self {
+            id: 0,
             name: name.into(),
             keys: Vec::new(),
             position_interp: DoubleInterp::default(),

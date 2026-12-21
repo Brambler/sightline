@@ -263,12 +263,42 @@ mod tests {
         out
     }
 
-    fn write_temp(bytes: &[u8], name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("sightline-vpk-test-{}", std::process::id()));
+    /// A file alone in `%TEMP%\sightline-vpk-test-<name>-<pid>` (tests run in
+    /// parallel), removed with its folder when the test ends, passed or failed.
+    struct TempFile(PathBuf);
+
+    impl std::ops::Deref for TempFile {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempFile {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            if let Some(dir) = self.0.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+
+    fn write_temp(bytes: &[u8], name: &str) -> TempFile {
+        let dir = std::env::temp_dir().join(format!(
+            "sightline-vpk-test-{}-{}",
+            name.trim_end_matches(".vpk"),
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join(name);
-        std::fs::write(&path, bytes).unwrap();
-        path
+        let file = TempFile(dir.join(name));
+        std::fs::write(&*file, bytes).unwrap();
+        file
     }
 
     #[test]

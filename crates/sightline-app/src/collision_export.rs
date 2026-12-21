@@ -30,8 +30,9 @@
 //! Either way it runs only for a map exported from CS2's package as the
 //! package is now: `<map>.glb.from-vpk` must match the map glb and the VPK
 //! ([`CollisionJob::check_source`], before the CLI and again before install).
-//! Otherwise it refuses with [`IMPORT_AGAIN`] in the reason, so collision from
-//! one build never sits beside a map from another.
+//! Otherwise it refuses with [`IMPORT_AGAIN`] in the reason (or, when the VPK
+//! can't be read at all, with what's missing), so collision from one build
+//! never sits beside a map from another.
 //!
 //! Only one CLI export runs at a time, this one or the map import: both hold
 //! the process-wide [`ExportPermit`], and a second start is refused with
@@ -154,8 +155,9 @@ impl Drop for ExportPermit {
 /// What a refused start says.
 pub const EXPORT_BUSY: &str = "Another export from CS2 is running (a map import or a collision export); wait for it or cancel it.";
 
-/// The step every source refusal ends with ([`CollisionJob::check_source`]);
-/// the Path card hides "Get collision from CS2" while its error says it.
+/// The step a source refusal ends with when the map glb doesn't match CS2's
+/// VPK ([`CollisionJob::check_source`]); the Path card hides "Get collision
+/// from CS2" while its error says it.
 pub const IMPORT_AGAIN: &str = "import the map from CS2 again";
 
 pub struct CollisionExportPlugin;
@@ -231,7 +233,9 @@ impl CollisionJob {
     /// Whether the map glb was exported from CS2's VPK as it is now (its
     /// `map_import::source_record`), so collision exported from the VPK now
     /// matches the map drawn. A missing or stale record, or a VPK changed
-    /// since (a CS2 update), is refused with the reason and what to do.
+    /// since (a CS2 update), is refused with the reason and [`IMPORT_AGAIN`];
+    /// a VPK that can't be read is refused without it (importing again
+    /// wouldn't help).
     pub fn check_source(&self) -> Result<()> {
         let glb = self.map_glb();
         // The map shown can't be replaced while Sightline runs (the map
@@ -252,7 +256,16 @@ impl CollisionJob {
                 self.map
             );
         };
-        if crate::map_import::fingerprint(&self.vpk()).as_deref() != Some(vpk_was.as_str()) {
+        // A VPK that can't be read (CS2 moved, or the map gone from it) isn't
+        // fixed by importing again: say what's missing, and the button stays.
+        let Some(vpk_now) = crate::map_import::fingerprint(&self.vpk()) else {
+            bail!(
+                "Can't read {} in CS2, so Sightline can't check that its collision matches \
+                 the map you see. Check where CS2 is installed (Settings > Paths), then try again.",
+                self.vpk().display()
+            );
+        };
+        if vpk_now != vpk_was {
             bail!(
                 "The map in CS2 has changed since {} was imported, so its collision may not \
                  match the map you see. {again}",
@@ -487,15 +500,10 @@ fn poll_collision(mut import: ResMut<CollisionImport>, mut wall: ResMut<WallChec
 mod tests {
     use super::*;
     use crate::map_import::disk_short;
+    use crate::test_dir::TestDir;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "sightline-collision-export-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn temp_dir(name: &str) -> TestDir {
+        TestDir::new(&format!("collision-export-{name}"))
     }
 
     fn fake_cs2(root: &Path, map: &str) -> PathBuf {
@@ -632,6 +640,21 @@ mod tests {
         std::fs::write(job.target(), b"old").unwrap();
         let e = job.run(&Arc::new(Shared::default())).unwrap_err();
         assert!(format!("{e:#}").contains(IMPORT_AGAIN), "{e:#}");
+        assert_eq!(std::fs::read(job.target()).unwrap(), b"old");
+        assert!(!job.work_dir().exists());
+        // A VPK that can't be read (CS2 moved, or the map gone) isn't called
+        // changed, and importing again isn't offered as the fix.
+        std::fs::write(job.map_glb(), b"map one").unwrap();
+        import.record_source(crate::map_import::fingerprint(&job.vpk()).as_deref());
+        job.check_source().unwrap();
+        std::fs::remove_file(job.vpk()).unwrap();
+        let e = format!("{:#}", job.check_source().unwrap_err());
+        assert!(e.contains("Can't read") && e.contains("de_x.vpk"), "{e}");
+        assert!(
+            !e.contains("has changed since") && !e.contains(IMPORT_AGAIN),
+            "{e}"
+        );
+        assert!(job.run(&Arc::new(Shared::default())).is_err());
         assert_eq!(std::fs::read(job.target()).unwrap(), b"old");
         assert!(!job.work_dir().exists());
         let _ = std::fs::remove_dir_all(&dir);

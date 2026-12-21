@@ -27,6 +27,7 @@ use sightline_hlae::update::{self, Offer, Release, Version};
 use crate::demo::AppConfig;
 use crate::map_import;
 use crate::menu::Windows;
+use crate::reshade_setup::{self, ReShadeSetup};
 use crate::settings::UserSettingsFile;
 use crate::start_screen::DemoScan;
 use crate::ui::{ERROR, PASS, WARN};
@@ -293,15 +294,45 @@ pub fn summary(installed: Option<&Version>, latest: &Release) -> String {
     }
 }
 
+/// Asked for by an "Update HLAE" button somewhere without `Windows` (the
+/// toolbar, the body card): the window opens and checks on its next pass.
+static UPDATE_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// HLAE is older than `update::MIN_VERSION`: open the HLAE window and check
+/// for the latest release, from which it downloads, verifies and runs HLAE's
+/// setup.
+pub fn ask_to_update() {
+    UPDATE_ASKED.store(true, Ordering::SeqCst);
+}
+
+/// The "Update HLAE" button every too-old refusal shows (research §27.6).
+pub fn update_button(ui: &mut egui::Ui) {
+    if ui
+        .button("Update HLAE")
+        .on_hover_text(format!(
+            "Sightline needs HLAE {} or later. Opens the HLAE window, which downloads, \
+             verifies and installs the latest release.",
+            Version(update::MIN_VERSION.to_vec())
+        ))
+        .clicked()
+    {
+        ask_to_update();
+    }
+}
+
 fn hlae_window(
     mut contexts: EguiContexts,
     mut windows: ResMut<Windows>,
     mut setup: ResMut<HlaeSetup>,
     mut scan: ResMut<DemoScan>,
+    reshade: Res<ReShadeSetup>,
     user: Res<UserSettingsFile>,
     cfg: Res<AppConfig>,
 ) -> bevy::prelude::Result {
     let dir = hlae_dir(&cfg);
+    if UPDATE_ASKED.swap(false, Ordering::SeqCst) {
+        setup.check_on_open = true;
+    }
     if setup.check_on_open {
         setup.check_on_open = false;
         windows.open_hlae();
@@ -350,6 +381,10 @@ fn hlae_window(
                 ui.hyperlink_to("HLAE's releases page", RELEASES_PAGE);
                 ui.weak("· Sightline never runs a file that fails a check.");
             });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            reshade_setup::section(ui, &reshade);
         });
     if !open {
         windows.hlae = false;

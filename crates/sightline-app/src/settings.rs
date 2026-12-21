@@ -29,6 +29,13 @@
 //!   keys onto ticks that already hold keys replaces them without asking
 //!   (the toast says so and Undo puts them back). The paste prompt's
 //!   "Always replace" box, offered from the second Replace, turns it on.
+//! - `guides` (Show ▾ > Guides; the G key turns them on and off): which
+//!   composition guides show over camera frames (`guides::Guides`, every
+//!   field defaulted). `player_names` (Show ▾, default off): names over
+//!   players in the viewport (`names`).
+//! - `timeline_height` (0.1.7): the timeline's height in points after its
+//!   top edge was dragged; `None` (the default) fits its tracks. Clamped to
+//!   the window when used, so a bad value can't hide the viewport.
 //! - `paths`: install and folder paths set in Settings > Paths. The command
 //!   line and `sightline.local.ron` win over them.
 //! - `keys`: the actions rebound or unbound in Settings > Keys, each with
@@ -60,6 +67,9 @@
 //!     installing_update: None,
 //!     missing_map: Ask,
 //!     always_replace_paste: false,
+//!     guides: (on: true, thirds: true, mask: Some(Scope)),
+//!     player_names: false,
+//!     timeline_height: Some(320.0),
 //!     paths: (hlae_dir: Some("D:\\HLAE")),
 //!     keys: Some((actions: [(Redo, []), (Save, [(key: "F5")])])),
 //! )
@@ -127,6 +137,15 @@ pub struct UserSettings {
     /// Paste keys over keys already on those ticks without asking
     /// (`editor::paste`; the toast says so and Undo puts them back).
     pub always_replace_paste: bool,
+    /// Composition guides (Show ▾ > Guides, `guides`).
+    pub guides: crate::guides::Guides,
+    /// Names over players in the viewport (Show ▾ > Player names, `names`).
+    pub player_names: bool,
+    /// Play in CS2's options (Settings > Preview, research §27.6).
+    pub preview: sightline_hlae::preview::PreviewOptions,
+    /// The timeline's height in points, set by dragging its top edge
+    /// (`timeline::clamp_height`); `None` fits the tracks, as before 0.1.7.
+    pub timeline_height: Option<f32>,
     pub paths: UserPaths,
     pub keys: Option<crate::bindings::KeyOverrides>,
 }
@@ -177,6 +196,10 @@ impl Default for UserSettings {
             installing_update: None,
             missing_map: MissingMap::Ask,
             always_replace_paste: false,
+            guides: crate::guides::Guides::default(),
+            player_names: false,
+            preview: sightline_hlae::preview::PreviewOptions::default(),
+            timeline_height: None,
             paths: UserPaths::default(),
             keys: None,
         }
@@ -448,14 +471,10 @@ fn write_atomic(file: &Path, text: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "sightline-settings-test-{name}-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&d);
-        d
+    fn temp_dir(name: &str) -> TestDir {
+        TestDir::new(&format!("settings-test-{name}"))
     }
 
     #[test]
@@ -504,6 +523,20 @@ mod tests {
         assert_eq!(order(&s), "bacd");
         let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
         assert_eq!(order(&back), "bacd", "the order is saved");
+    }
+
+    #[test]
+    fn timeline_height_round_trips_and_old_files_lack_it() {
+        let s = UserSettings::from_ron("(timeline_height: Some(320.0))").unwrap();
+        assert_eq!(s.timeline_height, Some(320.0));
+        let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
+        assert_eq!(back.timeline_height, Some(320.0));
+        assert_eq!(
+            UserSettings::from_ron("(version: 1)")
+                .unwrap()
+                .timeline_height,
+            None
+        );
     }
 
     #[test]

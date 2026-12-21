@@ -20,8 +20,14 @@
 //! - `--render` starts a render of the active path once the demo has
 //!   loaded, `--render-all` one of every path. Both print the report and
 //!   quit: exit code 0 if every shot passed, 1 if not.
+//! - **Test look** (0.1.7, research §34) is a render too: each take's
+//!   window (`sightline_hlae::look_test`) with its look and plain, as TGAs
+//!   in the session's test folder, retouched, then turned into preview PNGs.
+//!   It can be cancelled (`Recorder::cancel`); it never reaches the past
+//!   renders (`crate::look_test` collects it).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -29,11 +35,15 @@ use bevy::prelude::{
     App, AppExit, IntoScheduleConfigs, Message, MessageReader, MessageWriter, Plugin, Res, ResMut,
     Resource, Update, info,
 };
-use sightline_core::{CameraPath, PovShot, TickRate};
+use sightline_core::{CameraPath, PovShot, Tick, TickRate};
 use sightline_hlae::campath::write_campath;
 use sightline_hlae::ffmpeg::{add_audio, convert_to_png, find_ffmpeg, make_video, retouch};
-use sightline_hlae::guard::SettingsGuard;
-use sightline_hlae::launch::{DEFAULT_HLAE_DIR, InstallPaths, Installs, cs2_running, launch};
+use sightline_hlae::guard::{
+    clear_pending, default_pending_dir, recover_then_persist, touch_pending,
+};
+use sightline_hlae::launch::{
+    DEFAULT_HLAE_DIR, InstallPaths, Installs, ReShadeLaunch, cs2_running, launch_with,
+};
 use sightline_hlae::output::{ImageType, RenderFormat, free_space_for, in_game_folder, volume_dir};
 use sightline_hlae::render::{
     BatchReport, BatchState, FrameProgress, MAX_ANGLE_ERROR_DEG, MAX_CLOCK_DRIFT_TICKS,
@@ -100,6 +110,8 @@ pub enum RenderScope {
 #[derive(Message, Clone, Debug, Default)]
 pub struct StartRender {
     pub scope: RenderScope,
+    /// A look test of `scope` (research §34) rather than a render.
+    pub test: bool,
 }
 
 /// A render waiting on the recording options prompt.
@@ -213,6 +225,8 @@ pub enum GuardStage {
 struct Shared {
     stage: Mutex<RenderStage>,
     guard: Mutex<GuardStage>,
+    /// Stop the run: CS2 is closed and its settings put back.
+    cancel: AtomicBool,
 }
 
 /// Render and export state for the UI.
@@ -232,9 +246,20 @@ pub struct Recorder {
     pub settings: RenderSettings,
     /// The current stage has been added to `past`.
     remembered: bool,
+    /// The current run is a look test (research §34).
+    pub test: bool,
+    /// For a look test, each take's window, as `takes`.
+    pub windows: Vec<Option<(Tick, Tick)>>,
+    /// A look test that ended, for `crate::look_test` to collect.
+    pub test_done: Option<RenderStage>,
 }
 
 impl Recorder {
+    /// The demo the current or last run recorded from.
+    pub fn demo(&self) -> &Path {
+        &self.demo
+    }
+
     pub fn stage(&self) -> RenderStage {
         lock(&self.shared.stage).clone()
     }
@@ -256,6 +281,16 @@ impl Recorder {
 
     fn set(&self, s: RenderStage) {
         set(&self.shared.stage, s);
+    }
+
+    /// Stop the running look test: CS2 is closed and its settings go back.
+    pub fn cancel(&self) {
+        self.shared.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// Cancel was pressed and the run hasn't ended yet.
+    pub fn cancelling(&self) -> bool {
+        self.shared.cancel.load(Ordering::Relaxed) && self.busy()
     }
 }
 
@@ -323,6 +358,11 @@ pub struct RenderEnv {
     pub in_game_folder: bool,
     /// Why HLAE, Steam or CS2 weren't found (`None` once all three are).
     pub installs_error: Option<String>,
+    /// HLAE was found but is older than `update::MIN_VERSION`: why.
+    pub hlae_too_old: Option<String>,
+    /// A `ReShade.ini` beside `cs2.exe` (`reshade::game_ini`): depth of
+    /// field is refused while it is there.
+    pub game_reshade_ini: Option<PathBuf>,
 }
 
 /// One finished check, for the folder `root`.
@@ -332,6 +372,8 @@ struct EnvCheck {
     ffmpeg: Option<PathBuf>,
     in_game_folder: bool,
     installs_error: Option<String>,
+    hlae_too_old: Option<String>,
+    game_reshade_ini: Option<PathBuf>,
 }
 
 impl EnvCheck {
@@ -343,9 +385,16 @@ impl EnvCheck {
             .map(|d| (d.mount_point().to_path_buf(), d.available_space()))
             .collect();
         let free = volume_dir(&root).and_then(|d| free_space_for(&d, &volumes));
-        let (located, installs_error) = match Installs::locate(installs) {
-            Ok(i) => (Some(i), None),
-            Err(e) => (None, Some(format!("{e:#}"))),
+        let (located, installs_error, hlae_too_old) = match Installs::locate(installs) {
+            // HLAE 2.191 is the minimum (owner, 2026-12-06; research §27.6),
+            // offered as an update.
+            Ok(i) => {
+                let old = sightline_hlae::update::check_min_version(&i.hlae_dir)
+                    .err()
+                    .map(|e| format!("{e:#}"));
+                (Some(i), None, old)
+            }
+            Err(e) => (None, Some(format!("{e:#}")), None),
         };
         let hlae = located.as_ref().map_or_else(
             || {
@@ -357,6 +406,9 @@ impl EnvCheck {
             |i| i.hlae_dir.clone(),
         );
         let ffmpeg = find_ffmpeg(&hlae);
+        let game_reshade_ini = located
+            .as_ref()
+            .and_then(|i| sightline_hlae::reshade::game_ini(&i.cs2_exe));
         let in_game_folder = located.is_some_and(|i| in_game_folder(&root, &i.cs2_exe));
         Self {
             root,
@@ -364,6 +416,8 @@ impl EnvCheck {
             ffmpeg,
             in_game_folder,
             installs_error,
+            hlae_too_old,
+            game_reshade_ini,
         }
     }
 }
@@ -387,6 +441,8 @@ impl RenderEnv {
                     self.ffmpeg = c.ffmpeg;
                     self.in_game_folder = c.in_game_folder;
                     self.installs_error = c.installs_error;
+                    self.hlae_too_old = c.hlae_too_old;
+                    self.game_reshade_ini = c.game_reshade_ini;
                 }
                 // The thread is gone without an answer (it panicked).
                 None if Arc::strong_count(slot) == 1 => self.pending = None,
@@ -418,13 +474,41 @@ fn set<T>(shared: &Mutex<T>, value: T) {
 
 /// Everything the render thread needs, copied out of the ECS.
 struct Request {
-    paths: Vec<CameraPath>,
-    shots: Vec<PovShot>,
+    /// The paths and shots in the shot list's order (`render_order`).
+    takes: Vec<ShotKind>,
+    /// For a look test, the part of each take to record.
+    windows: Vec<Option<(Tick, Tick)>>,
+    /// A look test: preview frames after CS2 closes.
+    test: bool,
+    /// The project's custom player names.
+    names: sightline_core::names::PlayerNames,
     rate: TickRate,
     demo: PathBuf,
     settings: RenderSettings,
     root: PathBuf,
     installs: InstallPaths,
+    /// Play in CS2's session, closed before the render (owner, 2026-12-06).
+    preview: crate::preview::PreviewHandle,
+}
+
+/// ReShade for a render with depth of field: the verified install and a
+/// `reshade` folder in the render folder with this launch's settings.
+fn reshade_for(
+    dir: &Path,
+    dof: &sightline_core::visuals::DepthOfField,
+) -> anyhow::Result<ReShadeLaunch> {
+    use sightline_hlae::reshade;
+    let inst = match reshade::state(&reshade::default_tools_dir()) {
+        reshade::State::Installed(i) => i,
+        reshade::State::NotInstalled => anyhow::bail!(
+            "depth of field needs ReShade: install it in the HLAE window (Help > Install or \
+             update HLAE)"
+        ),
+        reshade::State::Broken(why) => anyhow::bail!(
+            "ReShade needs reinstalling (HLAE window) before depth of field can render: {why}"
+        ),
+    };
+    reshade::prepare_session(&dir.join(sightline_hlae::render::RESHADE_DIR), &inst, dof)
 }
 
 fn run_render(req: Request, shared: &Shared) {
@@ -441,6 +525,22 @@ fn run_render(req: Request, shared: &Shared) {
         Ok(i) => i,
         Err(e) => return fail(None, e),
     };
+    if let Err(e) = sightline_hlae::update::check_min_version(&installs.hlae_dir) {
+        return fail(None, e);
+    }
+    // A look test's previews are FFmpeg's: without it CS2 would record for
+    // nothing (`--test-look`, Test again and the buttons all come here).
+    if req.test && find_ffmpeg(&installs.hlae_dir).is_none() {
+        return fail(None, anyhow::anyhow!(TEST_NEEDS_FFMPEG));
+    }
+    // A render relaunches CS2 at its own size: the preview closes first and
+    // its settings go back before this render's snapshot.
+    if !req.preview.close_and_wait(Duration::from_secs(90)) {
+        return fail(
+            None,
+            anyhow::anyhow!("the Play in CS2 window didn't close; close CS2, then render again"),
+        );
+    }
     if in_game_folder(&req.root, &installs.cs2_exe) {
         return fail(
             None,
@@ -451,9 +551,10 @@ fn run_render(req: Request, shared: &Shared) {
             ),
         );
     }
-    let batch = match RenderBatch::prepare(
-        &req.paths,
-        &req.shots,
+    let takes = req.takes.into_iter().zip(req.windows).collect();
+    let batch = match RenderBatch::prepare_takes(
+        takes,
+        &req.names,
         req.rate,
         &req.demo,
         &req.settings,
@@ -463,17 +564,60 @@ fn run_render(req: Request, shared: &Shared) {
         Err(e) => return fail(None, e),
     };
     let dir = batch.dir.clone();
+    // A look test's TGAs all exist before they become previews.
+    if req.test {
+        let need =
+            sightline_hlae::look_test::tga_bytes(&req.settings, &batch.shots) + TEST_SPACE_SLACK;
+        let volumes: Vec<(PathBuf, u64)> = Disks::new_with_refreshed_list()
+            .list()
+            .iter()
+            .map(|d| (d.mount_point().to_path_buf(), d.available_space()))
+            .collect();
+        if let Some(free) = volume_dir(&dir).and_then(|d| free_space_for(&d, &volumes))
+            && free < need
+        {
+            return fail(
+                Some(&dir),
+                anyhow::anyhow!(
+                    "a look test needs about {:.1} GB free on the drive with {}, and it has {:.1} \
+                     GB",
+                    need as f64 / 1e9,
+                    dir.display(),
+                    free as f64 / 1e9
+                ),
+            );
+        }
+    }
     let cmd = match batch.command_line() {
         Ok(c) => c,
         Err(e) => return fail(Some(&dir), e),
     };
+    // Depth of field: ReShade from Sightline's tools folder, with this
+    // launch's preset in the render folder (research §33.9).
+    let reshade = match batch.dof.as_ref().map(|dof| reshade_for(&dir, dof)) {
+        None => None,
+        Some(Ok(r)) => Some(r),
+        Some(Err(e)) => return fail(Some(&dir), e),
+    };
     info!("render folder {}", dir.display());
     info!("CS2 command line: {cmd}");
     set(&shared.stage, RenderStage::Launching { dir: dir.clone() });
-    let guard = SettingsGuard::snapshot(&installs.steam_dir);
-    if let Err(e) = launch(&installs, &cmd) {
+    // On disk too, so a Sightline that dies mid-render still puts the
+    // settings back on its next start (`preview::recover_at_start`). A copy
+    // an earlier session left goes back first (refused while a CS2 runs),
+    // also in headless renders, which skip the recovery at start.
+    let pending = default_pending_dir();
+    if shared.cancel.load(Ordering::Relaxed) {
+        return fail(Some(&dir), anyhow::anyhow!("Cancelled before CS2 started"));
+    }
+    let guard = match recover_then_persist(&pending, &installs.steam_dir, "render") {
+        Ok((guard, _)) => guard,
+        Err(e) => return fail(Some(&dir), e),
+    };
+    if let Err(e) = launch_with(&installs, &cmd, reshade.as_ref()) {
         // CS2 didn't start for this render (it may already have been
         // running), so there is nothing of ours to put back.
+        let _ = clear_pending(&pending);
         return fail(Some(&dir), e);
     }
     set(&shared.guard, GuardStage::Waiting(guard.len()));
@@ -494,8 +638,34 @@ fn run_render(req: Request, shared: &Shared) {
     let mut last_log = launched;
     let mut last_check = launched;
     let mut seen_cs2 = false;
+    // The CS2 this run started: no CS2 ran before the launch (refused while
+    // one does), so the first one seen is ours. Only it is ever closed.
+    let mut cs2_pid: Option<u32> = None;
+    // Closing failed (no process id, or it wouldn't go): the snapshot stays
+    // on disk for the next start.
+    let mut stuck = false;
     let outcome = loop {
         std::thread::sleep(POLL);
+        if shared.cancel.load(Ordering::Relaxed) {
+            info!("cancelled: closing CS2");
+            // HLAE may still be starting CS2: wait for it as the loop
+            // would, so it is closed rather than left recording unguarded.
+            while !seen_cs2 && !cs2_running() && launched.elapsed() <= CS2_GRACE {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            note_pid(&mut cs2_pid, &pending);
+            if !close_cs2(cs2_pid) {
+                stuck = true;
+                break RenderStage::Failed {
+                    dir: Some(dir.clone()),
+                    error: format!("Cancelled. {CS2_STUCK}"),
+                };
+            }
+            break RenderStage::Failed {
+                dir: Some(dir.clone()),
+                error: "Cancelled".into(),
+            };
+        }
         match batch.poll() {
             BatchState::Running { finished } => {
                 let frames = batch.frame_progress();
@@ -530,6 +700,12 @@ fn run_render(req: Request, shared: &Shared) {
         last_check = Instant::now();
         if cs2_running() {
             seen_cs2 = true;
+            note_pid(&mut cs2_pid, &pending);
+            // Only with its process id: the start-up waiter never touches
+            // a record for a CS2 it can't name (`guard::wait_step`).
+            if cs2_pid.is_some() {
+                let _ = touch_pending(&pending, cs2_pid);
+            }
         } else if seen_cs2 || launched.elapsed() > CS2_GRACE {
             // The script may have finished just before CS2 quit.
             break match batch.poll() {
@@ -545,7 +721,8 @@ fn run_render(req: Request, shared: &Shared) {
     let video = req.settings.frames_video;
     let after = ((png || video.is_some()) && needs_video(&outcome))
         || needs_audio(&outcome)
-        || needs_retouch(&outcome);
+        || needs_retouch(&outcome)
+        || (req.test && matches!(outcome, RenderStage::Finished { .. }));
     if after {
         set(
             &shared.stage,
@@ -560,13 +737,38 @@ fn run_render(req: Request, shared: &Shared) {
         set(&shared.stage, outcome.clone());
     }
 
-    // CS2 writes its settings files as it quits, so wait for that.
-    while cs2_running() {
+    // CS2 writes its settings files as it quits, so wait for that (a
+    // Cancel now closes it rather than waiting for the script).
+    let mut closing = false;
+    while !stuck && cs2_running() {
+        note_pid(&mut cs2_pid, &pending);
+        if !closing && shared.cancel.load(Ordering::Relaxed) {
+            closing = true;
+            stuck = !close_cs2(cs2_pid);
+            continue;
+        }
         std::thread::sleep(CS2_CHECK);
+    }
+    if stuck {
+        // Putting the files back while CS2 runs would be undone as it quits.
+        set(&shared.guard, GuardStage::Failed(CS2_STUCK.into()));
+        set(
+            &shared.stage,
+            RenderStage::Failed {
+                dir: Some(dir),
+                error: format!("Cancelled. {CS2_STUCK}"),
+            },
+        );
+        return;
     }
     let restored = guard.restore(!batch.restored());
     for p in restored.iter().flatten() {
         info!("put back {}", p.display());
+    }
+    if restored.is_ok()
+        && let Err(e) = clear_pending(&pending)
+    {
+        bevy::prelude::warn!("could not remove {}: {e:#}", pending.display());
     }
     set(
         &shared.guard,
@@ -588,6 +790,17 @@ fn run_render(req: Request, shared: &Shared) {
         None => info!("HLAE's FFmpeg wasn't found; the frames are kept"),
     }
     for (i, shot) in report.shots.iter_mut().enumerate() {
+        // A look test cancelled after CS2 closed stops before the next shot.
+        if req.test && shared.cancel.load(Ordering::Relaxed) {
+            set(
+                &shared.stage,
+                RenderStage::Failed {
+                    dir: Some(dir),
+                    error: "Cancelled".into(),
+                },
+            );
+            return;
+        }
         let RenderState::Finished(r) = &mut shot.state else {
             continue;
         };
@@ -630,9 +843,148 @@ fn run_render(req: Request, shared: &Shared) {
             set(&shared.stage, stage(false));
             add_audio(r, ffmpeg.as_deref());
         }
+        // A look test plays scaled PNGs; the TGAs go. A conversion that
+        // fails or falls short fails the take, with the reason.
+        if !req.test {
+            continue;
+        }
+        let expected = r.expected_frames;
+        let preview_error = match (r.sequence.clone(), ffmpeg.as_deref()) {
+            (_, None) => Some("HLAE's FFmpeg wasn't found, so there are no previews".to_string()),
+            (None, _) => Some("No recorded frames to preview".to_string()),
+            (Some(frames), Some(f)) => {
+                set(&shared.stage, stage(true));
+                let run = sightline_hlae::look_test::PreviewFrames {
+                    ffmpeg: f.to_path_buf(),
+                    frames,
+                    shot_dir: shot.dir.clone(),
+                };
+                match run.run() {
+                    Err(e) => Some(format!(
+                        "Preview frames failed: {e:#}; see {}",
+                        shot.dir
+                            .join(sightline_hlae::look_test::PREVIEW_LOG)
+                            .display()
+                    )),
+                    Ok(made) => sightline_hlae::look_test::preview_shortfall(made, expected),
+                }
+            }
+        };
+        if let Some(e) = preview_error {
+            bevy::prelude::warn!("look test preview for {}: {e}", shot.name);
+            shot.state = RenderState::Failed(e);
+        }
+    }
+    // A cancel during the last take's conversion ends as Cancelled too (the
+    // check above only runs before each take).
+    if req.test && shared.cancel.load(Ordering::Relaxed) {
+        set(
+            &shared.stage,
+            RenderStage::Failed {
+                dir: Some(dir),
+                error: "Cancelled".into(),
+            },
+        );
+        return;
     }
     set(&shared.stage, RenderStage::Finished { dir, report });
 }
+
+/// Why a look test is refused without HLAE's FFmpeg (as the Test look
+/// button says, `look_test::blocker`).
+pub const TEST_NEEDS_FFMPEG: &str =
+    "Test look needs HLAE's FFmpeg to make its preview; install it from the HLAE window";
+
+/// Free space a look test keeps beyond its TGAs.
+const TEST_SPACE_SLACK: u64 = 1 << 30;
+
+/// Why a run's CS2 was left running.
+const CS2_STUCK: &str =
+    "CS2 didn't close; close it, and Sightline puts its settings back on its next start";
+
+/// Note the process id of the CS2 this run started, the first time one is
+/// seen, and keep it in the settings snapshot's record.
+fn note_pid(pid: &mut Option<u32>, pending: &Path) {
+    if pid.is_some() {
+        return;
+    }
+    *pid = sightline_hlae::launch::cs2_pids()
+        .ok()
+        .and_then(|p| p.first().copied());
+    if let Some(p) = *pid {
+        info!("CS2 started: process {p}");
+        let _ = touch_pending(pending, Some(p));
+    }
+}
+
+/// Close the CS2 this run started, by its process id only: asked first,
+/// like closing the window, then forced after `CLOSE_GRACE`. True once no
+/// CS2 runs. Without its process id nothing is closed (by name it could be
+/// a CS2 the user started): false, and the snapshot stays on disk.
+fn close_cs2(pid: Option<u32>) -> bool {
+    use sightline_hlae::launch::quiet;
+    let began = Instant::now();
+    let mut asked: Option<Instant> = None;
+    let mut forced: Option<Instant> = None;
+    while cs2_running() {
+        let since = |t: Option<Instant>| t.map(|t| t.elapsed());
+        match close_step(pid, since(asked), since(forced)) {
+            CloseStep::Ask(p) => {
+                asked = Some(Instant::now());
+                let _ = quiet("taskkill").args(["/PID", &p.to_string()]).status();
+            }
+            CloseStep::Force(p) => {
+                forced = Some(Instant::now());
+                let _ = quiet("taskkill")
+                    .args(["/F", "/PID", &p.to_string()])
+                    .status();
+            }
+            CloseStep::Wait => {}
+            CloseStep::GiveUp => {
+                bevy::prelude::warn!(
+                    "CS2 didn't close after {:.0} s{}",
+                    began.elapsed().as_secs_f64(),
+                    if pid.is_none() {
+                        " (its process id isn't known)"
+                    } else {
+                        ""
+                    }
+                );
+                return false;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    true
+}
+
+/// What [`close_cs2`] does next.
+#[derive(Debug, PartialEq, Eq)]
+enum CloseStep {
+    Ask(u32),
+    Force(u32),
+    Wait,
+    GiveUp,
+}
+
+/// `asked`/`forced`: how long ago CS2 was asked to close, or forced.
+fn close_step(pid: Option<u32>, asked: Option<Duration>, forced: Option<Duration>) -> CloseStep {
+    let Some(pid) = pid else {
+        return CloseStep::GiveUp;
+    };
+    match (asked, forced) {
+        (None, _) => CloseStep::Ask(pid),
+        (Some(a), None) if a > CLOSE_GRACE => CloseStep::Force(pid),
+        (Some(_), None) => CloseStep::Wait,
+        (_, Some(f)) if f > KILL_GRACE => CloseStep::GiveUp,
+        (_, Some(_)) => CloseStep::Wait,
+    }
+}
+
+/// How long a cancelled run's CS2 gets to close before it is forced.
+const CLOSE_GRACE: Duration = Duration::from_secs(10);
+/// How long a forced CS2 gets to go before Sightline gives up on it.
+const KILL_GRACE: Duration = Duration::from_secs(10);
 
 /// A finished render with a shot whose frames have no video yet.
 fn needs_video(stage: &RenderStage) -> bool {
@@ -713,11 +1065,47 @@ fn start_render(
     demo: Option<Res<DemoTimeline>>,
     doc: Res<Document>,
     sel: Res<Selection>,
+    preview: Res<crate::preview::Preview>,
+    capture: Res<crate::bodies::CaptureJob>,
+    playback: Res<crate::playback::Playback>,
 ) {
     let Some(req) = requests.read().last().cloned() else {
         return;
     };
     if rec.busy() {
+        // A test asked for now ends at once, so its asker isn't left waiting.
+        if req.test {
+            rec.test_done = Some(RenderStage::Failed {
+                dir: None,
+                error: "A render is running; test once it has finished.".into(),
+            });
+        }
+        return;
+    }
+    // A refusal below ends a test too (`remember_past`), named after what
+    // it was asked for.
+    rec.test = req.test;
+    rec.remembered = false;
+    let (paths, shots) = render_scope(req.scope, &doc, &sel);
+    rec.label = if paths.is_empty() && shots.is_empty() {
+        "Nothing selected".into()
+    } else {
+        render_label(&paths, &shots)
+    };
+    if capture.running() {
+        rec.set(RenderStage::Failed {
+            dir: None,
+            error: "A body capture is running in CS2; render once it has finished.".into(),
+        });
+        return;
+    }
+    if crate::preview::recovering() {
+        rec.set(RenderStage::Failed {
+            dir: None,
+            error: "Sightline is putting back CS2's settings from an earlier session; \
+                    render again in a moment."
+                .into(),
+        });
         return;
     }
     let refuse = |rec: &Recorder, error: String| {
@@ -732,7 +1120,6 @@ fn start_render(
     else {
         return refuse(&rec, "Open a demo first.".into());
     };
-    let (paths, shots) = render_scope(req.scope, &doc, &sel);
     if paths.is_empty() && shots.is_empty() {
         let error = if req.scope == RenderScope::Queued {
             "Tick a path or a POV shot in the queue first."
@@ -751,18 +1138,44 @@ fn start_render(
             ),
         );
     }
-    rec.label = render_label(&paths, &shots);
+    let order = render_order(req.scope, &doc, &sel);
+    let (takes, windows, settings, root) = if req.test {
+        use sightline_hlae::look_test;
+        let (takes, windows): (Vec<_>, Vec<_>) = look_test::takes(&order, playback.tick, rate)
+            .into_iter()
+            .map(|(k, w)| (k, Some(w)))
+            .unzip();
+        let root = match crate::look_test::session_root() {
+            Ok(r) => r,
+            Err(e) => return refuse(&rec, format!("{e:#}")),
+        };
+        (takes, windows, look_test::settings(&doc.render), root)
+    } else {
+        let n = order.len();
+        (
+            order,
+            vec![None; n],
+            doc.render.clone(),
+            cfg.0.render_root(doc.render.output_dir.as_deref()),
+        )
+    };
     let req = Request {
-        paths,
-        shots,
+        takes,
+        windows,
+        test: req.test,
+        names: doc.names.clone(),
         rate,
         demo: demo_file.clone(),
-        settings: doc.render.clone(),
-        root: cfg.0.render_root(doc.render.output_dir.as_deref()),
+        settings,
+        root,
         installs: cfg.0.installs.clone(),
+        preview: preview.handle(),
     };
+    rec.test = req.test;
+    rec.windows = req.windows.clone();
+    rec.shared.cancel.store(false, Ordering::Relaxed);
     rec.demo = req.demo.clone();
-    rec.takes = ShotKind::ordered(&req.paths, &req.shots);
+    rec.takes = req.takes.clone();
     rec.output = req.root.clone();
     rec.settings = req.settings.clone();
     rec.remembered = false;
@@ -835,13 +1248,41 @@ pub fn render_scope(
     }
 }
 
+/// What a render of `scope` records, in the shot list's order (project
+/// version 5): the batch's folders are numbered as the list shows them.
+pub fn render_order(scope: RenderScope, doc: &Document, sel: &Selection) -> Vec<ShotKind> {
+    use crate::project::Item;
+    let kind = |item| match item {
+        Item::Path(i) => ShotKind::Path(doc.paths[i].clone()),
+        Item::Shot(i) => ShotKind::Pov(doc.shots[i].clone()),
+    };
+    match scope {
+        RenderScope::Selected => {
+            let (paths, shots) = render_scope(scope, doc, sel);
+            ShotKind::ordered(&paths, &shots)
+        }
+        RenderScope::All => doc.ordered().into_iter().map(kind).collect(),
+        RenderScope::Queued => doc
+            .ordered()
+            .into_iter()
+            .filter(|&item| match item {
+                Item::Path(i) => !doc.paths[i].left_out,
+                Item::Shot(i) => !doc.shots[i].left_out,
+            })
+            .map(kind)
+            .collect(),
+    }
+}
+
 /// Add a render that just ended to [`Recorder::past`]. Refusals before
 /// anything started (no folder) aren't renders and aren't kept.
 fn remember_past(mut rec: ResMut<Recorder>) {
     let stage = rec.stage();
     let ended = match &stage {
         RenderStage::Finished { .. } | RenderStage::Failed { dir: Some(_), .. } => true,
-        RenderStage::Failed { dir: None, .. } | RenderStage::Idle => false,
+        // A refused test still ends: `crate::look_test` lists it.
+        RenderStage::Failed { dir: None, .. } => rec.test,
+        RenderStage::Idle => false,
         _ => {
             rec.remembered = false;
             return;
@@ -851,6 +1292,11 @@ fn remember_past(mut rec: ResMut<Recorder>) {
         return;
     }
     rec.remembered = true;
+    // A look test is shown by `crate::look_test`, not kept as a render.
+    if rec.test {
+        rec.test_done = Some(stage);
+        return;
+    }
     let label = rec.label.clone();
     let demo = rec.demo.clone();
     let retry = failed_takes(&stage, &rec.takes);
@@ -1060,6 +1506,7 @@ fn headless_render(
                     println!("  warning: {w}");
                 }
                 start.write(StartRender {
+                    test: false,
                     scope: if cfg.0.render_all {
                         RenderScope::All
                     } else {
@@ -1154,6 +1601,53 @@ fn headless_render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cs2_is_closed_by_its_process_id_only_and_never_by_name() {
+        let s = Duration::from_secs;
+        // No process id: never closed (by name it could be the user's CS2).
+        assert_eq!(close_step(None, None, None), CloseStep::GiveUp);
+        assert_eq!(close_step(None, Some(s(60)), None), CloseStep::GiveUp);
+        // Asked first, forced after the grace, then given up on.
+        assert_eq!(close_step(Some(9), None, None), CloseStep::Ask(9));
+        assert_eq!(close_step(Some(9), Some(s(3)), None), CloseStep::Wait);
+        assert_eq!(close_step(Some(9), Some(s(11)), None), CloseStep::Force(9));
+        assert_eq!(
+            close_step(Some(9), Some(s(15)), Some(s(4))),
+            CloseStep::Wait
+        );
+        assert_eq!(
+            close_step(Some(9), Some(s(25)), Some(s(11))),
+            CloseStep::GiveUp
+        );
+    }
+
+    #[test]
+    fn a_batch_records_in_the_shot_lists_order_leaving_out_unticked() {
+        use sightline_core::Tick;
+        let mut doc = Document::default();
+        for (name, t) in [("late", 900), ("early", 100), ("middle", 500)] {
+            doc.shots.push(PovShot::new(
+                name,
+                7,
+                Tick::from_int(t),
+                Tick::from_int(t + 64),
+            ));
+        }
+        doc.tidy(None);
+        // Time order first, then "late" moved to the top.
+        doc.move_step(crate::project::Item::Shot(0), false);
+        doc.move_step(crate::project::Item::Shot(0), false);
+        doc.shots[2].left_out = true;
+        let names = |scope| {
+            render_order(scope, &doc, &Selection::default())
+                .iter()
+                .map(|k| k.name().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(RenderScope::All), ["late", "early", "middle"]);
+        assert_eq!(names(RenderScope::Queued), ["late", "early"]);
+    }
 
     #[test]
     fn render_env_checks_in_the_background_and_resets_on_a_new_folder() {

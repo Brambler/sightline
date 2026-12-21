@@ -180,6 +180,11 @@ fn settings_window(
                     "Interface",
                     INTERFACE.iter().any(|field| field.matches(&query)),
                 ),
+                (
+                    SettingsPage::Preview,
+                    "Play in CS2",
+                    crate::preview::settings_match(&query),
+                ),
             ];
             let Some(&(first, _, _)) = pages.iter().find(|entry| entry.2) else {
                 ui.weak("No settings match. Try a key, path or preset name.");
@@ -215,6 +220,8 @@ fn settings_window(
                                 if ui.button("Install or update HLAE...").clicked() {
                                     open_hlae = true;
                                 }
+                                ui.add_space(6.0);
+                                open_hlae |= reshade_row(ui);
                             }
                             SettingsPage::Presets => {
                                 save |= presets_page(ui, &mut user, &mut state);
@@ -224,6 +231,10 @@ fn settings_window(
                             }
                             SettingsPage::Interface => {
                                 save |= interface_page(ui, &mut user, &query)
+                            }
+                            SettingsPage::Preview => {
+                                save |=
+                                    crate::preview::settings_page(ui, &mut user.settings.preview)
                             }
                         });
                 });
@@ -242,7 +253,55 @@ fn settings_window(
 }
 
 fn path_match(query: &str, label: &str) -> bool {
-    "paths locations folders browse install".contains(query) || label.to_lowercase().contains(query)
+    "paths locations folders browse install reshade depth of field".contains(query)
+        || label.to_lowercase().contains(query)
+}
+
+/// ReShade's line on the Paths page: where Sightline keeps it and whether
+/// it is installed. Returns whether to open the HLAE window, where it is
+/// installed (`reshade_setup`).
+fn reshade_row(ui: &mut egui::Ui) -> bool {
+    use crate::reshade_setup::{Status, shown};
+    let status = shown(ui.ctx());
+    let mut open = false;
+    ui.horizontal(|ui| {
+        ui.label("ReShade (depth of field)");
+        match &status {
+            Status::Working => {
+                ui.weak("checking...");
+            }
+            Status::Installed(i) => {
+                ui.label(RichText::new(i.dir.display().to_string()).monospace())
+                    .on_hover_text(format!(
+                        "ReShade {}, ReShade_advancedfx {}",
+                        i.version, i.addon_version
+                    ));
+                ui.colored_label(PASS, "installed");
+            }
+            Status::Missing(why) => {
+                let r = ui.colored_label(
+                    WARN,
+                    if why.is_some() {
+                        "broken"
+                    } else {
+                        "not installed"
+                    },
+                );
+                if let Some(why) = why {
+                    r.on_hover_text(why);
+                }
+            }
+        }
+        let label = match status {
+            Status::Installed(_) => "ReShade...",
+            // A folder that doesn't verify.
+            Status::Missing(Some(_)) => "Reinstall ReShade...",
+            _ => "Install ReShade...",
+        };
+        open = ui.small_button(label).clicked();
+    });
+    ui.weak("Kept in Sightline's tools folder, never in CS2's.");
+    open
 }
 
 fn key_match(query: &str, action: &str, chord: &str) -> bool {

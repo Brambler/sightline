@@ -140,6 +140,8 @@ pub struct FoundDemo {
 #[derive(Clone, Debug, Default)]
 pub struct ScanResult {
     pub hlae: Option<PathBuf>,
+    /// Why the HLAE found is too old (`update::MIN_VERSION`, research §27.6).
+    pub hlae_old: Option<String>,
     pub cs2: Option<PathBuf>,
     pub s2v: Option<PathBuf>,
     pub demos: Vec<FoundDemo>,
@@ -278,6 +280,11 @@ fn scan(cfg: &Config, added: &[PathBuf]) -> ScanResult {
     }
 
     ScanResult {
+        hlae_old: hlae
+            .parent()
+            .filter(|_| hlae.is_file())
+            .and_then(|d| sightline_hlae::update::check_min_version(d).err())
+            .map(|e| format!("{e:#}")),
         hlae: Some(hlae).filter(|p| p.is_file()),
         cs2,
         s2v: crate::map_import::find_cli(
@@ -557,11 +564,30 @@ fn install_lines(
         ("CS2", r.cs2.is_some()),
         ("S2V CLI", r.s2v.is_some()),
     ] {
-        let (mark, color) = if found {
-            ("found", PASS)
+        let old = name == "HLAE" && r.hlae_old.is_some();
+        let (mark, color) = if old {
+            (
+                format!(
+                    "too old, needs {} or later",
+                    sightline_hlae::update::Version(sightline_hlae::update::MIN_VERSION.to_vec())
+                ),
+                WARN,
+            )
+        } else if found {
+            ("found".to_string(), PASS)
         } else {
-            ("not found", WARN)
+            ("not found".to_string(), WARN)
         };
+        if old {
+            // Too old: the fix is the update, not the paths.
+            ui.horizontal(|ui| {
+                let tip = r.hlae_old.as_deref().unwrap_or_default();
+                ui.label(RichText::new(format!("{name}: {mark}")).color(color))
+                    .on_hover_text(tip);
+                crate::hlae_setup::update_button(ui);
+            });
+            continue;
+        }
         let resp = ui
             .add(
                 egui::Label::new(RichText::new(format!("{name}: {mark}")).color(color))

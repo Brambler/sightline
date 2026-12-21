@@ -128,8 +128,32 @@ impl Installs {
     }
 }
 
+/// ReShade injected after HLAE's hook (research §33.4): its `dxgi.dll` in
+/// Sightline's tools folder and the folder it takes `ReShade.ini`, its log
+/// and presets from (`RESHADE_BASE_PATH_OVERRIDE`). Neither is ever in CS2's
+/// folder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReShadeLaunch {
+    pub dll: PathBuf,
+    pub base_dir: PathBuf,
+}
+
+/// The environment variable ReShade reads its base folder from
+/// (`dll_main.cpp`, `get_base_path`).
+pub const RESHADE_BASE_ENV: &str = "RESHADE_BASE_PATH_OVERRIDE";
+
 /// Arguments for `HLAE.exe`.
 pub fn hlae_args(installs: &Installs, cmd: &Cs2CommandLine) -> Vec<OsString> {
+    hlae_args_with(installs, cmd, None)
+}
+
+/// Arguments for `HLAE.exe`, with ReShade as a second hook DLL when given
+/// (HLAE injects each `-hookDllPath` in order, research §23.10).
+pub fn hlae_args_with(
+    installs: &Installs,
+    cmd: &Cs2CommandLine,
+    reshade: Option<&ReShadeLaunch>,
+) -> Vec<OsString> {
     let mut a: Vec<OsString> = [
         "-customLoader",
         "-noGui",
@@ -140,6 +164,10 @@ pub fn hlae_args(installs: &Installs, cmd: &Cs2CommandLine) -> Vec<OsString> {
     .map(OsString::from)
     .to_vec();
     a.push(installs.hook_dll().into_os_string());
+    if let Some(r) = reshade {
+        a.push("-hookDllPath".into());
+        a.push(r.dll.clone().into_os_string());
+    }
     a.push("-programPath".into());
     a.push(installs.cs2_exe.clone().into_os_string());
     a.push("-cmdLine".into());
@@ -156,16 +184,50 @@ pub fn hlae_args(installs: &Installs, cmd: &Cs2CommandLine) -> Vec<OsString> {
         a.push("-addEnv".into());
         a.push(env);
     }
+    if let Some(r) = reshade {
+        let mut env = OsString::from(format!("{RESHADE_BASE_ENV}="));
+        env.push(r.base_dir.as_os_str());
+        a.push("-addEnv".into());
+        a.push(env);
+    }
     a
 }
 
 /// Run HLAE and wait for it to inject and exit.
 pub fn launch(installs: &Installs, cmd: &Cs2CommandLine) -> Result<()> {
+    launch_with(installs, cmd, None)
+}
+
+/// [`launch`], with ReShade when given. Refused when ReShade's files are
+/// inside CS2's install, or a `ReShade.ini` beside `cs2.exe` would take
+/// over its configuration (research §33.4).
+pub fn launch_with(
+    installs: &Installs,
+    cmd: &Cs2CommandLine,
+    reshade: Option<&ReShadeLaunch>,
+) -> Result<()> {
+    if let Some(r) = reshade {
+        for p in [&r.dll, &r.base_dir] {
+            if crate::output::in_game_folder(p, &installs.cs2_exe) {
+                bail!("ReShade's files can't be in CS2's folder ({})", p.display());
+            }
+        }
+        if let Some(ini) = crate::reshade::game_ini(&installs.cs2_exe) {
+            bail!(
+                "Rename or move {} to use depth of field: ReShade would read its settings from \
+                 there, so Sightline won't load ReShade while it is there",
+                ini.display()
+            );
+        }
+        if !r.dll.is_file() {
+            bail!("{} not found; install ReShade again", r.dll.display());
+        }
+    }
     if cs2_running() {
         bail!("CS2 is already running; close it first so HLAE can start it");
     }
     let status = Command::new(installs.hlae_exe())
-        .args(hlae_args(installs, cmd))
+        .args(hlae_args_with(installs, cmd, reshade))
         .current_dir(&installs.hlae_dir)
         .status()
         .with_context(|| format!("starting {}", installs.hlae_exe().display()))?;
@@ -189,18 +251,51 @@ pub fn quiet(program: impl AsRef<std::ffi::OsStr>) -> Command {
     c
 }
 
-/// Is a `cs2.exe` process running?
+/// Is a `cs2.exe` process running? Also true when Sightline couldn't tell
+/// (`tasklist` failed three times): every caller either starts CS2 or puts
+/// its settings back, and neither may happen while one might be running.
 pub fn cs2_running() -> bool {
-    quiet("tasklist")
-        .args(["/FI", "IMAGENAME eq cs2.exe", "/NH", "/FO", "CSV"])
-        .output()
-        .map(|o| tasklist_has_cs2(&String::from_utf8_lossy(&o.stdout)))
-        .unwrap_or(false)
+    cs2_pids().map_or(true, |p| !p.is_empty())
 }
 
-fn tasklist_has_cs2(out: &str) -> bool {
+/// The process ids of every running `cs2.exe`. An error when `tasklist`
+/// failed three times in a row (a failed run is never read as "no CS2").
+pub fn cs2_pids() -> Result<Vec<u32>> {
+    let mut last = None;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        let out = quiet("tasklist")
+            .args(["/FI", "IMAGENAME eq cs2.exe", "/NH", "/FO", "CSV"])
+            .output();
+        match out {
+            Ok(o) => match tasklist_result(o.status.success(), &String::from_utf8_lossy(&o.stdout))
+            {
+                Ok(p) => return Ok(p),
+                Err(e) => last = Some(e),
+            },
+            Err(e) => last = Some(anyhow::Error::new(e).context("running tasklist")),
+        }
+    }
+    Err(last.unwrap_or_else(|| anyhow::anyhow!("tasklist failed")))
+}
+
+/// `tasklist`'s answer: the CS2 process ids, or an error if it failed.
+fn tasklist_result(success: bool, out: &str) -> Result<Vec<u32>> {
+    if !success {
+        bail!("tasklist failed");
+    }
+    Ok(tasklist_cs2_pids(out))
+}
+
+/// `"cs2.exe","1234",...` lines' second field.
+fn tasklist_cs2_pids(out: &str) -> Vec<u32> {
     out.lines()
-        .any(|l| l.to_ascii_lowercase().starts_with("\"cs2.exe\""))
+        .filter(|l| l.to_ascii_lowercase().starts_with("\"cs2.exe\""))
+        .filter_map(|l| l.split(',').nth(1))
+        .filter_map(|f| f.trim_matches('"').parse().ok())
+        .collect()
 }
 
 fn steam_from_registry() -> Result<PathBuf> {
@@ -278,6 +373,40 @@ mod tests {
     }
 
     #[test]
+    fn reshade_is_a_second_hook_with_its_own_folder() {
+        let r = ReShadeLaunch {
+            dll: PathBuf::from(r"C:\L\reshade-6.9.1\dxgi.dll"),
+            base_dir: PathBuf::from(r"C:\T\session"),
+        };
+        let a: Vec<String> = hlae_args_with(&installs(), &Cs2CommandLine::new(), Some(&r))
+            .into_iter()
+            .map(|s| s.into_string().unwrap())
+            .collect();
+        let hooks: Vec<&str> = a
+            .windows(2)
+            .filter(|w| w[0] == "-hookDllPath")
+            .map(|w| w[1].as_str())
+            .collect();
+        assert_eq!(
+            hooks,
+            [
+                r"C:\HLAE\x64\AfxHookSource2.dll",
+                r"C:\L\reshade-6.9.1\dxgi.dll"
+            ],
+            "HLAE's hook first, ReShade second"
+        );
+        assert_eq!(
+            a.last().unwrap(),
+            r"RESHADE_BASE_PATH_OVERRIDE=C:\T\session"
+        );
+        assert!(a.contains(&"-steam -insecure -console -sw -w 1920 -h 1080".to_string()));
+        assert_eq!(
+            hlae_args_with(&installs(), &Cs2CommandLine::new(), None),
+            hlae_args(&installs(), &Cs2CommandLine::new())
+        );
+    }
+
+    #[test]
     fn reads_reg_query_output() {
         let out = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\WOW6432Node\\Valve\\Steam\r\n    InstallPath    REG_SZ    C:\\Program Files (x86)\\Steam\r\n\r\n";
         assert_eq!(
@@ -289,11 +418,22 @@ mod tests {
 
     #[test]
     fn reads_tasklist_output() {
-        assert!(tasklist_has_cs2(
-            "\"cs2.exe\",\"1234\",\"Console\",\"1\",\"2,000,000 K\"\r\n"
-        ));
-        assert!(!tasklist_has_cs2(
-            "INFO: No tasks are running which match the specified criteria.\r\n"
-        ));
+        assert!(
+            tasklist_result(
+                true,
+                "INFO: No tasks are running which match the specified criteria.\r\n"
+            )
+            .unwrap()
+            .is_empty()
+        );
+        assert!(
+            tasklist_result(false, "").is_err(),
+            "a failed tasklist is never read as no CS2"
+        );
+        assert_eq!(
+            tasklist_cs2_pids("\"cs2.exe\",\"1234\",\"Console\",\"1\",\"2,000,000 K\"\r\n"),
+            vec![1234]
+        );
+        assert!(tasklist_cs2_pids("INFO: No tasks are running.\r\n").is_empty());
     }
 }

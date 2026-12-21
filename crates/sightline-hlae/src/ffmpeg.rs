@@ -143,7 +143,7 @@ impl FramesToVideo {
 }
 
 /// Run FFmpeg with `args`, its output going to `log_path`, and wait for it.
-fn run_logged(ffmpeg: &Path, args: Vec<OsString>, log_path: &Path) -> Result<()> {
+pub(crate) fn run_logged(ffmpeg: &Path, args: Vec<OsString>, log_path: &Path) -> Result<()> {
     run_logged_in(ffmpeg, args, log_path, None)
 }
 
@@ -782,6 +782,7 @@ pub fn add_audio(report: &mut RenderReport, ffmpeg: Option<&Path>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn reads_the_ini_like_windows_does() {
@@ -805,7 +806,7 @@ mod tests {
 
     #[test]
     fn finds_ffmpeg_through_the_ini_or_the_default() {
-        let root = std::env::temp_dir().join(format!("sightline-ffmpeg-{}", std::process::id()));
+        let root = TestDir::new("ffmpeg");
         let hlae = root.join("HLAE");
         let bin = hlae.join("ffmpeg").join("bin");
         fs::create_dir_all(&bin).unwrap();
@@ -947,7 +948,7 @@ mod tests {
 
     #[test]
     fn png_refuses_a_folder_with_pngs() {
-        let dir = std::env::temp_dir().join(format!("sightline-png-{}", std::process::id()));
+        let dir = TestDir::new("png");
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("00000.tga"), b"x").unwrap();
         fs::write(dir.join("00000.png"), b"x").unwrap();
@@ -963,7 +964,7 @@ mod tests {
 
     #[test]
     fn deletes_only_frames() {
-        let dir = std::env::temp_dir().join(format!("sightline-del-{}", std::process::id()));
+        let dir = TestDir::new("del");
         fs::create_dir_all(&dir).unwrap();
         for n in 0..3 {
             fs::write(dir.join(format!("{n:05}.bmp")), b"x").unwrap();
@@ -1214,8 +1215,7 @@ mod tests {
         assert!(!r.graded && !r.passed());
 
         // A file FFmpeg can't read as a LUT stops the grade before FFmpeg.
-        let dir = std::env::temp_dir().join(format!("sightline-badlut-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TestDir::new("badlut");
         fs::create_dir_all(&dir).unwrap();
         let video = dir.join("video.mp4");
         fs::write(&video, b"").unwrap();
@@ -1329,8 +1329,7 @@ mod tests {
     #[ignore = "needs HLAE's FFmpeg"]
     fn draws_the_crosshair_with_hlaes_ffmpeg() {
         let ffmpeg = find_ffmpeg(Path::new(r"C:\Program Files (x86)\HLAE")).expect("HLAE's FFmpeg");
-        let dir = std::env::temp_dir().join(format!("sightline-crosshair-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TestDir::new("crosshair");
         fs::create_dir_all(&dir).unwrap();
         let (w, h, bg) = (320u16, 180u16, 100u8);
         for i in 0..3 {
@@ -1419,8 +1418,7 @@ mod tests {
     #[ignore = "needs HLAE's FFmpeg installed"]
     fn grades_with_hlaes_ffmpeg() {
         let ffmpeg = find_ffmpeg(Path::new(r"C:\Program Files (x86)\HLAE")).expect("HLAE's FFmpeg");
-        let dir = std::env::temp_dir().join(format!("sightline-grade-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = TestDir::new("grade");
         let take = dir.join("take");
         fs::create_dir_all(&take).unwrap();
         let (w, h) = (32u16, 32u16);

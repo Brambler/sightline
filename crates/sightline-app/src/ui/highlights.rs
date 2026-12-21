@@ -91,7 +91,8 @@ pub fn tab(
         ui.weak("No highlights in this demo: no round has a multi-kill, clutch or special kill.");
         return;
     }
-    filters(ui, tl, &all, st);
+    let names = ed.doc.names.clone();
+    filters(ui, tl, &all, st, &names);
 
     let mut shown: Vec<&Moment> = all.iter().filter(|m| st.shows(m)).collect();
     if st.sort == Sort::Time {
@@ -103,7 +104,13 @@ pub fn tab(
     }
     let mut chosen = None;
     for m in shown {
-        if let Some(what) = row(ui, tl, m, st.picked == Some((m.player, m.first_kill()))) {
+        if let Some(what) = row(
+            ui,
+            tl,
+            m,
+            st.picked == Some((m.player, m.first_kill())),
+            &names,
+        ) {
             chosen = Some((m, what));
         }
     }
@@ -114,7 +121,13 @@ pub fn tab(
 }
 
 /// Kind chips, the player picker and the sort.
-fn filters(ui: &mut egui::Ui, tl: &Timeline, all: &[Moment], st: &mut HighlightsTab) {
+fn filters(
+    ui: &mut egui::Ui,
+    tl: &Timeline,
+    all: &[Moment],
+    st: &mut HighlightsTab,
+    names: &sightline_core::names::PlayerNames,
+) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
         if ui
@@ -144,19 +157,20 @@ fn filters(ui: &mut egui::Ui, tl: &Timeline, all: &[Moment], st: &mut Highlights
         }
     });
     ui.add_space(2.0);
-    let mut players: Vec<(u16, &str, Color32)> = Vec::new();
+    let mut players: Vec<(u16, String, Color32)> = Vec::new();
     for m in all {
         if players.iter().all(|p| p.0 != m.player)
-            && let Some(p) = tl.players.get(usize::from(m.player))
+            && tl.players.get(usize::from(m.player)).is_some()
         {
-            players.push((m.player, p.name.as_str(), theme::team_egui(m.team)));
+            let name = crate::names::editor_name(&tl.players, Some(m.player), names);
+            players.push((m.player, name, theme::team_egui(m.team)));
         }
     }
-    players.sort_by(|a, b| a.1.cmp(b.1));
+    players.sort_by(|a, b| a.1.cmp(&b.1));
     let label = st
         .player
         .and_then(|i| players.iter().find(|p| p.0 == i))
-        .map_or("Everyone", |p| p.1);
+        .map_or("Everyone", |p| p.1.as_str());
     ui.horizontal(|ui| {
         egui::ComboBox::from_id_salt("highlights-player")
             .selected_text(label)
@@ -167,7 +181,7 @@ fn filters(ui: &mut egui::Ui, tl: &Timeline, all: &[Moment], st: &mut Highlights
                     ui.selectable_value(
                         &mut st.player,
                         Some(*i),
-                        egui::RichText::new(*name).color(*colour),
+                        egui::RichText::new(name.as_str()).color(*colour),
                     );
                 }
             })
@@ -203,7 +217,13 @@ fn tag_help(tag: Tag) -> &'static str {
 
 /// One moment: its row and, under it, the three buttons. Returns what was
 /// asked for (a click on the row, a button or a menu entry).
-fn row(ui: &mut egui::Ui, tl: &Timeline, m: &Moment, picked: bool) -> Option<Do> {
+fn row(
+    ui: &mut egui::Ui,
+    tl: &Timeline,
+    m: &Moment,
+    picked: bool,
+    names: &sightline_core::names::PlayerNames,
+) -> Option<Do> {
     let mut what = None;
     ui.push_id((m.player, m.first_kill()), |ui| {
         let text = ui.visuals().text_color();
@@ -213,10 +233,11 @@ fn row(ui: &mut egui::Ui, tl: &Timeline, m: &Moment, picked: bool) -> Option<Do>
         } else {
             text
         };
-        let name = tl
-            .players
-            .get(usize::from(m.player))
-            .map_or("?", |p| p.name.as_str());
+        let name = if tl.players.get(usize::from(m.player)).is_some() {
+            crate::names::editor_name(&tl.players, Some(m.player), names)
+        } else {
+            "?".to_owned()
+        };
         let extra: String = m.tags[1..]
             .iter()
             .map(|t| format!(" +{}", t.label()))
@@ -230,7 +251,7 @@ fn row(ui: &mut egui::Ui, tl: &Timeline, m: &Moment, picked: bool) -> Option<Do>
             &[
                 (head_label.as_str(), head),
                 ("  ", text),
-                (name, theme::team_egui(m.team)),
+                (name.as_str(), theme::team_egui(m.team)),
                 (extra.as_str(), muted),
             ],
         );

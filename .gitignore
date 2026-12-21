@@ -21,6 +21,9 @@
 
 # Sightline caches and user config
 *.sltimeline
+*.slbodies
+# Sightline's log files (they live in %LOCALAPPDATA%\Sightline\logs; a backstop)
+sightline-*.log
 /cache/
 sightline.local.ron
 

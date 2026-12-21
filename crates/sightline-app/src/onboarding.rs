@@ -473,7 +473,7 @@ fn body(step: Step, s: &Signals, b: &Bindings) -> String {
         Step::Record => "Render… opens the Render workspace: the queue, the output and look \
              settings, and Start render in CS2."
             .into(),
-        Step::Done => "Try + Add shot in the schedule for a POV or follow shot. Compare angles \
+        Step::Done => "Try + Add shot in the shot list for a POV or follow shot. Compare angles \
              in the strip or grid at the same tick. Pick one to preview it, then choose \
              Assign camera or Keep original. Set In and Out to trim the shot."
             .into(),

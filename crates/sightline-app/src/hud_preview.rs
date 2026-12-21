@@ -11,6 +11,7 @@
 //! says so.
 
 use bevy_egui::egui::{self, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
+use sightline_core::names::PlayerNames;
 use sightline_core::visuals::{HudMode, KillFeed, Radar};
 use sightline_core::{Crosshair, VisualSettings};
 use sightline_demo::{KillEvent, Player, Team, Timeline};
@@ -199,13 +200,25 @@ pub fn notices(
         .collect()
 }
 
-/// The name a player shows under: with Replace names, "Player k", numbered
-/// among the players with a SteamID (CS2 numbers by controller entity,
-/// which the timeline's order only approximates). Bots keep their names.
-pub fn shown_name(players: &[Player], index: Option<u16>, replace: bool) -> String {
+/// The name a player shows under: the project's custom name for them first
+/// (`names`, project v5); else with `replace` (Replace names: recordings and
+/// this mock-up only; editor views pass false, `names::editor_name`)
+/// "Player k", numbered among the players with a SteamID (CS2
+/// numbers by controller entity, which the timeline's order only
+/// approximates); else their own name, cut to `NAME_CHARS`. Bots have no
+/// SteamID, so they keep their names. "World" for no player.
+pub fn shown_name(
+    players: &[Player],
+    index: Option<u16>,
+    replace: bool,
+    names: &PlayerNames,
+) -> String {
     let Some(p) = index.and_then(|i| players.get(usize::from(i))) else {
         return "World".into();
     };
+    if let Some(name) = p.steamid.and_then(|id| names.get(id)) {
+        return name.to_owned();
+    }
     if replace && p.steamid.is_some() {
         let k = players[..usize::from(index.unwrap_or_default())]
             .iter()
@@ -233,10 +246,19 @@ fn rgba((r, g, b, a): (u8, u8, u8, u8), alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(r, g, b, (f32::from(a) * alpha) as u8)
 }
 
-/// Draws the mock-up into `rect`, the recorded frame. `tag` adds the
-/// "mock-up" note when anything is drawn (the viewport; the key preview
-/// is too small for it).
-pub fn paint(painter: &Painter, rect: Rect, shown: Shown, tl: &Timeline, tick: f64, tag: bool) {
+/// Draws the mock-up into `rect`, the recorded frame, with the project's
+/// custom player `names` in the kill feed. `tag` adds the "mock-up" note
+/// when anything is drawn (the viewport; the key preview is too small for
+/// it).
+pub fn paint_named(
+    painter: &Painter,
+    rect: Rect,
+    shown: Shown,
+    tl: &Timeline,
+    tick: f64,
+    tag: bool,
+    names: &PlayerNames,
+) {
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
     let scale = rect.height() / HUD_HEIGHT;
     let v = shown.visuals;
@@ -252,7 +274,7 @@ pub fn paint(painter: &Painter, rect: Rect, shown: Shown, tl: &Timeline, tick: f
             &v.kill_feed,
             shown.pov,
         );
-        kill_feed(&painter, rect, scale, tl, &list, v.replace_names);
+        kill_feed(&painter, rect, scale, tl, &list, v.replace_names, names);
     }
     if parts.drawn_crosshair
         && let Some(c) = v.drawn_crosshair(shown.eyes)
@@ -332,6 +354,7 @@ fn kill_feed(
     tl: &Timeline,
     list: &[Notice],
     replace: bool,
+    names: &PlayerNames,
 ) {
     let size = NAME_SIZE * scale;
     let text = size >= MIN_TEXT;
@@ -357,8 +380,8 @@ fn kill_feed(
         // Pieces right to left: victim, headshot, weapon, attacker.
         let attacker = k
             .attacker
-            .map(|_| shown_name(&tl.players, k.attacker, replace));
-        let victim = shown_name(&tl.players, k.victim, replace);
+            .map(|_| shown_name(&tl.players, k.attacker, replace, names));
+        let victim = shown_name(&tl.players, k.victim, replace, names);
         let pieces: Vec<(String, Color32)> = [
             attacker.map(|n| (n, team_name(k.attacker_team))),
             Some((weapon_label(&k.weapon), Color32::from_gray(225))),
@@ -611,14 +634,24 @@ mod tests {
             player("BOT Bob", None),
             player("charlie", Some(9)),
         ];
-        assert_eq!(shown_name(&players, Some(0), true), "Player 1");
-        assert_eq!(shown_name(&players, Some(1), true), "BOT Bob");
-        assert_eq!(shown_name(&players, Some(2), true), "Player 2");
-        assert_eq!(shown_name(&players, Some(2), false), "charlie");
-        assert_eq!(shown_name(&players, None, false), "World");
+        let none = PlayerNames::default();
+        assert_eq!(shown_name(&players, Some(0), true, &none), "Player 1");
+        assert_eq!(shown_name(&players, Some(1), true, &none), "BOT Bob");
+        assert_eq!(shown_name(&players, Some(2), true, &none), "Player 2");
+        assert_eq!(shown_name(&players, Some(2), false, &none), "charlie");
+        assert_eq!(shown_name(&players, None, false, &none), "World");
+        // A custom name wins over both; the others keep their numbers.
+        let mut names = PlayerNames::default();
+        assert!(names.set(9, "Closer"));
+        assert_eq!(shown_name(&players, Some(2), false, &names), "Closer");
+        assert_eq!(shown_name(&players, Some(2), true, &names), "Closer");
+        assert_eq!(shown_name(&players, Some(0), true, &names), "Player 1");
+        assert_eq!(shown_name(&players, Some(0), false, &names), "alpha");
         let long = [player("a very long player name here", None)];
         assert_eq!(
-            shown_name(&long, Some(0), false).chars().count(),
+            shown_name(&long, Some(0), false, &PlayerNames::default())
+                .chars()
+                .count(),
             NAME_CHARS
         );
     }

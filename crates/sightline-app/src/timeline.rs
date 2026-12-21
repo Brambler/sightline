@@ -51,6 +51,7 @@ use egui::{
     Align2, Color32, CursorIcon, FontId, PointerButton, Pos2, Rect, RichText, Sense, Stroke,
     UiBuilder, vec2,
 };
+use sightline_core::names::PlayerNames;
 use sightline_core::{CamPose, PathEvaluator, PovShot, Tick, TickRate};
 use sightline_demo::{KillEvent, Player, RoundSpan, Timeline};
 
@@ -59,8 +60,9 @@ use crate::camera::FlyCam;
 use crate::editor::{self, Invoke};
 use crate::onboarding;
 use crate::playback::Playback;
+use crate::project::Row;
 use crate::theme;
-use crate::ui::schedule::{self, Item};
+use crate::ui::schedule::Item;
 use crate::ui::{Editor, round_at, shot_player_name, transport, with_chord};
 
 /// Width of the name column left of the tracks.
@@ -73,7 +75,8 @@ const AXIS_PAD_RIGHT: f32 = 12.0;
 const RULER_H: f32 = 50.0;
 const TRACK_H: f32 = 24.0;
 const LANE_H: f32 = 24.0;
-/// The tracks scroll (scroll bar only: the wheel zooms) past this height.
+/// Without a height set by dragging the timeline's top edge, the tracks
+/// scroll past this height (the scroll bar, or the wheel over the names).
 const TRACKS_MAX: f32 = 168.0;
 const KEY_SIZE: f32 = 5.0;
 const LANE_KEY_SIZE: f32 = 4.0;
@@ -293,6 +296,58 @@ impl Lane {
     }
 }
 
+/// The shortest timeline a drag of its top edge leaves: the transport, the
+/// ruler and one track.
+pub const MIN_HEIGHT: f32 = 140.0;
+/// The tallest, as a share of the window's height.
+pub const MAX_SHARE: f32 = 0.8;
+
+/// The timeline's height from `settings.ron` (`timeline_height`) for a
+/// window `window` points tall: `None` (fit the content, as before 0.1.7)
+/// for none or a value that isn't a number, else clamped so the transport
+/// and ruler always show and the viewport keeps a fifth of the window.
+pub fn clamp_height(saved: Option<f32>, window: f32) -> Option<f32> {
+    let h = saved.filter(|h| h.is_finite())?;
+    let max = (window * MAX_SHARE).max(MIN_HEIGHT);
+    Some(h.clamp(MIN_HEIGHT, max))
+}
+
+/// Last frame's tracks, for the wheel over the names column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TracksScroll {
+    names: Rect,
+    offset: f32,
+    max: f32,
+}
+
+/// Where the wheel acts over the timeline (`wheel_zone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelZone {
+    /// Over the names column: up/down scrolls the tracks.
+    Names,
+    /// Over the ruler and tracks: up/down zooms about the pointer.
+    Tracks,
+    Outside,
+}
+
+/// Which zone `p` is in: the names column (beside the tracks, not the
+/// ruler) or the ruler and tracks. Sideways scroll pans in both.
+fn wheel_zone(p: Pos2, area: Rect, names: Option<Rect>) -> WheelZone {
+    if names.is_some_and(|n| n.contains(p)) {
+        WheelZone::Names
+    } else if area.contains(p) {
+        WheelZone::Tracks
+    } else {
+        WheelZone::Outside
+    }
+}
+
+/// The tracks' scroll position after a wheel step of `dy` points (positive
+/// = content down, as egui's scroll delta), kept within `0..=max`.
+fn scrolled(offset: f32, dy: f32, max: f32) -> f32 {
+    (offset - dy).clamp(0.0, max.max(0.0))
+}
+
 /// The timeline's own state: the view, which paths are expanded and what
 /// the pointer is doing.
 #[derive(Default)]
@@ -311,7 +366,7 @@ pub struct TimelineView {
     /// A POV shot being dragged.
     shot_drag: Option<ShotGrab>,
     /// Keep rows under the pointer until a retiming gesture ends.
-    drag_order: Option<Vec<Item>>,
+    drag_order: Option<Vec<Row>>,
     /// The shot whose bar was right-clicked (`None`: empty space).
     shot_menu: Option<usize>,
     /// Match events are opt-in; hidden markers must not intercept scrubbing.
@@ -322,6 +377,13 @@ pub struct TimelineView {
     last_tick: Option<f64>,
     /// Last frame's timeline area and axis, for the wheel.
     last: Option<(Rect, Axis)>,
+    /// Last frame's tracks: the names column and the scroll position, so
+    /// the wheel over the names scrolls them.
+    tracks: Option<TracksScroll>,
+    /// A scroll position for the tracks to take next frame.
+    scroll_to: Option<f32>,
+    /// The selection the tracks last revealed.
+    last_selected: Option<Item>,
     /// A zoom or Fit easing in: the range shown when it started, and when
     /// (egui time, seconds).
     ease: Option<((f64, f64), f64)>,
@@ -471,7 +533,7 @@ struct PovMenu {
 }
 
 impl PovMenu {
-    fn new(tl: &Timeline, tick: Tick) -> Self {
+    fn new(tl: &Timeline, tick: Tick, names: &PlayerNames) -> Self {
         let mut poses = Vec::new();
         tl.players_at(tick, &mut poses);
         let players = poses
@@ -479,7 +541,8 @@ impl PovMenu {
             .filter(|p| p.alive)
             .filter_map(|p| {
                 let pl = tl.players.get(usize::from(p.player))?;
-                Some((pl.name.clone(), pl.steamid?))
+                let shown = crate::names::editor_name(&tl.players, Some(p.player), names);
+                Some((shown, pl.steamid?))
             })
             .collect();
         Self {
@@ -652,6 +715,7 @@ pub fn timeline_panel(
     ed: &mut Editor,
     cam: &FlyCam,
     view: &mut TimelineView,
+    fill: bool,
 ) {
     ui.add_space(4.0);
     let Some((tl, (lo, hi))) = tl.and_then(|t| Some((t, t.tick_range()?))) else {
@@ -686,7 +750,7 @@ pub fn timeline_panel(
     }
     wheel(ui, view, full, min_span);
     let tick = playback.tick.0;
-    let mut pov = PovMenu::new(tl, playback.tick);
+    let mut pov = PovMenu::new(tl, playback.tick, &ed.doc.names);
     if view.last_tick != Some(tick) && view.drag.is_none() && view.shot_drag.is_none() {
         if let Some(r) = view.range {
             view.set(follow(r, tick, full));
@@ -705,42 +769,84 @@ pub fn timeline_panel(
     let grid = grid_lines(&axis, rate, lo.0);
 
     ui.spacing_mut().item_spacing.y = 1.0;
-    egui::ScrollArea::vertical()
+    // A selection made anywhere else scrolls its track into view once,
+    // opening its folder if it is collapsed.
+    let selected = Item::selected(&ed.sel);
+    let reveal = view.last_selected.replace(selected) != Some(selected);
+    if reveal
+        && let Some(id) = ed.doc.id_of(selected)
+        && let Some(f) = ed.doc.slot_of(id).and_then(|s| s.folder)
+    {
+        ed.project.collapsed.remove(&f);
+    }
+    let tracks_top = ui.cursor().min.y;
+    let mut area = egui::ScrollArea::vertical()
         .id_salt("timeline-tracks")
-        .max_height(TRACKS_MAX)
-        .auto_shrink([false, true])
-        .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR)
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            let order = view
-                .drag_order
-                .take()
-                .unwrap_or_else(|| schedule::ordered(&ed.doc));
-            if order.is_empty() {
-                empty_track(ui, &axis, &grid, full, bindings, playback, view, &mut pov);
-            }
-            let counts = (ed.doc.paths.len(), ed.doc.shots.len());
-            for &item in &order {
-                match item {
-                    Item::Path(i) if i < counts.0 => path_track(
-                        ui, &axis, &grid, rate, full, i, bindings, playback, invoke, ed, cam, view,
-                        &mut pov,
-                    ),
-                    Item::Shot(i) if i < counts.1 => shot_track(
-                        ui, &axis, &grid, tl, full, i, bindings, playback, ed, view, &mut pov,
-                    ),
-                    _ => continue,
+        .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
+    area = match fill {
+        // A height set by dragging the top edge: the tracks take the rest.
+        true => area
+            .max_height(ui.available_height().max(TRACK_H))
+            .auto_shrink([false, false]),
+        false => area.max_height(TRACKS_MAX).auto_shrink([false, true]),
+    };
+    if let Some(y) = view.scroll_to.take() {
+        area = area.vertical_scroll_offset(y.max(0.0));
+    }
+    let shown = area.show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let order = view.drag_order.take().unwrap_or_else(|| ed.doc.rows());
+        if order.is_empty() {
+            empty_track(ui, &axis, &grid, full, bindings, playback, view, &mut pov);
+        }
+        let counts = (ed.doc.paths.len(), ed.doc.shots.len());
+        for &row in &order {
+            let item = match row {
+                Row::Folder { id, len } => {
+                    folder_track(ui, &axis, &grid, full, playback, ed, view, id, len);
+                    continue;
                 }
-                // A menu can change indices. Rebuild on the next pass rather
-                // than giving a stale row the next item's input.
-                if counts != (ed.doc.paths.len(), ed.doc.shots.len()) {
-                    break;
+                Row::Item {
+                    folder: Some(f), ..
+                } if ed.project.collapsed.contains(&f) => {
+                    continue;
                 }
+                Row::Item { item, .. } => item,
+            };
+            let before = ui.cursor().min.y;
+            match item {
+                Item::Path(i) if i < counts.0 => path_track(
+                    ui, &axis, &grid, rate, full, i, bindings, playback, invoke, ed, cam, view,
+                    &mut pov,
+                ),
+                Item::Shot(i) if i < counts.1 => shot_track(
+                    ui, &axis, &grid, tl, full, i, bindings, playback, ed, view, &mut pov,
+                ),
+                _ => continue,
             }
-            if view.drag.is_some() || view.shot_drag.is_some() {
-                view.drag_order = Some(order);
+            if reveal && item == selected {
+                let rows = ui.max_rect().x_range();
+                let ys = egui::Rangef::new(before, ui.cursor().min.y.max(before + 1.0));
+                ui.scroll_to_rect(Rect::from_x_y_ranges(rows, ys), None);
             }
-        });
+            // A menu can change indices. Rebuild on the next pass rather
+            // than giving a stale row the next item's input.
+            if counts != (ed.doc.paths.len(), ed.doc.shots.len()) {
+                break;
+            }
+        }
+        if view.drag.is_some() || view.shot_drag.is_some() {
+            view.drag_order = Some(order);
+        }
+    });
+    view.tracks = Some(TracksScroll {
+        names: Rect::from_min_max(
+            Pos2::new(shown.inner_rect.left(), tracks_top),
+            Pos2::new(shown.inner_rect.left() + NAME_W, shown.inner_rect.bottom()),
+        ),
+        offset: shown.state.offset.y,
+        max: (shown.content_size.y - shown.inner_rect.height()).max(0.0),
+    });
     if pov.new_path {
         editor::new_path(&mut ed.doc, &mut ed.sel);
     }
@@ -788,11 +894,31 @@ fn wheel(ui: &egui::Ui, view: &mut TimelineView, full: (f64, f64), min_span: f64
     let (pointer, scroll, zoom) = ui
         .ctx()
         .input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta, i.zoom_delta()));
-    let Some(p) = pointer.filter(|p| area.contains(*p)) else {
+    let Some(p) = pointer else {
         return;
     };
+    let zone = wheel_zone(p, area, view.tracks.map(|t| t.names));
     // Only when nothing (a popup, a window) is over the timeline.
-    if ui.ctx().layer_id_at(p) != Some(ui.layer_id()) {
+    if zone == WheelZone::Outside || ui.ctx().layer_id_at(p) != Some(ui.layer_id()) {
+        return;
+    }
+    if zone == WheelZone::Names {
+        if let Some(t) = view.tracks
+            && scroll.y != 0.0
+        {
+            let y = scrolled(t.offset, scroll.y, t.max);
+            if y != t.offset {
+                view.scroll_to = Some(y);
+            }
+        }
+        if scroll.x != 0.0 {
+            let r = pan_by(
+                view.range(),
+                -f64::from(scroll.x) * axis.ticks_per_point(),
+                full,
+            );
+            view.jump(r);
+        }
         return;
     }
     // `axis` is what was drawn last frame, so the tick under the pointer is
@@ -958,6 +1084,7 @@ fn ruler(
         rounds: &tl.rounds,
         kills: if view.show_kills { &tl.kills } else { &[] },
         players: &tl.players,
+        names: &ed.doc.names,
         rate,
         lo: full.0,
     }
@@ -973,12 +1100,14 @@ fn round_span(r: &RoundSpan) -> (f64, f64) {
     )
 }
 
-/// One kill-feed line, e.g. `A killed B (ak47, headshot)`. Names come from
-/// the demo, so this is for the UI only.
-pub(crate) fn kill_line(k: &KillEvent, players: &[Player]) -> String {
-    let name = |i: Option<u16>, none: &'static str| {
-        i.and_then(|i| players.get(usize::from(i)))
-            .map_or(none, |p| p.name.as_str())
+/// One kill-feed line, e.g. `A killed B (ak47, headshot)`, with the
+/// editor's names (`names::editor_name`), so for the UI only.
+pub(crate) fn kill_line(k: &KillEvent, players: &[Player], names: &PlayerNames) -> String {
+    let name = |i: Option<u16>, none: &'static str| match i {
+        Some(i) if players.get(usize::from(i)).is_some() => {
+            crate::names::editor_name(players, Some(i), names)
+        }
+        _ => none.to_owned(),
     };
     let hs = if k.headshot { ", headshot" } else { "" };
     format!(
@@ -996,6 +1125,7 @@ struct RulerBar<'a> {
     kills: &'a [KillEvent],
     /// For the kill markers' hover text (names stay in the UI).
     players: &'a [Player],
+    names: &'a PlayerNames,
     rate: TickRate,
     lo: f64,
 }
@@ -1098,7 +1228,7 @@ impl RulerBar<'_> {
             if !hits.is_empty() {
                 resp = resp.on_hover_ui_at_pointer(|ui| {
                     for &i in hits.iter().take(KILL_TIPS) {
-                        ui.label(kill_line(&self.kills[i], self.players));
+                        ui.label(kill_line(&self.kills[i], self.players, self.names));
                     }
                     if hits.len() > KILL_TIPS {
                         ui.weak(format!("and {} more", hits.len() - KILL_TIPS));
@@ -1116,7 +1246,7 @@ impl RulerBar<'_> {
         resp.context_menu(|ui| {
             match view.kill_menu.and_then(|k| Some((k, self.kills.get(k)?))) {
                 Some((k, kill)) => {
-                    ui.weak(kill_line(kill, self.players));
+                    ui.weak(kill_line(kill, self.players, self.names));
                     let human = kill
                         .attacker
                         .and_then(|a| self.players.get(usize::from(a)))
@@ -1273,6 +1403,90 @@ fn diamond(painter: &egui::Painter, c: Pos2, r: f32, fill: Color32) {
 }
 
 /// The row shown when there are no paths: scrub and pan still work.
+/// A shot-list folder's row: its name and a chevron that hides or shows
+/// the tracks of the items in it (`ProjectState::collapsed`, shared with
+/// the shot list), and a faint bar under each item's range.
+#[allow(clippy::too_many_arguments)]
+fn folder_track(
+    ui: &mut egui::Ui,
+    axis: &Axis,
+    grid: &[(f64, String)],
+    full: (f64, f64),
+    playback: &Playback,
+    ed: &mut Editor,
+    view: &mut TimelineView,
+    id: u32,
+    len: usize,
+) {
+    let open = !ed.project.collapsed.contains(&id);
+    let name = ed
+        .doc
+        .folder(id)
+        .map_or_else(String::new, |f| f.name.clone());
+    let mut toggle = false;
+    let (rect, resp) = row(ui, ("tl-folder", id), TRACK_H, |ui, nr| {
+        let (ar, ares) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::click());
+        let colour = if ares.hovered() {
+            theme::egui_rgb(theme::TEXT)
+        } else {
+            theme::egui_rgb(theme::MUTED)
+        };
+        expander(ui.painter(), ar.center(), open, colour);
+        toggle |= ares
+            .on_hover_text(if open {
+                "Hide this folder's tracks"
+            } else {
+                "Show this folder's tracks"
+            })
+            .clicked();
+        ui.scope(|ui| {
+            ui.set_max_width(NAME_W - 70.0);
+            toggle |= ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(&name)
+                            .font(theme::semibold(12.0))
+                            .color(theme::egui_rgb(theme::MUTED)),
+                    )
+                    .sense(Sense::click())
+                    .truncate(),
+                )
+                .clicked();
+        });
+        ui.painter().text(
+            Pos2::new(nr.right() - 8.0, nr.center().y),
+            Align2::RIGHT_CENTER,
+            if len == 1 {
+                "1 shot".to_owned()
+            } else {
+                format!("{len} shots")
+            },
+            FontId::proportional(11.0),
+            ui.visuals().weak_text_color(),
+        );
+    });
+    if toggle && !ed.project.collapsed.remove(&id) {
+        ed.project.collapsed.insert(id);
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 2.0, ui.visuals().faint_bg_color);
+    track_back(&painter, rect, axis, grid, playback.tick.0);
+    let bar = theme::egui_rgb(theme::MUTED).gamma_multiply(0.45);
+    for item in ed.doc.folder_items(id) {
+        if let Some((a, b)) = ed.doc.range(item) {
+            let (xa, xb) = (axis.x(a.0), axis.x(b.0).max(axis.x(a.0) + 2.0));
+            painter.rect_filled(
+                Rect::from_x_y_ranges(xa..=xb, rect.center().y - 3.0..=rect.center().y + 3.0),
+                2.0,
+                bar,
+            );
+        }
+    }
+    if resp.dragged_by(PointerButton::Middle) || resp.dragged_by(PointerButton::Primary) {
+        pan(view, axis, resp.drag_delta().x, full);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn empty_track(
     ui: &mut egui::Ui,
@@ -1636,7 +1850,7 @@ fn path_track(
 }
 
 /// The expand triangle: pointing right when closed, down when open.
-fn expander(p: &egui::Painter, c: Pos2, open: bool, colour: Color32) {
+pub(crate) fn expander(p: &egui::Painter, c: Pos2, open: bool, colour: Color32) {
     let pts = if open {
         vec![
             Pos2::new(c.x - 4.5, c.y - 2.5),
@@ -2197,7 +2411,8 @@ fn shot_track(
     let shot = ed.doc.shots[i].clone();
     let selected = ed.sel.shot == Some(i);
     let life = editor::shot_life(tl, &shot);
-    let player = shot_player_name(Some(tl), &shot);
+    let bounds = editor::shot_bounds(tl, &shot);
+    let player = shot_player_name(Some(tl), &shot, &ed.doc.names);
     let accent = theme::egui_rgb(theme::ACCENT);
 
     let mut pick = false;
@@ -2313,10 +2528,16 @@ fn shot_track(
         if let Some(d) = death
             && (p.x - axis.x(f64::from(d))).abs() <= 4.0
         {
-            resp = resp.on_hover_text(format!(
-                "Dies at tick {d}: the shot can't run past tick {}.",
-                d - 1
-            ));
+            // A follow shot that stays on the body runs on past the death,
+            // to the body's end (research §30).
+            let mounted = shot.follow.is_some_and(|f| f.body.is_some());
+            resp = resp.on_hover_text(match life.filter(|_| mounted) {
+                Some(l) => format!(
+                    "Dies at tick {d}: the camera stays on the body, up to tick {}.",
+                    l.end
+                ),
+                None => format!("Dies at tick {d}: the shot can't run past tick {}.", d - 1),
+            });
         }
     }
     if resp.drag_started_by(PointerButton::Primary)
@@ -2346,11 +2567,12 @@ fn shot_track(
         if let Some(p) = resp.interact_pointer_pos() {
             let t = drag_tick(axis.tick(p.x), d.offset, full);
             let new = dragged_shot(&shot, d.part, t);
-            // Inside the life the shot started in; without the player in
-            // this demo, inside the demo.
-            let bounds = life
-                .map(|l| (l.start, l.end))
-                .unwrap_or((full.0.ceil() as i32, full.1.floor() as i32));
+            // Inside the life the shot started in (starting while the
+            // player is alive, for a shot that stays on the body); without
+            // the player in this demo, inside the demo.
+            let bounds = bounds.unwrap_or_else(|| {
+                editor::ShotBounds::span(full.0.ceil() as i32, full.1.floor() as i32)
+            });
             let how = if d.part == ShotPart::Body {
                 editor::ShotDrag::Move
             } else {
@@ -2406,9 +2628,7 @@ fn shot_track(
                 act = Some(ShotAct::GoEnd);
             }
             let can_split = ed.project.trial.is_none()
-                && life.is_some_and(|l| {
-                    editor::split_tick(&shot, playback.tick, (l.start, l.end)).is_some()
-                });
+                && bounds.is_some_and(|b| editor::split_tick(&shot, playback.tick, b).is_some());
             if ui
                 .add_enabled(can_split, egui::Button::new("Split at playhead"))
                 .on_disabled_hover_text(
@@ -2445,9 +2665,8 @@ fn shot_track(
         }
         Some(ShotAct::Split) => {
             ed.sel.select_shot(i);
-            if let Some(l) = life
-                && let Some(tick) =
-                    editor::split_shot(&mut ed.doc, &mut ed.sel, playback.tick, (l.start, l.end))
+            if let Some(b) = bounds
+                && let Some(tick) = editor::split_shot(&mut ed.doc, &mut ed.sel, playback.tick, b)
             {
                 playback.playing = false;
                 playback.tick = tick;
@@ -2466,6 +2685,42 @@ fn shot_track(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_timeline_height_is_clamped_to_the_window() {
+        assert_eq!(clamp_height(None, 1000.0), None);
+        assert_eq!(clamp_height(Some(f32::NAN), 1000.0), None);
+        assert_eq!(clamp_height(Some(f32::INFINITY), 1000.0), None);
+        assert_eq!(clamp_height(Some(300.0), 1000.0), Some(300.0));
+        // Never below the transport and ruler, never over 80% of the window.
+        assert_eq!(clamp_height(Some(10.0), 1000.0), Some(MIN_HEIGHT));
+        assert_eq!(clamp_height(Some(-5.0), 1000.0), Some(MIN_HEIGHT));
+        assert_eq!(clamp_height(Some(5000.0), 1000.0), Some(800.0));
+        // A window too small for both still keeps the transport and ruler.
+        assert_eq!(clamp_height(Some(500.0), 100.0), Some(MIN_HEIGHT));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_over_the_names_and_zooms_over_the_tracks() {
+        let area = Rect::from_min_max(Pos2::new(220.0, 0.0), Pos2::new(1000.0, 300.0));
+        let names = Rect::from_min_max(Pos2::new(0.0, 80.0), Pos2::new(220.0, 300.0));
+        let zone = |x, y| wheel_zone(Pos2::new(x, y), area, Some(names));
+        assert_eq!(zone(100.0, 150.0), WheelZone::Names);
+        assert_eq!(zone(500.0, 150.0), WheelZone::Tracks);
+        // The ruler zooms; left of it (the transport row) is outside.
+        assert_eq!(zone(500.0, 20.0), WheelZone::Tracks);
+        assert_eq!(zone(100.0, 20.0), WheelZone::Outside);
+        assert_eq!(zone(100.0, 400.0), WheelZone::Outside);
+        assert_eq!(
+            wheel_zone(Pos2::new(100.0, 150.0), area, None),
+            WheelZone::Outside
+        );
+        // Scrolling stays within the content.
+        assert_eq!(scrolled(0.0, -40.0, 100.0), 40.0);
+        assert_eq!(scrolled(90.0, -40.0, 100.0), 100.0);
+        assert_eq!(scrolled(10.0, 40.0, 100.0), 0.0);
+        assert_eq!(scrolled(10.0, 40.0, -3.0), 0.0);
+    }
     use sightline_core::{QEulerAngles, Quaternion};
     use sightline_demo::Team;
 
@@ -2730,14 +2985,27 @@ mod tests {
             weapon: "ak47".into(),
             headshot: true,
         };
+        let none = PlayerNames::default();
         assert_eq!(
-            kill_line(&k, &players),
+            kill_line(&k, &players, &none),
             "Alpha killed Bravo (ak47, headshot)"
+        );
+        // A custom name shows; Replace names doesn't apply in the editor.
+        let mut named = players.clone();
+        named[0].steamid = Some(76_561_198_000_000_007);
+        let mut names = PlayerNames::default();
+        assert!(names.set(76_561_198_000_000_007, "Entry"));
+        assert_eq!(
+            kill_line(&k, &named, &names),
+            "Entry killed Bravo (ak47, headshot)"
         );
         k.attacker = None;
         k.victim = Some(9);
         k.headshot = false;
-        assert_eq!(kill_line(&k, &players), "The world killed a player (ak47)");
+        assert_eq!(
+            kill_line(&k, &players, &none),
+            "The world killed a player (ak47)"
+        );
     }
 
     #[test]

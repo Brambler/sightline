@@ -58,7 +58,7 @@ use bevy::asset::LoadState;
 use bevy::gltf::{Gltf, GltfMeshName};
 use bevy::prelude::{
     AnimationClip, AnimationGraph, AnimationGraphHandle, AnimationNodeIndex, AnimationPlayer, App,
-    AssetServer, Assets, ChildOf, Children, Commands, Component, Entity, Handle,
+    AssetServer, Assets, ChildOf, Children, Commands, Component, DetectChanges, Entity, Handle,
     IntoScheduleConfigs, Local, Mesh3d, MeshMaterial3d, Name, On, Plugin, Quat, Query, Res, ResMut,
     Resource, StandardMaterial, Transform, Update, Visibility, With, Without, WorldAssetRoot, info,
     resource_exists, resource_exists_and_changed, warn,
@@ -111,6 +111,7 @@ impl Plugin for PlayerModelsPlugin {
                         sync_models,
                         pose_models.after(crate::scene::update_players),
                         sync_weapons,
+                        log_capsules,
                     )
                         .chain()
                         .run_if(resource_exists::<DemoTimeline>),
@@ -181,11 +182,26 @@ impl AgentModels {
 
     /// The model for a player wearing `agent` on `team`: their own agent,
     /// else the team's default, else none (capsule).
+    #[cfg(test)]
     pub fn for_player(&self, agent: u16, team: Team) -> Option<&str> {
-        self.by_agent
-            .get(&agent)
-            .or_else(|| side_of(team).and_then(|s| self.team_default.get(&s)))
-            .map(String::as_str)
+        self.usable_for(agent, team, |_| false)
+    }
+
+    /// [`Self::for_player`], passing over models that failed to load
+    /// (`broken`): an agent whose model is broken still gets the team's
+    /// default before falling back to a capsule.
+    pub fn usable_for(
+        &self,
+        agent: u16,
+        team: Team,
+        broken: impl Fn(&str) -> bool,
+    ) -> Option<&str> {
+        let own = self.by_agent.get(&agent).map(String::as_str);
+        let default = side_of(team)
+            .and_then(|s| self.team_default.get(&s))
+            .map(String::as_str);
+        own.filter(|p| !broken(p))
+            .or_else(|| default.filter(|p| !broken(p)))
     }
 }
 
@@ -921,9 +937,7 @@ fn sync_models(
 
     demo.0.players_at(playback.tick, &mut poses);
     for pose in poses.iter().filter(|p| p.alive) {
-        let want = agents
-            .for_player(pose.agent, pose.team)
-            .filter(|p| !cache.broken.contains(*p));
+        let want = agents.usable_for(pose.agent, pose.team, |p| cache.broken.contains(p));
         let have = spawned.iter().find(|(_, m)| m.player == pose.player);
         if let Some((e, m)) = have {
             if want == Some(m.path.as_str()) && m.team == pose.team {
@@ -1389,9 +1403,247 @@ fn pose_models(
     }
 }
 
+/// Why a living player is drawn as a capsule rather than a model, so a
+/// user's log can say (owner, 2026-12-21: "the blue capsule bug").
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum CapsuleCause {
+    /// No demo or no models folder.
+    NoModels,
+    /// The models are still being exported.
+    Exporting,
+    /// The whole export failed.
+    ExportFailed(String),
+    /// Not on T or CT, so there's no team default.
+    NoTeam,
+    /// Neither the player's agent item nor their team has a model.
+    NoModel,
+    /// The agent's model, and the team default if any, failed to load or
+    /// to export (with why, when the export said).
+    Broken(String),
+    /// A model was asked for but its entity isn't there yet.
+    NotSpawned,
+    /// The model's glb is still loading.
+    Loading,
+    /// The model's scene is still spawning.
+    Spawning,
+}
+
+impl CapsuleCause {
+    /// Causes that normally pass within moments: logged only once they last.
+    fn passing(&self) -> bool {
+        matches!(
+            self,
+            Self::Exporting | Self::NotSpawned | Self::Loading | Self::Spawning
+        )
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Self::NoModels => "player models are off (no demo or no models folder)".into(),
+            Self::Exporting => "the models are still being exported".into(),
+            Self::ExportFailed(why) => format!("the model export failed: {why}"),
+            Self::NoTeam => "not on T or CT, so no team default".into(),
+            Self::NoModel => "no model for the agent item and none for the team".into(),
+            Self::Broken(why) => format!("the model didn't load: {why}"),
+            Self::NotSpawned => "the model hasn't been placed yet".into(),
+            Self::Loading => "the model is still loading".into(),
+            Self::Spawning => "the model's scene is still spawning".into(),
+        }
+    }
+}
+
+/// Where a player's model entity stands, for [`capsule_cause`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RigStage {
+    Loading,
+    Spawning,
+    Ready,
+}
+
+/// Why the living player wearing `agent` on `team` is a capsule, or `None`
+/// when their model is drawn. `rig` is their model entity's stage, if any.
+fn capsule_cause(
+    state: &ModelsState,
+    agent: u16,
+    team: Team,
+    broken: impl Fn(&str) -> bool,
+    rig: Option<RigStage>,
+) -> Option<CapsuleCause> {
+    let agents = match state {
+        ModelsState::Idle => return Some(CapsuleCause::NoModels),
+        ModelsState::Working => return Some(CapsuleCause::Exporting),
+        ModelsState::Failed(why) => return Some(CapsuleCause::ExportFailed(why.clone())),
+        ModelsState::Ready(a) => a,
+    };
+    if agents.usable_for(agent, team, &broken).is_none() {
+        let own = agents.by_agent.get(&agent);
+        let default = side_of(team).and_then(|s| agents.team_default.get(&s));
+        let tried: Vec<&String> = own.into_iter().chain(default).collect();
+        if tried.is_empty() {
+            return Some(if side_of(team).is_none() {
+                CapsuleCause::NoTeam
+            } else {
+                CapsuleCause::NoModel
+            });
+        }
+        let why = tried
+            .iter()
+            .map(|path| {
+                let export = agents
+                    .failed
+                    .iter()
+                    .find(|(m, _)| path.contains(m.strip_suffix(".vmdl").unwrap_or(m)))
+                    .map_or(String::new(), |(_, e)| format!(" (export: {e})"));
+                format!("{path}{export}")
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Some(CapsuleCause::Broken(why));
+    }
+    match rig {
+        None => Some(CapsuleCause::NotSpawned),
+        Some(RigStage::Loading) => Some(CapsuleCause::Loading),
+        Some(RigStage::Spawning) => Some(CapsuleCause::Spawning),
+        Some(RigStage::Ready) => None,
+    }
+}
+
+/// How long a passing cause must last before it is logged.
+const CAPSULE_LOG_AFTER: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Log, once per player and cause at `info`, why a living player at the
+/// playhead is drawn as a capsule: the player's index (never the name), the
+/// agent item, and the reason.
+fn log_capsules(
+    demo: Res<DemoTimeline>,
+    playback: Res<Playback>,
+    models: Res<PlayerModels>,
+    cache: Res<ModelCache>,
+    spawned: Query<&PlayerModel>,
+    mut poses: Local<Vec<PlayerPose>>,
+    mut log: Local<CapsuleLog>,
+) {
+    let CapsuleLog { seen, logged } = &mut *log;
+    if demo.is_changed() {
+        seen.clear();
+        logged.clear();
+    }
+    demo.0.players_at(playback.tick, &mut poses);
+    let mut now_seen = HashMap::new();
+    for pose in poses.iter().filter(|p| p.alive) {
+        let rig = spawned
+            .iter()
+            .find(|m| m.player == pose.player)
+            .map(|m| match m.rig {
+                Rig::Loading => RigStage::Loading,
+                Rig::Spawning(_) => RigStage::Spawning,
+                Rig::Ready { .. } => RigStage::Ready,
+            });
+        let Some(cause) = capsule_cause(
+            &models.state,
+            pose.agent,
+            pose.team,
+            |p| cache.broken.contains(p),
+            rig,
+        ) else {
+            continue;
+        };
+        let key = (pose.player, cause);
+        let since = seen.get(&key).copied().unwrap_or_else(Instant::now);
+        now_seen.insert(key.clone(), since);
+        if logged.contains(&key) || (key.1.passing() && since.elapsed() < CAPSULE_LOG_AFTER) {
+            continue;
+        }
+        info!(
+            "player models: player {} (agent item {}, {:?}) is drawn as a capsule: {}",
+            pose.player,
+            pose.agent,
+            pose.team,
+            key.1.describe()
+        );
+        logged.insert(key);
+    }
+    *seen = now_seen;
+}
+
+/// [`log_capsules`]' memory: when each (player, cause) was first seen in a
+/// row, and which were logged since the demo loaded.
+#[derive(Default)]
+struct CapsuleLog {
+    seen: HashMap<(u16, CapsuleCause), Instant>,
+    logged: HashSet<(u16, CapsuleCause)>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
+
+    #[test]
+    fn each_capsule_has_a_cause() {
+        let mut m = AgentModels::default();
+        m.by_agent
+            .insert(5108, "models://1-move2/characters/ct_agent.glb".into());
+        m.team_default
+            .insert(Side::Terrorist, "models://t_default.glb".into());
+        m.failed
+            .push(("characters/ct_agent.vmdl".into(), "the CLI stopped".into()));
+        let ready = ModelsState::Ready(Arc::new(m));
+        let none = |_: &str| false;
+        let cause = |state: &ModelsState, agent, team, broken: &dyn Fn(&str) -> bool, rig| {
+            capsule_cause(state, agent, team, broken, rig)
+        };
+        assert_eq!(
+            cause(&ModelsState::Idle, 1, Team::T, &none, None),
+            Some(CapsuleCause::NoModels)
+        );
+        assert_eq!(
+            cause(&ModelsState::Working, 1, Team::T, &none, None),
+            Some(CapsuleCause::Exporting)
+        );
+        assert_eq!(
+            cause(&ModelsState::Failed("x".into()), 1, Team::T, &none, None),
+            Some(CapsuleCause::ExportFailed("x".into()))
+        );
+        // Drawn: no cause.
+        assert_eq!(
+            cause(&ready, 5108, Team::Ct, &none, Some(RigStage::Ready)),
+            None
+        );
+        // A CT with an unknown agent: no own model and no CT default.
+        assert_eq!(
+            cause(&ready, 1, Team::Ct, &none, None),
+            Some(CapsuleCause::NoModel)
+        );
+        assert_eq!(
+            cause(&ready, 1, Team::None, &none, None),
+            Some(CapsuleCause::NoTeam)
+        );
+        // The agent's model is broken and the CT side has no default: the
+        // path and the export's reason are named.
+        let broken = |p: &str| p.contains("ct_agent");
+        let Some(CapsuleCause::Broken(why)) = cause(&ready, 5108, Team::Ct, &broken, None) else {
+            panic!("broken")
+        };
+        assert!(
+            why.contains("ct_agent.glb") && why.contains("the CLI stopped"),
+            "{why}"
+        );
+        // A model on its way.
+        assert_eq!(
+            cause(&ready, 5108, Team::Ct, &none, None),
+            Some(CapsuleCause::NotSpawned)
+        );
+        assert_eq!(
+            cause(&ready, 5108, Team::Ct, &none, Some(RigStage::Loading)),
+            Some(CapsuleCause::Loading)
+        );
+        assert_eq!(
+            cause(&ready, 1, Team::T, &none, Some(RigStage::Spawning)),
+            Some(CapsuleCause::Spawning)
+        );
+        assert!(CapsuleCause::Loading.passing() && !CapsuleCause::NoModel.passing());
+    }
 
     fn fake_job() -> ExportJob {
         ExportJob {
@@ -1460,8 +1712,7 @@ mod tests {
     #[test]
     fn the_scratch_folder_is_removed_on_every_way_out() {
         use std::sync::atomic::AtomicBool;
-        let root =
-            std::env::temp_dir().join(format!("sightline-models-scratch-{}", std::process::id()));
+        let root = TestDir::new("models-scratch");
         let work = root.join(".export");
         let make = |w: &Path| std::fs::create_dir_all(w.join("x")).unwrap();
         // Done.
@@ -1538,6 +1789,13 @@ mod tests {
         assert_eq!(m.for_player(4000, Team::T), Some("models://t.glb"));
         assert_eq!(m.for_player(4000, Team::Ct), None);
         assert_eq!(m.for_player(4000, Team::None), None);
+        // A broken agent model falls back to the team's default, not
+        // straight to a capsule.
+        let broken = |p: &str| p == "models://own.glb";
+        assert_eq!(m.usable_for(5108, Team::T, broken), Some("models://t.glb"));
+        assert_eq!(m.usable_for(5108, Team::Ct, broken), None);
+        let all = |_: &str| true;
+        assert_eq!(m.usable_for(4000, Team::T, all), None);
     }
 
     #[test]

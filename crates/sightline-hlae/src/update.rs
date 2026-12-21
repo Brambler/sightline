@@ -109,6 +109,58 @@ impl fmt::Display for Version {
     }
 }
 
+/// The oldest HLAE Sightline launches CS2 with (owner, 2026-12-06):
+/// 2.191.0 added `mirv.getDemoFilePath` and `AdvancedfxFs.readDir`, which
+/// Play in CS2 rests on (research §27.1, §27.3).
+pub const MIN_VERSION: [u32; 3] = [2, 191, 0];
+
+/// Is `v` at least [`MIN_VERSION`]?
+pub fn new_enough(v: &Version) -> bool {
+    *v >= Version(MIN_VERSION.to_vec())
+}
+
+/// Refuse an HLAE older than [`MIN_VERSION`]. The version is read from the
+/// `HLAE.exe` that will run (in `hlae_dir`, which may be a configured
+/// folder), and only without one from the Uninstall entries, which describe
+/// the installed copy. One whose version can't be read is let through (a
+/// portable copy without a version resource); CS2 then reports what's
+/// missing.
+pub fn check_min_version(hlae_dir: &Path) -> Result<()> {
+    let found = exe_version(&hlae_dir.join("HLAE.exe")).or_else(|| {
+        ["HLAE", "HLAE Installer"]
+            .into_iter()
+            .find_map(uninstall_version)
+    });
+    match found {
+        Some(v) if !new_enough(&v) => Err(TooOld(v).into()),
+        _ => Ok(()),
+    }
+}
+
+/// The error [`check_min_version`] gives for an HLAE older than
+/// [`MIN_VERSION`], so the app can offer the update (the HLAE window
+/// downloads, verifies and runs HLAE's setup) wherever it refuses.
+#[derive(Debug)]
+pub struct TooOld(pub Version);
+
+impl std::fmt::Display for TooOld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "HLAE {} is too old: Sightline needs HLAE {} or later (Help > Install or update HLAE)",
+            self.0,
+            Version(MIN_VERSION.to_vec())
+        )
+    }
+}
+
+impl std::error::Error for TooOld {}
+
+/// Whether `e` (or anything it was given context over) is [`TooOld`].
+pub fn is_too_old(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<TooOld>())
+}
+
 /// The installed HLAE's version: the Uninstall entries first, then
 /// `HLAE.exe`'s `ProductVersion` in `hlae_dir`. `None` if neither is found.
 pub fn installed_version(hlae_dir: &Path) -> Option<Version> {
@@ -487,6 +539,23 @@ pub fn run_setup(verified: &Verified) -> Result<Option<i32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
+
+    #[test]
+    fn the_minimum_hlae_is_2_191() {
+        let v = |s| Version::parse(s).unwrap();
+        assert!(!new_enough(&v("2.190.9")));
+        assert!(new_enough(&v("2.191.0")));
+        assert!(new_enough(&v("2.191")));
+        assert!(new_enough(&v("2.193.2.0")));
+        assert!(new_enough(&v("3.0.0")));
+        // The refusal is typed, so the app can offer the update, even under
+        // added context.
+        let e = anyhow::Error::new(TooOld(v("2.190.0"))).context("Play in CS2");
+        assert!(is_too_old(&e));
+        assert!(format!("{e:#}").contains("HLAE 2.190.0 is too old"));
+        assert!(!is_too_old(&anyhow::anyhow!("HLAE not found")));
+    }
 
     #[test]
     fn a_digest_that_is_not_64_hex_digits_is_an_error_never_a_panic() {
@@ -622,7 +691,7 @@ mod tests {
     #[ignore]
     fn downloads_and_verifies_the_latest_release() {
         let release = fetch_latest().unwrap();
-        let dir = std::env::temp_dir().join("sightline-hlae-download-test");
+        let dir = TestDir::new("hlae-download");
         let mut last = 0;
         let verified = download_and_verify(
             &release,
