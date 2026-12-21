@@ -7,11 +7,11 @@
 </p>
 
 <p align="center">
-  <a href="assets/promo/sightline-promo-1920x1080.mp4">
-    <img src="assets/promo/sightline-promo-preview.webp" alt="Sightline: placing keys on a path, the preview beside the CS2 recording, a POV shot" width="800">
+  <a href="https://sightline.brambler.tools/media/sightline-promo-1920x1080.mp4">
+    <img src="https://sightline.brambler.tools/media/sightline-promo-preview.webp" alt="One round. Every angle. Compare cameras, plan a path and change the sky and colour grade for a CS2 ace." width="800">
   </a>
   <br>
-  <sub>Click for the full video with sound.</sub>
+  <sub><b>One round. Every angle.</b> · Watch the full promo with sound (1:26) · <a href="https://sightline.brambler.tools/media/sightline-promo-1920x1080.mp4">Landscape</a> · <a href="https://sightline.brambler.tools/media/sightline-promo-1080x1920.mp4">Portrait</a></sub>
 </p>
 
 Sightline is a Windows desktop app for cinematic shots of Counter-Strike 2
@@ -23,6 +23,8 @@ Normally that work happens inside the game: type `mirv_campath` commands,
 record, watch, nudge a key, record again. Sightline moves the trial and error
 out of the game. Its preview uses HLAE's own interpolation, so what you see is
 what HLAE plays, and by the time CS2 starts every shot is already right.
+
+**Website and user guide:** [sightline.brambler.tools](https://sightline.brambler.tools/) · [Website source (`docs` branch)](https://github.com/Brambler/sightline/tree/docs)
 
 ## Yes, this is vibe-coded
 
@@ -74,8 +76,8 @@ Expect rough edges anyway.
 ## What you need
 
 - Windows 10 or 11 (64-bit), and a GPU with Vulkan or DirectX 12.
-- Counter-Strike 2. The demo must be from the current patch, because CS2
-  refuses older ones.
+- Counter-Strike 2. A demo from an older patch gets a warning, not a
+  refusal: CS2 decides what it plays, and one patch older has recorded fine.
 - [HLAE](https://github.com/advancedfx/advancedfx) 2.190.0 or newer. Sightline
   can install it.
 - Optional:

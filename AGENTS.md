@@ -270,3 +270,4 @@ Other tools:
 
 - `docs/research.md`: every format, command and launch argument, linked to its source, plus open questions (§9) and differences from the brief (§10).
 - `docs/branding.md`: logo files and palette.
+- The [website and user guide](https://sightline.brambler.tools/) live on the separate [`docs` branch](https://github.com/Brambler/sightline/tree/docs), not in this branch's `docs/` folder. Start site work from `docs` and target `docs` with PRs; never merge the two long-lived branches into each other. Pushes to `docs` deploy via Pages. Keep `site/` and `assets/promo/` off `main`. When a release changes the UI, update the guide on `docs` too. Screenshots for the site follow the same rule as the reports: no player names, SteamIDs or demo file names.

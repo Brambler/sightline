@@ -1,5 +1,10 @@
 # Build output
 /target/
+/_site/
+
+# Website and promotional media belong to the separate docs branch.
+/site/
+/assets/promo/
 
 # Demo files: never commit (user-provided, may contain player data)
 *.dem
