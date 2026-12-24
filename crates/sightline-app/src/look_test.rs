@@ -1138,7 +1138,13 @@ pub fn buttons(
             blocked_reason(selected, false, queue)
         }
     };
+    // A demo Sightline can't read (opened from its saved copy) gives the
+    // checklist line's reason; no demo at all, `blocker`'s.
     let demo_ready = !queue.iter().any(|i| i.fix == Some(Fix::OpenDemo));
+    let demo_why = queue
+        .iter()
+        .find(|i| i.fix == Some(Fix::OpenDemo))
+        .and_then(|i| i.tip.clone());
     let mut out = None;
     ui.horizontal(|ui| {
         let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
@@ -1158,7 +1164,9 @@ pub fn buttons(
                  and plain, and step through them here",
             ),
         ] {
-            let why = blocker(red(scope == RenderScope::Queued), ffmpeg, any, demo_ready);
+            let why = demo_why
+                .clone()
+                .or_else(|| blocker(red(scope == RenderScope::Queued), ffmpeg, any, demo_ready));
             let r = ui
                 .add_enabled(
                     why.is_none(),

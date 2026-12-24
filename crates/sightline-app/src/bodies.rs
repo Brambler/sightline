@@ -158,6 +158,7 @@ fn load_bodies(status: Res<DemoStatus>, cfg: Res<AppConfig>, bodies: Res<DemoBod
 /// Start a capture the UI asked for, on its own thread.
 fn start_capture(
     demo: Res<DemoTimeline>,
+    status: Res<DemoStatus>,
     cfg: Res<AppConfig>,
     bodies: Res<DemoBodies>,
     recorder: Res<crate::record::Recorder>,
@@ -169,6 +170,10 @@ fn start_capture(
         return;
     };
     if job.0.is_some() {
+        return;
+    }
+    if let Some(why) = status.recording_refusal() {
+        s.notice = Some(why.into());
         return;
     }
     // One CS2 at a time, and one settings guard: a render owns the game

@@ -702,6 +702,9 @@ fn requests(
     else {
         return refuse(&mut toasts, "Open a demo first.".into());
     };
+    if let Some(why) = status.recording_refusal() {
+        return refuse(&mut toasts, why.into());
+    }
     let rate = demo.0.tick_rate();
     let Some(range) = demo.0.tick_range() else {
         return refuse(&mut toasts, "The demo has no ticks to play.".into());

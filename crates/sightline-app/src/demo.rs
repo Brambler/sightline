@@ -37,6 +37,11 @@ pub struct OpenDemo(pub PathBuf);
 #[derive(Resource, Clone, Debug)]
 pub struct AppConfig(pub Config);
 
+/// [`DemoStatus::recording_refusal`]'s reason.
+pub const DEMO_UNREADABLE: &str = "Sightline can't read the demo file (it is missing, moved or \
+     damaged), so it opened its saved copy of the match for editing. Recording in CS2 needs the \
+     demo itself: open a good copy of it with File > Open demo.";
+
 #[derive(Resource, Default)]
 pub enum DemoStatus {
     #[default]
@@ -63,6 +68,21 @@ pub enum DemoStatus {
 impl DemoStatus {
     pub fn is_loading(&self) -> bool {
         matches!(self, Self::Loading { .. })
+    }
+
+    /// Why CS2 can't record from the open demo: its file can't be read and
+    /// Sightline opened its saved copy of the match
+    /// (`LoadSource::Salvaged`). Render, Test look, Play in CS2 and body
+    /// capture refuse with this.
+    pub fn recording_refusal(&self) -> Option<&'static str> {
+        matches!(
+            self,
+            Self::Ready {
+                source: LoadSource::Salvaged,
+                ..
+            }
+        )
+        .then_some(DEMO_UNREADABLE)
     }
 
     /// The old/new patch warning for the open demo, if any.

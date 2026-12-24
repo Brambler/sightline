@@ -1120,6 +1120,9 @@ fn start_render(
     else {
         return refuse(&rec, "Open a demo first.".into());
     };
+    if let Some(why) = status.recording_refusal() {
+        return refuse(&rec, why.into());
+    }
     if paths.is_empty() && shots.is_empty() {
         let error = if req.scope == RenderScope::Queued {
             "Tick a path or a POV shot in the queue first."

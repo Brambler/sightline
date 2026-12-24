@@ -13,6 +13,14 @@
 //! `str` is a u32 byte length plus UTF-8; lists are a u32 count plus items.
 //! A cache whose header does not match the demo on disk is ignored and
 //! rewritten. Cache files are local-only (`.gitignore`: `*.sltimeline`).
+//!
+//! When the demo itself is missing or doesn't parse (a moved, deleted or
+//! damaged `.dem`), a cache of the current format and parser is used anyway,
+//! whatever demo size and time it was made for: [`LoadSource::Salvaged`].
+//! The match can then still be edited; CS2 needs the real demo to record.
+//! A salvaged load never writes the cache, so the only copy of the match
+//! isn't replaced. A valid demo whose stamp differs is parsed again, as
+//! before.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -51,6 +59,9 @@ pub fn default_cache_dir() -> Option<PathBuf> {
 pub enum LoadSource {
     Cache,
     Parsed,
+    /// The demo file is missing or doesn't parse; the timeline is the cache
+    /// Sightline kept of it. Editing works; CS2 can't play the demo.
+    Salvaged,
 }
 
 pub struct Loaded {
@@ -97,7 +108,10 @@ pub fn cache_path(cache_dir: &Path, demo: &Path) -> PathBuf {
 /// Load the demo's timeline from the cache if it is current, else parse the
 /// demo and write the cache. `cache_dir: None` always parses.
 pub fn load_or_parse(demo: &Path, cache_dir: Option<&Path>) -> Result<Loaded> {
-    let st = stamp(demo)?;
+    let st = match stamp(demo) {
+        Ok(st) => st,
+        Err(e) => return salvage(demo, cache_dir, e),
+    };
     let mut warning = None;
     if let Some(dir) = cache_dir {
         let path = cache_path(dir, demo);
@@ -115,7 +129,10 @@ pub fn load_or_parse(demo: &Path, cache_dir: Option<&Path>) -> Result<Loaded> {
             }
         }
     }
-    let timeline = parse_demo(demo)?;
+    let timeline = match parse_demo(demo) {
+        Ok(tl) => tl,
+        Err(e) => return salvage(demo, cache_dir, e),
+    };
     if let Some(dir) = cache_dir
         && let Err(e) = write_cache(&cache_path(dir, demo), st, &timeline)
     {
@@ -128,9 +145,53 @@ pub fn load_or_parse(demo: &Path, cache_dir: Option<&Path>) -> Result<Loaded> {
     })
 }
 
+/// The demo can't be read (`err`): use its cache if there is one of this
+/// format and parser, whatever demo stamp it was made for. Never writes.
+fn salvage(demo: &Path, cache_dir: Option<&Path>, err: anyhow::Error) -> Result<Loaded> {
+    let Some(dir) = cache_dir else {
+        return Err(err);
+    };
+    for path in salvage_candidates(dir, demo) {
+        if let Ok(Some(timeline)) = read_cache_for(&path, None) {
+            return Ok(Loaded {
+                timeline,
+                source: LoadSource::Salvaged,
+                warning: Some(format!(
+                    "The demo file can't be read ({err:#}). Sightline opened its saved copy of \
+                     the match, so you can edit; recording in CS2 needs the demo itself."
+                )),
+            });
+        }
+    }
+    Err(err)
+}
+
+/// Where a demo's cache may be. `cache_path` keys on the canonical path,
+/// which on Windows is `\\?\C:\…`; a demo that no longer exists can't be
+/// canonicalised, so its verbatim form is tried as well.
+fn salvage_candidates(dir: &Path, demo: &Path) -> Vec<PathBuf> {
+    let mut out = vec![cache_path(dir, demo)];
+    if let Ok(abs) = std::path::absolute(demo) {
+        let text = abs.to_string_lossy();
+        let keys = [text.to_string(), format!(r"\\?\{text}")];
+        for key in keys {
+            let p = dir.join(format!("{:016x}.{EXTENSION}", fnv1a64(key.as_bytes())));
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
 /// `Ok(None)` when the file is a valid cache for another version of the demo
 /// or of the format.
 fn read_cache(path: &Path, want: Stamp) -> Result<Option<Timeline>> {
+    read_cache_for(path, Some(want))
+}
+
+/// As [`read_cache`]; `want: None` accepts any demo stamp (salvage).
+fn read_cache_for(path: &Path, want: Option<Stamp>) -> Result<Option<Timeline>> {
     let bytes = fs::read(path)?;
     let mut r = Reader { b: &bytes };
     if r.take(4)? != MAGIC {
@@ -143,7 +204,7 @@ fn read_cache(path: &Path, want: Stamp) -> Result<Option<Timeline>> {
         size: r.u64()?,
         mtime_ns: r.u64()?,
     };
-    if got != want {
+    if want.is_some_and(|w| w != got) {
         return Ok(None);
     }
     let tl = decode(&mut r)?;
@@ -671,6 +732,66 @@ mod tests {
         let bytes = fs::read(&path).unwrap();
         fs::write(&path, &bytes[..bytes.len() - 3]).unwrap();
         assert!(read_cache(&path, st).is_err());
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    /// A demo file in `dir` with a cache made for it (stamp of the real
+    /// file), as a successful load leaves them.
+    fn demo_with_cache(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let demo = dir.join("match.dem");
+        fs::write(&demo, b"PBDEMS2\0 not really a demo").unwrap();
+        let caches = dir.join("cache");
+        fs::create_dir_all(&caches).unwrap();
+        let cache = cache_path(&caches, &demo);
+        write_cache(&cache, stamp(&demo).unwrap(), &sample_timeline()).unwrap();
+        (demo, caches, cache)
+    }
+
+    #[test]
+    fn a_damaged_demo_opens_from_its_cache_without_touching_it() {
+        let dir = temp_dir("cache-damaged");
+        let (demo, caches, cache) = demo_with_cache(&dir);
+        let before = fs::read(&cache).unwrap();
+        // What happened to a real demo: a path written over it.
+        fs::write(&demo, br"C:\Users\someone\scratch\demo-path.txt").unwrap();
+        let loaded = load_or_parse(&demo, Some(&caches)).unwrap();
+        assert_eq!(loaded.source, LoadSource::Salvaged);
+        assert_eq!(loaded.timeline, sample_timeline());
+        assert!(loaded.warning.unwrap().contains("saved copy"));
+        assert_eq!(
+            fs::read(&cache).unwrap(),
+            before,
+            "the cache is never rewritten"
+        );
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn a_missing_demo_opens_from_its_cache() {
+        let dir = temp_dir("cache-missing");
+        let (demo, caches, _) = demo_with_cache(&dir);
+        fs::remove_file(&demo).unwrap();
+        let loaded = load_or_parse(&demo, Some(&caches)).unwrap();
+        assert_eq!(loaded.source, LoadSource::Salvaged);
+        assert_eq!(loaded.timeline, sample_timeline());
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_demo_without_a_usable_cache_still_fails() {
+        let dir = temp_dir("cache-none");
+        let (demo, caches, cache) = demo_with_cache(&dir);
+        fs::write(&demo, b"garbage").unwrap();
+        // No cache dir: the parse error, as before.
+        assert!(load_or_parse(&demo, None).is_err());
+        // A cache of another format can't be read: the parse error.
+        let mut bytes = fs::read(&cache).unwrap();
+        bytes[4..8].copy_from_slice(&(FORMAT_VERSION - 1).to_le_bytes());
+        fs::write(&cache, &bytes).unwrap();
+        assert!(load_or_parse(&demo, Some(&caches)).is_err());
+        // No cache at all.
+        fs::remove_file(&cache).unwrap();
+        assert!(load_or_parse(&demo, Some(&caches)).is_err());
         fs::remove_dir_all(&*dir).unwrap();
     }
 

@@ -1962,7 +1962,7 @@ fn properties(
             ui,
             rate,
             tl,
-            patch_warning.as_deref(),
+            (patch_warning.as_deref(), status.recording_refusal()),
             cfg,
             playback,
             windows,
@@ -2918,6 +2918,7 @@ fn demo_info(ui: &mut egui::Ui, tl: Option<&Timeline>, status: &DemoStatus, mode
         ui.weak(match source {
             LoadSource::Cache => format!("Loaded from the cache in {seconds:.2} s"),
             LoadSource::Parsed => format!("Parsed in {seconds:.1} s"),
+            LoadSource::Salvaged => "Opened from Sightline's saved copy".to_owned(),
         });
         if let Some(w) = patch.warning() {
             ui.colored_label(WARN, w);
@@ -3044,6 +3045,10 @@ fn demo_chip(status: &DemoStatus, tl: Option<&Timeline>) -> (String, widgets::Do
             Dot::Busy,
         ),
         DemoStatus::Failed { .. } => ("Demo failed".to_owned(), Dot::Error),
+        DemoStatus::Ready {
+            source: LoadSource::Salvaged,
+            ..
+        } => ("Demo unreadable · saved copy".to_owned(), Dot::Warn),
         DemoStatus::Ready { warning, .. } => {
             let hz = tl.map_or(0.0, |t| t.tick_rate().hz());
             let dot = if warning.is_some() {
@@ -3300,6 +3305,9 @@ impl CheckItem {
 pub struct CheckInput<'a> {
     pub rate: TickRate,
     pub demo_ready: bool,
+    /// The demo file can't be read: the match is Sightline's saved copy
+    /// (`DemoStatus::recording_refusal`), so CS2 can't record it.
+    pub demo_unreadable: Option<&'a str>,
     pub patch_warning: Option<&'a str>,
     /// The machine check (`RenderEnv`) for this folder isn't back yet, so
     /// the installs, game-folder, space and FFmpeg lines aren't known.
@@ -3344,11 +3352,22 @@ pub struct CheckInput<'a> {
 pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
     use widgets::Dot;
     let mut items = Vec::new();
-    items.push(if c.demo_ready {
-        CheckItem::ok("Demo loaded")
-    } else {
-        CheckItem::problem(Dot::Error, "Open a demo to render", Some(Fix::OpenDemo))
-    });
+    items.push(
+        if let (true, Some(why)) = (c.demo_ready, c.demo_unreadable) {
+            CheckItem {
+                tip: Some(why.to_owned()),
+                ..CheckItem::problem(
+                    Dot::Error,
+                    "Sightline can't read the demo file",
+                    Some(Fix::OpenDemo),
+                )
+            }
+        } else if c.demo_ready {
+            CheckItem::ok("Demo loaded")
+        } else {
+            CheckItem::problem(Dot::Error, "Open a demo to render", Some(Fix::OpenDemo))
+        },
+    );
     if let Some(w) = c.patch_warning {
         items.push(CheckItem::problem(Dot::Warn, w, None));
     }
@@ -4263,7 +4282,7 @@ fn render_panel(
     ui: &mut egui::Ui,
     rate: TickRate,
     tl: Option<&Timeline>,
-    patch_warning: Option<&str>,
+    (patch_warning, demo_unreadable): (Option<&str>, Option<&str>),
     cfg: &AppConfig,
     playback: &mut Playback,
     windows: &mut Windows,
@@ -4303,6 +4322,7 @@ fn render_panel(
         render_checklist(&CheckInput {
             rate,
             demo_ready,
+            demo_unreadable,
             patch_warning,
             checking: !rec.env.ready,
             installs_error: rec.env.installs_error.as_deref(),
@@ -7255,6 +7275,7 @@ mod tests {
         CheckInput {
             rate: TickRate::default(),
             demo_ready: true,
+            demo_unreadable: None,
             patch_warning: None,
             checking: false,
             installs_error: None,
@@ -7273,6 +7294,24 @@ mod tests {
             reshade: Some(true),
             game_reshade_ini: None,
         }
+    }
+
+    #[test]
+    fn an_unreadable_demo_blocks_recording_with_its_reason() {
+        let paths = [path("Ready", &[300, 400])];
+        let items = render_checklist(&CheckInput {
+            demo_unreadable: Some(crate::demo::DEMO_UNREADABLE),
+            ..input(&paths, &[0])
+        });
+        let line = items
+            .iter()
+            .find(|i| i.fix == Some(Fix::OpenDemo))
+            .expect("a demo line");
+        assert!(line.blocks(), "{items:?}");
+        assert_eq!(line.tip.as_deref(), Some(crate::demo::DEMO_UNREADABLE));
+        assert!(!items.iter().any(|i| i.text == "Demo loaded"));
+        // Test look and Test all looks are stopped by it too.
+        assert!(crate::look_test::blocked_reason(&items, true, &[]).is_some());
     }
 
     #[test]
