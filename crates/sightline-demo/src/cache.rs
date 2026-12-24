@@ -167,13 +167,23 @@ fn salvage(demo: &Path, cache_dir: Option<&Path>, err: anyhow::Error) -> Result<
 }
 
 /// Where a demo's cache may be. `cache_path` keys on the canonical path,
-/// which on Windows is `\\?\C:\…`; a demo that no longer exists can't be
-/// canonicalised, so its verbatim form is tried as well.
+/// which on Windows is `\\?\C:\…`. A demo that no longer exists can't be
+/// canonicalised, so its nearest folder that does is, with the rest of the
+/// path added (short names, junctions, mapped drives and letter case in the
+/// folder then resolve as they did for the file). The verbatim form of the
+/// path as written is tried last, for when no folder is left.
 fn salvage_candidates(dir: &Path, demo: &Path) -> Vec<PathBuf> {
     let mut out = vec![cache_path(dir, demo)];
     if let Ok(abs) = std::path::absolute(demo) {
         let text = abs.to_string_lossy();
-        let keys = [text.to_string(), format!(r"\\?\{text}")];
+        let resolved = abs.ancestors().skip(1).find_map(|folder| {
+            let real = fs::canonicalize(folder).ok()?;
+            Some(real.join(abs.strip_prefix(folder).ok()?))
+        });
+        let keys = resolved
+            .map(|p| p.to_string_lossy().into_owned())
+            .into_iter()
+            .chain([text.to_string(), format!(r"\\?\{text}")]);
         for key in keys {
             let p = dir.join(format!("{:016x}.{EXTENSION}", fnv1a64(key.as_bytes())));
             if !out.contains(&p) {
@@ -777,6 +787,20 @@ mod tests {
         fs::remove_dir_all(&*dir).unwrap();
     }
 
+    /// The folder is written in other letter case than on disk, which only
+    /// resolving it puts right (as it does a short name like `RUNNER~1`).
+    #[cfg(windows)]
+    #[test]
+    fn a_missing_demo_is_found_however_its_folder_is_written() {
+        let dir = temp_dir("cache-missing-folder");
+        let (demo, caches, _) = demo_with_cache(&dir);
+        fs::remove_file(&demo).unwrap();
+        let folder = PathBuf::from(dir.to_string_lossy().to_uppercase());
+        assert_ne!(folder, dir.to_path_buf());
+        let loaded = load_or_parse(&folder.join("match.dem"), Some(&caches)).unwrap();
+        assert_eq!(loaded.source, LoadSource::Salvaged);
+        fs::remove_dir_all(&*dir).unwrap();
+    }
     #[test]
     fn a_damaged_demo_without_a_usable_cache_still_fails() {
         let dir = temp_dir("cache-none");
