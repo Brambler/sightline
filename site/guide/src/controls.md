@@ -31,6 +31,7 @@ the camera.
 |---|---|
 | Tab | Free / path camera |
 | [ / ] | Previous / next player's eyes |
+| G | Composition guides on / off |
 | F3 | Debug overlay |
 
 ## Keys and paths
@@ -46,12 +47,14 @@ the camera.
 | Ctrl+C | Copy the selected keys |
 | Ctrl+V | Paste keys at the playhead |
 | Ctrl+D | Duplicate the path |
+| Alt+↑ / Alt+↓ | Move the selected shot up / down the Shot list |
 
 ## Mouse in the viewport
 
 | Input | Does |
 |---|---|
 | Click a key | Select it |
+| Click a player | Open a menu to make a shot or look through their eyes |
 | Shift+click a key | Add it to or remove it from the selection |
 | Drag a key | Move it on the plane facing you |
 | Alt+drag a key | Move it horizontally |

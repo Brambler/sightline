@@ -14,7 +14,8 @@ See [Maps and player models](maps.md).
 ## Players are capsules
 
 Source2Viewer-CLI wasn't found, or a model failed to export. The loading card in
-the viewport's top-right corner says which, with a fix.
+the viewport's top-right corner says which, with a fix. The log file
+(**Help > Open log folder**) gives the reason for each player.
 
 ## The status bar says "Demo unreadable · saved copy"
 
@@ -56,7 +57,9 @@ Common ones:
 - **HLAE is too old:** Sightline needs 2.191.0 or newer. **Update HLAE**
   opens the HLAE window, where you can install the latest release.
 - **FFmpeg not found:** install HLAE's FFmpeg package. It's needed for video
-  formats, PNGs, sound, the colour grade and the drawn crosshair.
+  formats, PNGs, sound, the colour grade, the drawn crosshair and Test look.
+- **Shots with different depth of field need separate renders:** untick some, give
+  them the same values, or click **Render selected**.
 - **Not enough free space:** choose another output folder, or a smaller format.
 - **Older patch:** a warning only. CS2 may or may not play the demo.
 
@@ -98,5 +101,6 @@ names the file. Close CS2 and any program that has the file open, then try again
 ## Still stuck?
 
 [Open an issue](https://github.com/Brambler/sightline/issues/new/choose) with
-what you did, what you expected and what happened. Don't attach demos or
-screenshots that show player names.
+what you did, what you expected and what happened. The newest file from **Help >
+Open log folder** helps; read it first, because it can hold file names and paths.
+Don't attach demos or screenshots that show player names.

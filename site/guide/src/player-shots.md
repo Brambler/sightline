@@ -12,6 +12,9 @@ the player to spectate by SteamID, and bots don't have one.
 - **+ Add shot** in the Shot list: **+ POV shot of…** or **+ Follow shot
   of…**, then pick a living player. The shot starts at the playhead and lasts
   5 seconds.
+- From the viewport: in the free view, click a player and choose **POV shot from
+  here** or **Follow shot from here**. **Look through their eyes** switches to
+  Player view.
 - From a kill: right-click it on the timeline or on **Rounds & players**, and
   choose **POV of this kill** or **Follow this kill**. The shot covers the 5
   seconds up to the kill, through the killer.
@@ -21,7 +24,7 @@ the player to spectate by SteamID, and bots don't have one.
 - From [Highlights](highlights.md).
 
 A shot never runs past the player's death; it ends one tick before at the latest.
-The exception is a follow shot with **Stay on the body after death** ticked.
+The exception is a follow shot that [stays on the body](#staying-on-the-body).
 
 ## Timing
 
@@ -55,6 +58,24 @@ A follow shot's **Camera** card starts from a framing and lets you adjust it:
 
 Only **Over the shoulder** has been recorded in CS2 so far; the other framings
 use the same maths with other numbers.
+
+## Staying on the body
+
+A follow shot normally ends when the player dies. To keep filming the body, open
+the shot's **After the death** card and tick **Stay on the body after death**.
+
+- **Ride** picks the point the camera follows: the head, which moves with every
+  bounce, or the back, which is steadier.
+- **Run on to the body's end** lengthens the shot to 10 seconds after the death, or
+  to the end of the round if that comes first.
+
+A demo doesn't store how a body falls; CS2 works it out as the demo plays. Until you
+capture it, Sightline's preview holds the camera where the player died. **Capture
+body in CS2** opens CS2 with `-insecure`, plays the death, saves the movement for the
+preview and closes CS2 again.
+
+The render follows the real body, with or without a capture. The body falls a little
+differently each time, so the preview is close but not exact.
 
 ## Frame rate, FOV and sound
 

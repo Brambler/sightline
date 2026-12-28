@@ -12,7 +12,9 @@ Optional, but you'll want them:
 - **Source2Viewer-CLI**, to import maps and player models from your CS2 install.
   Without it you get a ground grid and capsules instead of the map and players.
 - **HLAE's FFmpeg package** ("HLAE FFMPEG"), for video formats, PNG frames,
-  sound, the colour grade and the drawn crosshair.
+  sound, the colour grade, the drawn crosshair and Test look.
+- **ReShade**, for [depth of field](look.md#depth-of-field). Sightline can install
+  it for you.
 
 ## Install the app
 

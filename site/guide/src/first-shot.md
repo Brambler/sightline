@@ -63,3 +63,5 @@ a report. See [Rendering in CS2](rendering.md).
 
 - [POV and follow shots](player-shots.md) for shots through a player's eyes.
 - [The look](look.md) for HUD, crosshair, sky and colour.
+- [Checking shots in CS2](check-in-cs2.md) to see a shot in the game before you
+  render it.

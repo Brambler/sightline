@@ -49,5 +49,5 @@ mdBook 0.5.4 and run:
 bash site/build.sh
 ```
 
-It builds into `_site/`. Changes merged to `main` are published by the
+It builds into `_site/`. Changes merged to `docs` are published by the
 `Pages` workflow.

@@ -23,6 +23,9 @@ sightline --project <file.sightline> [--maps-dir <dir>] [--path-camera]
 | `--tick <tick>` | Show this tick when the demo opens |
 | `--path-camera` | Start looking through the active path |
 | `--debug-overlay` | Start with the debug overlay (tick, time, pose) shown |
+| `--play-in-cs2` | Show the selected shot, or the active path, in CS2 |
+| `--test-look` | Run Test look for the selected shot, or the active path |
+| `--test-all-looks` | Run Test look for every ticked path and shot |
 | `--import-map` | If the map folder has no map for the demo, import it from CS2 |
 | `--hlae-check` | Open the HLAE window and check for HLAE's latest release |
 
