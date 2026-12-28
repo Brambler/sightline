@@ -16,6 +16,26 @@ See [Maps and player models](maps.md).
 Source2Viewer-CLI wasn't found, or a model failed to export. The loading card in
 the viewport's top-right corner says which, with a fix.
 
+## The status bar says "Demo unreadable · saved copy"
+
+Sightline can't read the project's demo file: it was moved, deleted or damaged.
+It opened the copy of the match it saved the last time it read the demo. You can
+scrub, edit and save as before, but you can't record.
+
+To record again, open a good copy of the demo with **File > Open demo**, then save
+the project.
+
+This works for demos last read by Sightline 0.1.3 or later. If there is no saved
+copy, you need the demo itself.
+
+## A demo shows no kills
+
+Some demos from autumn 2023 opened without kills, highlights, smokes or fires in
+0.1.8 and earlier. Update to 0.1.9 and open the demo or its project again.
+
+If the **Rounds & players** and **Highlights** pages say "No kills could be read
+from this demo", you can still scrub the match and make shots.
+
 ## A Cubic path with fewer than four keys
 
 Cubic smoothing needs at least four keys. Add more, or switch the path to
@@ -33,6 +53,8 @@ Common ones:
 
 - **HLAE, Steam or CS2 not found:** set them in **Settings > Paths**, or install
   HLAE from **Help > Install or update HLAE**.
+- **HLAE is too old:** Sightline needs 2.191.0 or newer. **Update HLAE**
+  opens the HLAE window, where you can install the latest release.
 - **FFmpeg not found:** install HLAE's FFmpeg package. It's needed for video
   formats, PNGs, sound, the colour grade and the drawn crosshair.
 - **Not enough free space:** choose another output folder, or a smaller format.
@@ -51,9 +73,27 @@ normally from Steam.
 
 ## My CS2 settings changed
 
-Sightline puts back your video settings and crosshair after every render, once
-CS2 has closed. If CS2 crashed mid-render, start Sightline again and let it
-finish; if anything is still off, set it back in CS2's own settings.
+Sightline puts back your video settings and crosshair once CS2 has closed. This
+also works if HLAE failed after it had started CS2, or if CS2 stayed open after
+you cancelled. Close CS2 and leave Sightline open; it puts them back within a few
+seconds. If Sightline was closed first, start it again.
+
+If anything is still off, set it back in CS2's own settings.
+
+## Sightline asks "Which CS2 settings do you want?"
+
+Your CS2 settings changed after Sightline made its copy, and it can't tell whether
+you or CS2 changed them.
+
+- **From before Sightline opened CS2** puts the copy back.
+- **As they are now** leaves everything as it is.
+
+Sightline keeps the version you don't pick, in the folder named in the question.
+
+## Sightline can't read a CS2 settings file
+
+Sightline doesn't start CS2 if it can't copy your settings first. The message
+names the file. Close CS2 and any program that has the file open, then try again.
 
 ## Still stuck?
 

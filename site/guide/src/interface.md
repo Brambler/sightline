@@ -9,9 +9,10 @@ set the look and record.
 - **Toolbar.** Library, Open demo, Open, Save, Undo and Redo on the left; Export campath and
   Render on the right. Hover a button to see its shortcut.
 - **Left panel.**
-  - **Shot schedule** lists every camera path, POV shot and follow shot in demo
-    order. **+ Add shot** makes a camera path, a POV shot or a follow shot.
-    **Play schedule** plays through every take, skipping the gaps between them.
+  - **Shot list** holds every camera path, POV shot and follow shot, in the order
+    you choose. Drag a shot by its number to move it, or click **Sort by time**.
+    **+ Add shot** makes a camera path, a POV shot or a follow shot. **Play list**
+    plays through every take, skipping the gaps between them.
   - **Match ▾** switches to **Rounds & players** (the score, rounds, this round's
     kills and the players) or **Highlights** (see [Highlights](highlights.md)).
 - **Viewport.** The 3D match. Its bar picks the view:

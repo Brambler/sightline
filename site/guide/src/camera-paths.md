@@ -66,4 +66,5 @@ letterboxed to the output size from your render settings. While you edit, keys
 are drawn as frustums in that shape, and short marks along the curve show speed
 (one every eighth of a second, longer every second).
 
-The preview in the bottom-left shows the selected key's view.
+In the free camera, the preview shows the selected key's view. While you play, or
+with no key selected, it shows the path at the playhead.

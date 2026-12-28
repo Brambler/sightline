@@ -52,7 +52,8 @@ sightline --project <file.sightline> --render-all [--render-dir <dir>]
   output folder, else `%TEMP%\Sightline\renders`.
 
 Both start CS2 through HLAE once the demo loads, print the check report, and exit
-with **0** if every shot passed or **1** if any failed.
+with **0** if every shot passed. They exit with **1** if any failed, or if CS2's
+settings couldn't be put back.
 
 ## Local settings file
 
