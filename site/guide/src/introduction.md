@@ -27,10 +27,7 @@ out of the game.
   **? Controls** over the viewport.
 
 This guide is for Sightline **0.1.9**, the latest release. If something here
-doesn't match your copy, update with **Help > Check for updates**. Some features
-that were new in 0.1.7, such as Play in CS2 and Test look, aren't covered yet. The
-[0.1.7 release notes](https://github.com/Brambler/sightline/releases/tag/v0.1.7)
-describe them.
+doesn't match your copy, update with **Help > Check for updates**.
 
 > **Sightline is vibe-coded.** Almost all of its code was written by an AI
 > (Claude) under one person's direction. Its preview is tested against HLAE's own

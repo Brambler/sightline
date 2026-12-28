@@ -18,6 +18,7 @@
 # Recording
 
 - [The look](look.md)
+- [Checking shots in CS2](check-in-cs2.md)
 - [Rendering in CS2](rendering.md)
 
 # Reference

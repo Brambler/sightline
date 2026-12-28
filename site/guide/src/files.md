@@ -5,11 +5,12 @@
 | What | Where |
 |---|---|
 | Settings (presets, recent projects, keys, paths) | `%APPDATA%\Sightline\settings.ron` |
-| Saved copies of matches (the demo cache) | `%LOCALAPPDATA%\Sightline\cache` |
+| Saved copies of matches and captured bodies (the cache) | `%LOCALAPPDATA%\Sightline\cache` |
 | Copy of your CS2 settings, while CS2 is open | `%LOCALAPPDATA%\Sightline\guard` |
 | Maps and collision files | `%LOCALAPPDATA%\Sightline\maps` |
 | Player models | `%LOCALAPPDATA%\Sightline\models` |
-| Tools (Source2Viewer-CLI) | `%LOCALAPPDATA%\Sightline\tools` |
+| Tools (Source2Viewer-CLI, ReShade) | `%LOCALAPPDATA%\Sightline\tools` |
+| Log files, the newest 10 | `%LOCALAPPDATA%\Sightline\logs` |
 | Renders, if no folder is set | `%TEMP%\Sightline\renders` |
 
 If you delete the cache, Sightline reads a demo again the next time you open it.
@@ -38,6 +39,8 @@ Sightline 0.1.9 opens projects from every earlier version. Projects saved in
   that comes from reshade.me and GitHub. The daily update check can be turned off
   in **Settings > Interface**; downloads only happen when you click Install or
   Update.
+- **Log files stay on your machine.** They don't name players, but they can hold the
+  paths and names of your demos, projects and shots. Read one before you send it.
 - **Rendered frames show what CS2 shows.** The default look hides names over
   players and the demo bar, but check your frames before you publish them.
 - **Sharing a project** shares the SteamIDs of the players in its POV and follow

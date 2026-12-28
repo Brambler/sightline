@@ -6,13 +6,12 @@ set the look and record.
 
 ## The Edit workspace
 
-- **Toolbar.** Library, Open demo, Open, Save, Undo and Redo on the left; Export campath and
-  Render on the right. Hover a button to see its shortcut.
+- **Toolbar.** Library, Open demo, Open, Save, Undo and Redo on the left; Export
+  campath, [Play in CS2](check-in-cs2.md#play-in-cs2) and Render on the right. Hover
+  a button to see its shortcut.
 - **Left panel.**
   - **Shot list** holds every camera path, POV shot and follow shot, in the order
-    you choose. Drag a shot by its number to move it, or click **Sort by time**.
-    **+ Add shot** makes a camera path, a POV shot or a follow shot. **Play list**
-    plays through every take, skipping the gaps between them.
+    you choose (see [below](#the-shot-list)).
   - **Match ▾** switches to **Rounds & players** (the score, rounds, this round's
     kills and the players) or **Highlights** (see [Highlights](highlights.md)).
 - **Viewport.** The 3D match. Its bar picks the view:
@@ -28,9 +27,47 @@ set the look and record.
 - **Inspector** (right). Cards for whatever is selected: the key, the path, or
   the POV or follow shot.
 - **Timeline** (bottom). The transport (round and tick steps, play, the key
-  navigator and speed), then the ruler and a track per path and shot.
+  navigator and speed), then the ruler and a track per path and shot. Drag its top
+  edge to make it taller; double-click the edge to fit the tracks again. The wheel
+  zooms over the tracks and scrolls over their names.
 - **Status bar.** Chips for the demo, the map and HLAE. Click one for details and
   fixes.
+
+## The Shot list
+
+**+ Add shot** makes a camera path, a POV shot or a follow shot. **Play list** plays
+through every take, skipping the gaps between them. The list, the timeline and the
+render queue all use the same order.
+
+- **Reorder:** drag a shot by its number, or press **Alt+↑** and **Alt+↓**.
+  **Sort by time** puts the list in time order once.
+- **Folders:** **New folder** adds one. Drag shots onto it, or right-click a shot
+  and choose **Move to folder**. Click a folder to collapse it, here and on the
+  timeline. Double-click it to rename it.
+- **Delete folder** (right-click) removes only the folder. Its shots stay.
+
+## What the viewport shows
+
+**Show ▾** turns things in the viewport on and off: this round's grenades, dead
+players, map textures, the HUD mock-up, player names and the guides. None of
+these choices affects a recording.
+
+**Player names** writes each living player's name over their head, in their team
+colour. It's off at first.
+
+### Composition guides
+
+Guides are lines over the camera's picture that help you frame a shot. They show
+when you look through a path or a player, and in the preview. They are never
+recorded. **G** turns them on and off. Choose which ones you want under **Show ▾**:
+
+- **Rule of thirds**, **Centre cross**, **Diagonals** and **Golden ratio (phi grid)**.
+- **Safe areas**, the parts of the frame that TV standards keep free for action and
+  for titles.
+- **Level and horizon**, a line along the horizon with the camera's roll and pitch.
+- **Crop** darkens what a 2.39:1, 1.85:1, 4:5, 1:1 or 9:16 cut would remove.
+
+**On Angles tiles too** adds them to the camera tiles of a player shot.
 
 ## The Render workspace
 
@@ -48,10 +85,10 @@ in **Settings > Interface**.
 
 ## Settings
 
-**Settings** (**Ctrl+,**) has pages for Paths, Presets, Keys and Interface, and a
-search box that finds settings, shortcuts and preset names. Interface holds UI
-scale, Reduce motion, the startup animation, map textures, what to do when a
-map is missing, and the update check.
+**Settings** (**Ctrl+,**) has pages for Paths, Presets, Play in CS2, Keys and
+Interface, and a search box that finds settings, shortcuts and preset names.
+Interface holds UI scale, Reduce motion, the startup animation, map textures, what
+to do when a map is missing, and the update check.
 
 ## Projects
 

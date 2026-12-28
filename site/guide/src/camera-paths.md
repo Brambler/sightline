@@ -67,4 +67,5 @@ are drawn as frustums in that shape, and short marks along the curve show speed
 (one every eighth of a second, longer every second).
 
 In the free camera, the preview shows the selected key's view. While you play, or
-with no key selected, it shows the path at the playhead.
+with no key selected, it shows the path at the playhead. To see the path in the game
+itself, use [Play in CS2](check-in-cs2.md#play-in-cs2).

@@ -13,7 +13,7 @@ Switch to it with the **Edit | Render** toggle or **Render…** in the toolbar.
 
 - **Queue** (left). Every path and shot in the Shot list's order, each with a tick
   box. Click one to see it; **All** and **None** tick everything or nothing. **Play
-  queue** plays just the ticked shots.
+  queue** plays just the ticked shots. A folder's tick box covers everything in it.
 - **Viewport.** Looks through the selected shot, letterboxed to the output size.
 - **Output tab.** Format, size, frame rate, the output folder (**Browse…**),
   sound, and "Also make a video" for image sequences. A disk estimate is checked
@@ -24,7 +24,8 @@ Switch to it with the **Edit | Render** toggle or **Render…** in the toolbar.
   why.
 - **Footer.** A readiness line ("Ready · 3 shots · 21 s"), every problem found
   with a **Fix** button where there is one, **Start render in CS2** and **Export
-  campath only**.
+  campath only**. **Test look** and **Test all looks** below it record a short
+  sample first; see [Checking shots in CS2](check-in-cs2.md#test-look).
 
 ## Formats
 

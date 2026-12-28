@@ -39,9 +39,53 @@ presets are saved per Windows user and listed in **Settings > Presets**.
 - **Hidden while recording.** Names over players, X-ray, the demo bar, CS2's
   build number and the FPS and ping readouts. You can also replace player names
   with Player 1, Player 2 and so on.
+- **Depth of field.** Blurs what is behind the focus. See [below](#depth-of-field).
 - **Colour grade.** Brightness, contrast and saturation sliders, and an
   optional `.cube` LUT. FFmpeg applies the grade after CS2 closes, so it shows in
   the render, not in Sightline's viewport.
+
+To check a look in the game before you render, see
+[Checking shots in CS2](check-in-cs2.md).
+
+## Depth of field
+
+Depth of field keeps the camera's subject sharp and blurs what lies behind it.
+ReShade draws it in CS2, so it shows in the render, in Test look and in Play in
+CS2, but not in Sightline's viewport.
+
+**To install ReShade,** click **Install ReShade...** in the **Depth of field** card.
+That opens the HLAE window; click **Install ReShade** there. Sightline downloads
+ReShade 6.9.1, HLAE's ReShade add-on and the blur effect, checks every file, and
+keeps them in its own tools folder. Nothing goes into the game folder. ReShade is
+only loaded when a shot has depth of field on.
+
+**To use it,** tick **Blur what's out of focus**, then set:
+
+- **Focus at:** how far from the camera the picture stays sharp, in game units. A
+  player is 72 units tall.
+- **Blur:** how strong the blur is.
+
+Limits:
+
+- Only what is farther away than the focus blurs. Anything nearer stays sharp, and
+  so does the gun.
+- The focus stays the same for the whole shot.
+- One CS2 launch can only use one setting. Shots with a different focus or blur need
+  separate renders; the checklist says so and offers **Render selected**. Shots
+  without depth of field can go in the same render.
+
+## Custom player names
+
+Give a player another name for this project, for example a nickname:
+
+- In the Render workspace, open **Player names** on the **Look** tab and type it in.
+- Or right-click a player under **Rounds & players** and choose **Rename…**.
+
+The name shows in Sightline, in the HUD mock-up and in recordings. An empty field or
+**Reset** brings the player's own name back. **Replace names with Player 1, Player
+2, …** still covers everyone you haven't renamed. Bots keep their names.
+
+The names are saved in the project file, together with the players' SteamIDs.
 
 ## The HUD mock-up
 
