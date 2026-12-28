@@ -9,7 +9,7 @@ the player to spectate by SteamID, and bots don't have one.
 
 ## Making one
 
-- **+ Add shot** in the Shot schedule: **+ POV shot of…** or **+ Follow shot
+- **+ Add shot** in the Shot list: **+ POV shot of…** or **+ Follow shot
   of…**, then pick a living player. The shot starts at the playhead and lasts
   5 seconds.
 - From a kill: right-click it on the timeline or on **Rounds & players**, and
@@ -20,7 +20,8 @@ the player to spectate by SteamID, and bots don't have one.
   the viewport bar.
 - From [Highlights](highlights.md).
 
-A shot never runs past the player's death; it ends one tick before.
+A shot never runs past the player's death; it ends one tick before at the latest.
+The exception is a follow shot with **Stay on the body after death** ticked.
 
 ## Timing
 

@@ -11,8 +11,8 @@ frames. Every shot in the queue records in one CS2 launch.
 
 Switch to it with the **Edit | Render** toggle or **Render…** in the toolbar.
 
-- **Queue** (left). Every path and shot in demo order, each with a tick box.
-  Click one to see it; **All** and **None** tick everything or nothing. **Play
+- **Queue** (left). Every path and shot in the Shot list's order, each with a tick
+  box. Click one to see it; **All** and **None** tick everything or nothing. **Play
   queue** plays just the ticked shots.
 - **Viewport.** Looks through the selected shot, letterboxed to the output size.
 - **Output tab.** Format, size, frame rate, the output folder (**Browse…**),
@@ -42,13 +42,15 @@ FFmpeg package.
 
 ## What happens when you click Start
 
-1. Sightline saves CS2's settings and checks the installs and the folder. It
-   refuses an output folder inside CS2's install.
+1. Sightline checks the installs and the folder, and keeps a copy of CS2's
+   settings. It refuses an output folder inside CS2's install. If it can't read
+   one of the settings files, it names the file and doesn't start CS2.
 2. CS2 starts through HLAE, windowed, at your output size.
 3. A script plays the demo to each shot, applies its look, and records it with a
    short lead-in. The progress view shows each shot, a bar and the time left.
-4. CS2 closes. Sightline puts back any CS2 settings that changed, including your
-   video settings and crosshair.
+4. CS2 closes. Only then does Sightline put back any CS2 settings that changed,
+   including your video settings and crosshair. If CS2 stays open, for example
+   after you cancel, close it and leave Sightline open for a few seconds.
 5. FFmpeg applies the colour grade and crosshair, converts PNGs, makes the video
    and adds the sound, as needed.
 6. Each shot is checked from the receipts the script wrote: for a camera path,
@@ -70,6 +72,12 @@ or `%TEMP%\Sightline\renders`.
 **Export campath** writes the active path as an HLAE campath file, if you'd rather
 record it yourself with `mirv_campath`. Times in the file are seconds from the
 demo's start (tick ÷ tick rate).
+
+## Recording needs the demo file
+
+If Sightline can't read the demo, it may still open its saved copy of the match.
+You can edit with that copy, but not record. See
+[Troubleshooting](troubleshooting.md#the-status-bar-says-demo-unreadable--saved-copy).
 
 ## Older demos
 

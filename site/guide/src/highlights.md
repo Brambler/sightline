@@ -2,7 +2,9 @@
 
 The **Highlights** page (**Match ▾ > Highlights** in the left panel) finds the
 moments worth filming in the loaded demo, from its kills. Nothing is uploaded or
-guessed: it reads the same kills shown on the timeline.
+guessed: it reads the same kills shown on the timeline. If no kills can be read
+from a demo, the page says so (see
+[Troubleshooting](troubleshooting.md#a-demo-shows-no-kills)).
 
 ## What counts as a moment
 

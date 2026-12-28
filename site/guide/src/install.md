@@ -4,7 +4,7 @@
 
 - Windows 10 or 11 (64-bit), and a GPU with Vulkan or DirectX 12.
 - Counter-Strike 2, installed through Steam.
-- [HLAE](https://github.com/advancedfx/advancedfx) 2.190.0 or newer, to record.
+- [HLAE](https://github.com/advancedfx/advancedfx) 2.191.0 or newer, to record.
   Sightline can install it for you (below).
 
 Optional, but you'll want them:
@@ -26,7 +26,7 @@ Each release is built by GitHub Actions and comes with a `.sha256` file, so you
 can check the download:
 
 ```powershell
-Get-FileHash .\Sightline-0.1.6-x64.msi -Algorithm SHA256
+Get-FileHash .\Sightline-0.1.9-x64.msi -Algorithm SHA256
 ```
 
 The installer adds a Start menu shortcut and opens `.sightline` project files
@@ -60,6 +60,8 @@ point to it in **Settings > Paths**.
 > **CS2 is always started with `-insecure` when Sightline records.** That turns
 > VAC off for that session, so you can't join secured servers until you restart
 > the game normally. This is deliberate and can't be switched off.
+
+Sightline also starts CS2 with its remote console switched off.
 
 ## Updates
 
