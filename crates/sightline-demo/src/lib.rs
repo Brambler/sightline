@@ -3,11 +3,13 @@
 //!
 //! - [`timeline`]: the seekable timeline and its interpolation.
 //! - [`parse`]: awpy to [`Timeline`].
+//! - `event_names`: demos recorded without their event list.
 //! - [`cache`]: the on-disk cache and [`load_or_parse`].
 //! - [`highlights`]: the highlight finder over a [`Timeline`].
 //! - [`ragdoll`]: bodies captured in CS2 after a death, cached per demo.
 
 pub mod cache;
+mod event_names;
 pub mod highlights;
 pub mod parse;
 pub mod ragdoll;

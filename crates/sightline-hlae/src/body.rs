@@ -48,7 +48,7 @@ use anyhow::{Context as _, Result, bail};
 use crate::campath::{CampathPoint, read_campath};
 use crate::cmdline::Cs2CommandLine;
 use crate::guard::{clear_pending, recover_then_persist, touch_pending};
-use crate::launch::{Installs, cs2_pids, cs2_running, launch, quiet};
+use crate::launch::{Installs, cs2_pids, cs2_running, launch_with, quiet};
 
 /// A missing point in the logs.
 const NONE: f64 = -1e6;
@@ -404,7 +404,8 @@ pub fn read_body(dir: &Path, i: usize, attachments: usize, tick_rate: f64) -> Re
 /// CS2 runs). After [`CAPTURE_TIMEOUT`], or once the script is done, CS2
 /// gets [`QUIT_GRACE`] to quit and is then forced to close, so this never
 /// waits forever. A CS2 that hasn't shown up after [`START_WAIT`] is given
-/// up on the same way.
+/// up on the same way. After an error a snapshot may still be in `pending`
+/// (a CS2 was left open): the caller has it put back once no CS2 runs.
 pub fn run_capture(
     installs: &Installs,
     demo: &Path,
@@ -428,12 +429,9 @@ pub fn run_capture(
     )?;
     let mut cmd = Cs2CommandLine::new();
     cmd.push("+mirv_script_load").push_quoted(&plain(&script))?;
-    let (guard, _) = recover_then_persist(pending, &installs.steam_dir, "capture")?;
-    if let Err(e) = launch(installs, &cmd) {
-        // CS2 didn't start for this capture: nothing of ours to put back.
-        let _ = clear_pending(pending);
-        return Err(e);
-    }
+    // The app has told about an earlier copy already (`bodies`).
+    let guard = recover_then_persist(pending, &installs.steam_dir, "capture", |_| ())?;
+    launch_with(installs, &cmd, None, pending)?;
     let began = Instant::now();
     let mut pid = None;
     let mut seen = false;
@@ -457,11 +455,8 @@ pub fn run_capture(
     };
     if !close_cs2(pid) {
         // Putting the files back while CS2 runs would be undone as it quits;
-        // the snapshot stays on disk for the next start.
-        bail!(
-            "CS2 didn't close after the capture; close it, and Sightline puts its settings \
-             back on its next start"
-        );
+        // the snapshot stays on disk, for the caller to have put back.
+        bail!("CS2 didn't close after the capture; close it, and Sightline puts its settings back");
     }
     let restored = dir.join("restored.campath.xml").is_file();
     guard.restore(!restored)?;
@@ -494,7 +489,7 @@ pub fn run_capture(
 /// Wait for the capture's CS2 to quit, forcing it after [`QUIT_GRACE`].
 /// True once no CS2 runs. Without its process id nothing is forced (by name
 /// it could be a CS2 the user started): it gives up instead, and the
-/// snapshot stays for the next launch or start.
+/// snapshot stays until it has closed.
 fn close_cs2(pid: Option<u32>) -> bool {
     let began = Instant::now();
     let mut forced: Option<Instant> = None;

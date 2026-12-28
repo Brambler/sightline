@@ -5,12 +5,14 @@
 //! per-row structs (strings, inventory) never pile up in memory.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 
 use anyhow::{Result, anyhow};
 use awpy::{Context, FieldValue, Parser, PlayerState, ProjectileSelection};
 use sightline_core::TickRate;
 
+use crate::event_names;
 use crate::timeline::{
     AreaEffect, DemoInfo, EffectKind, GrenadeKind, GrenadeTrack, KillEvent, NO_AGENT, Player,
     PlayerSample, RoundSpan, Team, Timeline, TrackPoint, eye_height_guess,
@@ -301,6 +303,46 @@ pub fn read_header(path: &Path) -> Result<DemoHeader> {
 /// [`crate::cache::load_or_parse`].
 pub fn parse_demo(path: &Path) -> Result<Timeline> {
     let parser = awpy("open", Parser::from_file(path))?;
+    let timeline = parse(&parser)?;
+    if !timeline.kills.is_empty() {
+        return Ok(timeline);
+    }
+    // If anything about the names fails, even with a panic, the match still
+    // opens without kills, and `load_or_parse` tries again the next time.
+    let named = catch_unwind(AssertUnwindSafe(|| {
+        let patch = timeline.info.patch_version;
+        let names = event_names::missing(&parser, patch, &timeline).ok()?;
+        drop(parser);
+        if names.is_empty() {
+            return None;
+        }
+        parse(&event_names::named_parser(path, &names).ok()?).ok()
+    }));
+    Ok(named.ok().flatten().unwrap_or(timeline))
+}
+
+/// Parse a demo that was recorded without its event list
+/// (`crate::event_names`), or `None` for any other demo and when `cached`
+/// already has what its events give, which only takes a scan of them.
+///
+/// The demo is read into memory, not mapped: a network drive that goes away
+/// is then an error and not a crash, and `cached` can be used.
+pub(crate) fn parse_unnamed(path: &Path, cached: &Timeline) -> Result<Option<Timeline>> {
+    let names = {
+        let bytes = std::fs::read(path)?;
+        event_names::missing(
+            &Parser::from_bytes(bytes),
+            cached.info.patch_version,
+            cached,
+        )?
+    };
+    if names.is_empty() {
+        return Ok(None);
+    }
+    parse(&event_names::named_parser(path, &names)?).map(Some)
+}
+
+fn parse(parser: &Parser) -> Result<Timeline> {
     let header = awpy("header", parser.file_header())?;
     let info = DemoInfo {
         map_name: header.map_name.unwrap_or_default(),
@@ -326,7 +368,7 @@ pub fn parse_demo(path: &Path) -> Result<Timeline> {
             (tick, s)
         }));
     }
-    merge_body(&mut rows, &mut players, body_chunks(&parser)?);
+    merge_body(&mut rows, &mut players, body_chunks(parser)?);
 
     let proj = awpy(
         "projectiles",

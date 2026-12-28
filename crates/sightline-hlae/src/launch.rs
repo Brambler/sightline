@@ -24,13 +24,16 @@
 //! carries `-insecure`.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::Cs2CommandLine;
+use crate::console_port::check_after_launch;
+use crate::guard::{SettingsGuard, clear_pending, note_other_cs2, touch_pending};
 
 /// HLAE's installer default (research §4).
 pub const DEFAULT_HLAE_DIR: &str = r"C:\Program Files (x86)\HLAE";
@@ -193,19 +196,81 @@ pub fn hlae_args_with(
     a
 }
 
-/// Run HLAE and wait for it to inject and exit.
-pub fn launch(installs: &Installs, cmd: &Cs2CommandLine) -> Result<()> {
-    launch_with(installs, cmd, None)
+/// Run HLAE and wait for it to inject and exit. For the dev probes, which
+/// keep their copy of CS2's settings in memory (`guard`): after a failure
+/// that may have left a CS2 open, this waits for it to close and puts them
+/// back. The app uses [`launch_with`].
+pub fn launch(installs: &Installs, cmd: &Cs2CommandLine, guard: &SettingsGuard) -> Result<()> {
+    check_launch(installs, None)?;
+    let ran = run_hlae(hlae_command(installs, cmd, None), None, cs2_pids, |p, _| {
+        parent_of(p)
+    });
+    if ran.as_ref().map_or_else(|f| f.hlae_ran, |()| true) {
+        check_after_launch();
+    }
+    ran.map_err(|f| {
+        if f.hlae_ran {
+            println!("HLAE failed; close CS2 if it is open, so its settings can be put back");
+            while cs2_running() {
+                std::thread::sleep(HLAE_LOOK);
+            }
+            if let Err(e) = guard.restore(true) {
+                println!("could not put CS2's settings back: {e:#}");
+            }
+        }
+        f.error
+    })
 }
 
 /// [`launch`], with ReShade when given. Refused when ReShade's files are
 /// inside CS2's install, or a `ReShade.ini` beside `cs2.exe` would take
 /// over its configuration (research §33.4).
+///
+/// `pending` is the copy of CS2's settings on disk (`guard`). If HLAE never
+/// ran, nothing changed and the copy goes. **If HLAE ran and failed, it may
+/// have left a CS2 running without its hook** (research §27.11), which saves
+/// its settings as it quits: the copy stays, for the caller to have put back
+/// once no CS2 runs (`guard::wait_tick`).
 pub fn launch_with(
     installs: &Installs,
     cmd: &Cs2CommandLine,
     reshade: Option<&ReShadeLaunch>,
+    pending: &Path,
 ) -> Result<()> {
+    let ran = match check_launch(installs, reshade) {
+        Ok(()) => run_hlae(
+            hlae_command(installs, cmd, reshade),
+            Some(pending),
+            cs2_pids,
+            |p, _| parent_of(p),
+        ),
+        Err(error) => Err(LaunchFailure {
+            hlae_ran: false,
+            error,
+        }),
+    };
+    if ran.as_ref().map_or_else(|f| f.hlae_ran, |()| true) {
+        check_after_launch();
+    }
+    ran.map_err(|f| settle_failure(f, pending))
+}
+
+/// A launch that failed. `hlae_ran`: HLAE was started, so a CS2 may be left.
+#[derive(Debug)]
+struct LaunchFailure {
+    hlae_ran: bool,
+    error: anyhow::Error,
+}
+
+/// Drop the copy of CS2's settings only if HLAE never ran.
+fn settle_failure(f: LaunchFailure, pending: &Path) -> anyhow::Error {
+    if !f.hlae_ran {
+        let _ = clear_pending(pending);
+    }
+    f.error
+}
+
+fn check_launch(installs: &Installs, reshade: Option<&ReShadeLaunch>) -> Result<()> {
     if let Some(r) = reshade {
         for p in [&r.dll, &r.base_dir] {
             if crate::output::in_game_folder(p, &installs.cs2_exe) {
@@ -226,15 +291,103 @@ pub fn launch_with(
     if cs2_running() {
         bail!("CS2 is already running; close it first so HLAE can start it");
     }
-    let status = Command::new(installs.hlae_exe())
-        .args(hlae_args_with(installs, cmd, reshade))
-        .current_dir(&installs.hlae_dir)
-        .status()
-        .with_context(|| format!("starting {}", installs.hlae_exe().display()))?;
-    if !status.success() {
-        bail!("HLAE could not start CS2 (exit status {status})");
-    }
     Ok(())
+}
+
+fn hlae_command(
+    installs: &Installs,
+    cmd: &Cs2CommandLine,
+    reshade: Option<&ReShadeLaunch>,
+) -> Command {
+    let mut c = Command::new(installs.hlae_exe());
+    c.args(hlae_args_with(installs, cmd, reshade))
+        .current_dir(&installs.hlae_dir);
+    c
+}
+
+/// How often [`run_hlae`] looks for the CS2 HLAE started.
+const HLAE_LOOK: Duration = Duration::from_secs(2);
+
+/// Run `hlae` to its end. While it runs, the CS2 it started is noted in
+/// `pending`'s record: HLAE stays open behind an error window until the user
+/// closes it, and CS2 runs meanwhile. Only a CS2 whose parent is this HLAE is
+/// noted as Sightline's; any other is the player's own, and noted as that
+/// (`guard::note_other_cs2`). None is ended. `cs2` gives the running CS2s'
+/// process ids, `parent` a process's parent ([`parent_of`]); it is given
+/// HLAE's id too, for the tests.
+fn run_hlae(
+    mut hlae: Command,
+    pending: Option<&Path>,
+    mut cs2: impl FnMut() -> Result<Vec<u32>>,
+    mut parent: impl FnMut(u32, u32) -> Result<u32>,
+) -> std::result::Result<(), LaunchFailure> {
+    let mut child = match hlae.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(LaunchFailure {
+                hlae_ran: false,
+                error: anyhow::Error::new(e)
+                    .context(format!("starting {}", hlae.get_program().display())),
+            });
+        }
+    };
+    // Still open while we hold `child`, so no other process has its number.
+    let hlae_pid = child.id();
+    let mut ours = None;
+    let mut others: Vec<u32> = Vec::new();
+    let mut unknown: Vec<u32> = Vec::new();
+    let mut look = || {
+        let running = cs2();
+        if let (Ok(pids), Some(dir)) = (&running, pending) {
+            for &p in pids {
+                if ours == Some(p) || others.contains(&p) {
+                    continue;
+                }
+                unknown.retain(|u| *u != p);
+                match parent(p, hlae_pid) {
+                    Ok(h) if h == hlae_pid => ours = Some(p),
+                    Ok(_) if note_other_cs2(dir).is_ok() => others.push(p),
+                    // Not noted, or can't tell: again at the next look, and
+                    // below.
+                    _ => unknown.push(p),
+                }
+            }
+            if ours.is_some_and(|p| pids.contains(&p)) {
+                let _ = touch_pending(dir, ours);
+            }
+        }
+        // "Can't tell" counts as open.
+        running.map_or(true, |p| !p.is_empty())
+    };
+    let mut looked = Instant::now();
+    let error = loop {
+        match child.try_wait() {
+            Ok(Some(s)) if s.success() => return Ok(()),
+            Ok(Some(s)) => break anyhow::anyhow!("HLAE could not start CS2 ({s})"),
+            Ok(None) => {}
+            Err(e) => break anyhow::Error::new(e).context("waiting for HLAE"),
+        }
+        if looked.elapsed() >= HLAE_LOOK {
+            look();
+            looked = Instant::now();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let error = if look() && pending.is_some() {
+        anyhow::anyhow!(
+            "{error:#}. CS2 may be open without it: close CS2 while Sightline is open, and \
+             Sightline puts its settings back"
+        )
+    } else {
+        error
+    };
+    if let (false, Some(dir)) = (unknown.is_empty(), pending) {
+        let _ = note_other_cs2(dir);
+    }
+    Err(LaunchFailure {
+        hlae_ran: true,
+        error,
+    })
 }
 
 /// A console tool, without flashing a console window.
@@ -279,6 +432,38 @@ pub fn cs2_pids() -> Result<Vec<u32>> {
         }
     }
     Err(last.unwrap_or_else(|| anyhow::anyhow!("tasklist failed")))
+}
+
+/// How long Windows may take to name a process's parent. The launch waits
+/// for it, so past this it counts as "can't tell".
+const PARENT_WAIT: Duration = Duration::from_secs(5);
+
+/// The id of the process that started process `pid`, from Windows.
+fn parent_of(pid: u32) -> Result<u32> {
+    let mut ask = quiet("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command"])
+        .arg(format!(
+            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').ParentProcessId"
+        ))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("asking which program started CS2")?;
+    let began = Instant::now();
+    while ask.try_wait()?.is_none() {
+        if began.elapsed() >= PARENT_WAIT {
+            let _ = ask.kill();
+            let _ = ask.wait();
+            bail!("Windows didn't say which program started CS2");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let out = ask.wait_with_output()?;
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .context("asking which program started CS2")
 }
 
 /// `tasklist`'s answer: the CS2 process ids, or an error if it failed.
@@ -330,6 +515,9 @@ fn parse_reg_sz(out: &str, name: &str) -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guard::{Waited, wait_tick};
+    use crate::test_dir::TestDir;
+    use std::cell::Cell;
 
     fn installs() -> Installs {
         Installs {
@@ -357,7 +545,7 @@ mod tests {
                 "-programPath",
                 r"C:\Steam\cs2.exe",
                 "-cmdLine",
-                "-steam -insecure -console -sw -w 1920 -h 1080",
+                "-steam -insecure -novconsole -console -sw -w 1920 -h 1080",
                 "-addEnv",
                 r"SteamPath=C:\Steam",
                 "-addEnv",
@@ -399,11 +587,186 @@ mod tests {
             a.last().unwrap(),
             r"RESHADE_BASE_PATH_OVERRIDE=C:\T\session"
         );
-        assert!(a.contains(&"-steam -insecure -console -sw -w 1920 -h 1080".to_string()));
+        assert!(
+            a.contains(&"-steam -insecure -novconsole -console -sw -w 1920 -h 1080".to_string())
+        );
         assert_eq!(
             hlae_args_with(&installs(), &Cs2CommandLine::new(), None),
             hlae_args(&installs(), &Cs2CommandLine::new())
         );
+    }
+
+    /// Stands in for HLAE: ends with `code`, after about `secs` seconds.
+    fn stand_in(code: i32, secs: u32) -> Command {
+        let mut c = quiet("cmd");
+        c.arg("/c");
+        if secs > 0 {
+            c.args([
+                "ping",
+                "-n",
+                &(secs + 1).to_string(),
+                "127.0.0.1",
+                ">nul",
+                "&",
+            ]);
+        }
+        c.args(["exit", &code.to_string()]);
+        c.stdout(Stdio::null());
+        c
+    }
+
+    /// HLAE fails after `secs` seconds. `cs2` gives the CS2s at each look
+    /// (from 1), `parent` who started one, given HLAE's own id.
+    fn failing(
+        secs: u32,
+        pending: &Path,
+        cs2: impl Fn(u32) -> Vec<u32>,
+        parent: impl Fn(u32, u32) -> Result<u32>,
+    ) -> LaunchFailure {
+        let look = Cell::new(0);
+        run_hlae(
+            stand_in(1, secs),
+            Some(pending),
+            || {
+                look.set(look.get() + 1);
+                Ok(cs2(look.get()))
+            },
+            parent,
+        )
+        .unwrap_err()
+    }
+
+    /// A Steam folder with one settings file and its copy in `guard`.
+    fn kept_settings(root: &Path) -> (PathBuf, PathBuf) {
+        let cfg = root.join("steam/userdata/1/730/local/cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let video = cfg.join(crate::guard::VIDEO);
+        std::fs::write(&video, "user video").unwrap();
+        let pending = root.join("guard");
+        SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
+            .persist(&pending, "render", None)
+            .unwrap();
+        (video, pending)
+    }
+
+    #[test]
+    fn a_launch_that_never_ran_hlae_drops_the_copy_and_changes_nothing() {
+        let root = TestDir::new("launch-never");
+        let (video, pending) = kept_settings(&root);
+        let missing = Command::new(root.join("HLAE.exe"));
+        let f = run_hlae(
+            missing,
+            Some(&pending),
+            || panic!("no look"),
+            |_, _| panic!("no look"),
+        )
+        .unwrap_err();
+        assert!(!f.hlae_ran);
+        let e = settle_failure(f, &pending);
+        assert!(format!("{e:#}").contains("starting"), "{e:#}");
+        assert!(!pending.exists());
+        assert_eq!(std::fs::read_to_string(video).unwrap(), "user video");
+    }
+
+    #[test]
+    fn settings_come_back_when_hlae_fails_and_leaves_cs2_running() {
+        let root = TestDir::new("launch-left");
+        let (video, pending) = kept_settings(&root);
+        let f = failing(1, &pending, |_| vec![42], |_, hlae| Ok(hlae));
+        assert!(f.hlae_ran);
+        let e = settle_failure(f, &pending);
+        assert!(format!("{e:#}").contains("close CS2"), "{e:#}");
+        let (_, record) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
+        assert_eq!(record.cs2_pid, Some(42), "so the waiter keeps it touched");
+
+        // CS2 stays open, then writes its settings as it quits.
+        let stamp = record.created;
+        assert_eq!(
+            wait_tick(&pending, stamp, Ok(vec![42])).unwrap(),
+            Waited::Touched
+        );
+        std::fs::write(&video, "cs2 video").unwrap();
+        let Waited::Recovered(r) = wait_tick(&pending, stamp, Ok(Vec::new())).unwrap() else {
+            panic!("put back")
+        };
+        assert_eq!(r.restored, vec![video.clone()]);
+        assert_eq!(std::fs::read_to_string(video).unwrap(), "user video");
+        assert!(!pending.exists());
+    }
+
+    #[test]
+    fn a_cs2_seen_only_while_hlae_shows_its_error_is_noted_too() {
+        let root = TestDir::new("launch-window");
+        let (_, pending) = kept_settings(&root);
+        let (_, early) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
+        // Open at the first look, closed by the last.
+        let open_once = |look| if look == 1 { vec![42] } else { Vec::new() };
+        let f = failing(4, &pending, open_once, |_, hlae| Ok(hlae));
+        assert!(!format!("{:#}", f.error).contains("close CS2"));
+        settle_failure(f, &pending);
+        let (_, record) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
+        assert_eq!(record.cs2_pid, Some(42));
+        assert!(record.seen > early.seen, "and when it was seen");
+        assert!(!record.other_cs2);
+    }
+
+    #[test]
+    fn a_players_own_cs2_is_never_taken_for_hlaes() {
+        let root = TestDir::new("launch-players");
+        let (video, pending) = kept_settings(&root);
+        // HLAE made no CS2; the player opened one behind its error window.
+        let f = failing(3, &pending, |_| vec![8], |_, hlae| Ok(hlae + 1));
+        settle_failure(f, &pending);
+        let (_, record) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
+        assert_eq!((record.cs2_pid, record.other_cs2), (None, true));
+        std::fs::write(&video, "the player's change").unwrap();
+        let done = wait_tick(&pending, record.created, Ok(Vec::new())).unwrap();
+        let Waited::Recovered(r) = done else {
+            panic!("settled")
+        };
+        assert_eq!(r.kept, vec![video.clone()]);
+        assert_eq!(
+            std::fs::read_to_string(&video).unwrap(),
+            "the player's change"
+        );
+
+        // Windows can't say who started it: no id is noted, and it counts as
+        // the player's.
+        let root = TestDir::new("launch-unknown");
+        let (_, pending) = kept_settings(&root);
+        let f = failing(1, &pending, |_| vec![8], |_, _| bail!("no answer"));
+        settle_failure(f, &pending);
+        let (_, record) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
+        assert_eq!((record.cs2_pid, record.other_cs2), (None, true));
+    }
+
+    #[test]
+    fn windows_says_which_process_started_another() {
+        let mut child = stand_in(0, 20).spawn().unwrap();
+        let parent = parent_of(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(parent.unwrap(), std::process::id());
+    }
+
+    #[test]
+    fn hlae_that_works_leaves_the_copy_for_the_session() {
+        let root = TestDir::new("launch-works");
+        let (_, pending) = kept_settings(&root);
+        run_hlae(
+            stand_in(0, 0),
+            Some(&pending),
+            || Ok(Vec::new()),
+            |_, _| panic!("no CS2"),
+        )
+        .unwrap();
+        assert!(SettingsGuard::load_pending(&pending).unwrap().is_some());
+        // Can't tell whether a CS2 is left: treated as open, copy kept.
+        let cant = || bail!("tasklist");
+        let f = run_hlae(stand_in(1, 0), Some(&pending), cant, |_, _| panic!("no id")).unwrap_err();
+        assert!(format!("{:#}", settle_failure(f, &pending)).contains("close CS2"));
+        assert!(SettingsGuard::load_pending(&pending).unwrap().is_some());
     }
 
     #[test]

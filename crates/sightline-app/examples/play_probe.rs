@@ -51,7 +51,7 @@ use sightline_demo::timeline::{PlayerPose, Timeline};
 use sightline_hlae::guard::{
     SettingsGuard, clear_pending, default_pending_dir, recover_before_launch, touch_pending,
 };
-use sightline_hlae::launch::{InstallPaths, Installs, cs2_pids, cs2_running, launch, quiet};
+use sightline_hlae::launch::{InstallPaths, Installs, cs2_pids, cs2_running, launch_with, quiet};
 use sightline_hlae::output::strip_verbatim;
 use sightline_hlae::preview::{
     Ack, Message, PreviewOptions, Session, live_path, live_shot, new_session_dir, play_path,
@@ -247,7 +247,7 @@ fn main() -> Result<()> {
     let out = strip_verbatim(&std::fs::canonicalize(&out)?);
     let installs = Installs::locate(&InstallPaths::default())?;
     let before = settings_files(&installs.steam_dir);
-    let guard = SettingsGuard::snapshot(&installs.steam_dir);
+    let guard = SettingsGuard::snapshot(&installs.steam_dir)?;
     // The real persisted guard, into the probe's folder (not Sightline's).
     let pending = out.join("guard");
     guard.persist(&pending, "preview", None)?;
@@ -261,10 +261,9 @@ fn main() -> Result<()> {
     );
     let cmd = s.command_line(1280, 720)?;
     println!("launching CS2 through HLAE");
-    if let Err(e) = launch(&installs, &cmd) {
-        let _ = clear_pending(&pending);
-        return Err(e);
-    }
+    // After a failure that left CS2 open, the copy stays in the output folder.
+    launch_with(&installs, &cmd, None, &pending)
+        .context("run play_probe again with the same --out once CS2 has closed")?;
     // Tell the copy on disk CS2 is still running, as the app does, so files
     // CS2 writes as it quits never look like the user's own later edits.
     let stop_touch = Arc::new(AtomicBool::new(false));

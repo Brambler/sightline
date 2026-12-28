@@ -218,6 +218,8 @@ pub enum GuardStage {
     Waiting(usize),
     /// These files were put back (empty: none had changed).
     Restored(Vec<PathBuf>),
+    /// CS2 couldn't be closed: `preview::put_back_when_closed` waits for it.
+    Left,
     Failed(String),
 }
 
@@ -603,21 +605,22 @@ fn run_render(req: Request, shared: &Shared) {
     info!("CS2 command line: {cmd}");
     set(&shared.stage, RenderStage::Launching { dir: dir.clone() });
     // On disk too, so a Sightline that dies mid-render still puts the
-    // settings back on its next start (`preview::recover_at_start`). A copy
+    // settings back on its next start (`preview::recover_at_start`), and one
+    // that lives on once a CS2 it couldn't close has. A copy
     // an earlier session left goes back first (refused while a CS2 runs),
     // also in headless renders, which skip the recovery at start.
     let pending = default_pending_dir();
     if shared.cancel.load(Ordering::Relaxed) {
         return fail(Some(&dir), anyhow::anyhow!("Cancelled before CS2 started"));
     }
-    let guard = match recover_then_persist(&pending, &installs.steam_dir, "render") {
-        Ok((guard, _)) => guard,
+    let told = crate::preview::note_recovery;
+    let guard = match recover_then_persist(&pending, &installs.steam_dir, "render", told) {
+        Ok(guard) => guard,
         Err(e) => return fail(Some(&dir), e),
     };
-    if let Err(e) = launch_with(&installs, &cmd, reshade.as_ref()) {
-        // CS2 didn't start for this render (it may already have been
-        // running), so there is nothing of ours to put back.
-        let _ = clear_pending(&pending);
+    if let Err(e) = launch_with(&installs, &cmd, reshade.as_ref(), &pending) {
+        // Before the failure shows: a headless render waits for it.
+        crate::preview::put_back_when_closed();
         return fail(Some(&dir), e);
     }
     set(&shared.guard, GuardStage::Waiting(guard.len()));
@@ -642,7 +645,7 @@ fn run_render(req: Request, shared: &Shared) {
     // one does), so the first one seen is ours. Only it is ever closed.
     let mut cs2_pid: Option<u32> = None;
     // Closing failed (no process id, or it wouldn't go): the snapshot stays
-    // on disk for the next start.
+    // on disk until CS2 has closed.
     let mut stuck = false;
     let outcome = loop {
         std::thread::sleep(POLL);
@@ -751,7 +754,8 @@ fn run_render(req: Request, shared: &Shared) {
     }
     if stuck {
         // Putting the files back while CS2 runs would be undone as it quits.
-        set(&shared.guard, GuardStage::Failed(CS2_STUCK.into()));
+        crate::preview::put_back_when_closed();
+        set(&shared.guard, GuardStage::Left);
         set(
             &shared.stage,
             RenderStage::Failed {
@@ -899,8 +903,7 @@ pub const TEST_NEEDS_FFMPEG: &str =
 const TEST_SPACE_SLACK: u64 = 1 << 30;
 
 /// Why a run's CS2 was left running.
-const CS2_STUCK: &str =
-    "CS2 didn't close; close it, and Sightline puts its settings back on its next start";
+const CS2_STUCK: &str = "CS2 didn't close; close it, and Sightline puts its settings back";
 
 /// Note the process id of the CS2 this run started, the first time one is
 /// seen, and keep it in the settings snapshot's record.
@@ -1371,7 +1374,8 @@ pub fn report_lines(r: &RenderReport) -> Vec<String> {
                 "Recorded t {:.4} to {:.4} s (shot {:.4} to {:.4} s)",
                 r.first_frame, r.last_frame, r.start_time, r.end_time
             ),
-            "View: on the player's eyes every frame".into(),
+            "View: on the player's eyes every frame, apart from CS2's short dip after a landing"
+                .into(),
         ]
     } else {
         vec![frames]
@@ -1473,6 +1477,9 @@ pub fn guard_line(g: &GuardStage) -> Option<String> {
             "Game settings: put back {}",
             files.iter().map(name).collect::<Vec<_>>().join(", ")
         )),
+        GuardStage::Left => {
+            Some("Game settings: CS2 was left open; they go back once it closes".into())
+        }
         GuardStage::Failed(e) => Some(format!("Game settings: could not put back ({e})")),
     }
 }
@@ -1577,7 +1584,7 @@ fn headless_render(
     }
     // Quit only once the game's settings are back.
     match rec.guard() {
-        GuardStage::Waiting(_) => {
+        g if matches!(g, GuardStage::Waiting(_)) || crate::preview::putting_back() => {
             if !h.waiting_said {
                 h.waiting_said = true;
                 println!("waiting for CS2 to close so its settings can be put back");
@@ -1585,10 +1592,13 @@ fn headless_render(
             return;
         }
         g => {
-            if let Some(line) = guard_line(&g) {
+            // Waited for above, so its own line is out of date.
+            if matches!(g, GuardStage::Left) {
+                println!("Game settings: CS2 has closed; the log says what was put back");
+            } else if let Some(line) = guard_line(&g) {
                 println!("{line}");
             }
-            if matches!(g, GuardStage::Failed(_)) {
+            if matches!(g, GuardStage::Failed(_) | GuardStage::Left) {
                 h.code = 1;
             }
         }

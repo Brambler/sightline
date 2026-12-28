@@ -6,6 +6,7 @@
 //! - [`cfg`]: users' own `.cfg` files, split and checked for a render.
 //! - [`cmdline`]: the command line HLAE hands to CS2. **CS2 started with
 //!   HLAE always gets `-insecure`**, and only [`Cs2CommandLine`] builds it.
+//! - [`console_port`]: checks that CS2's remote console is off.
 //! - [`guard`]: game settings files copied before a render and put back
 //!   after it.
 //! - [`ffmpeg`]: HLAE's FFmpeg, found as HLAE finds it, and turning an
@@ -32,6 +33,7 @@ pub mod body;
 pub mod campath;
 pub mod cfg;
 pub mod cmdline;
+pub mod console_port;
 pub mod ffmpeg;
 pub mod guard;
 pub mod launch;

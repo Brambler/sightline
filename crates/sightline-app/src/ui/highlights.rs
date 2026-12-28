@@ -87,6 +87,10 @@ pub fn tab(
 ) {
     let all = st.moments(tl);
     section(ui, "HIGHLIGHTS", &all.len().to_string());
+    if tl.kills.is_empty() {
+        ui.weak(super::NO_KILLS);
+        return;
+    }
     if all.is_empty() {
         ui.weak("No highlights in this demo: no round has a multi-kill, clutch or special kill.");
         return;

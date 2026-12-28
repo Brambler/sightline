@@ -246,6 +246,9 @@ fn capture(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let dir = sightline_hlae::body::capture_dir(&std::env::temp_dir().join("Sightline"), stamp);
+    // Before the capture's own, so what it did with an earlier copy is told.
+    let pending = sightline_hlae::guard::default_pending_dir();
+    crate::preview::note_recovery(sightline_hlae::guard::recover_before_launch(&pending)?);
     let out = run_capture(
         &installs,
         demo,
@@ -253,8 +256,11 @@ fn capture(
         &ATTACHMENTS,
         std::slice::from_ref(job),
         &dir,
-        &sightline_hlae::guard::default_pending_dir(),
+        &pending,
     );
+    if out.is_err() {
+        crate::preview::put_back_when_closed();
+    }
     // The folder's script names the player's SteamID; nothing is kept.
     let _ = std::fs::remove_dir_all(&dir);
     out

@@ -18,6 +18,8 @@
 //!     receipt_view.campath.xml  the view the game rendered, per frame
 //!     receipt_clock.campath.xml demo time / tick / curtime, per frame
 //!     done.campath.xml | failed-<why>.campath.xml
+//!     view-side<u>-down<u>-tick<t>.campath.xml
+//!                               a POV shot that failed off the eyes
 //!     take\take0000\           HLAE's recording:
 //!       video.mp4                a video preset's file, or
 //!       00000.tga, ...           an image sequence (research §15)
@@ -876,7 +878,7 @@ impl RenderJob {
     /// Where this shot is. A shot with no marker is still to come.
     pub fn poll(&self) -> RenderState {
         if let Some(code) = failure(&self.dir) {
-            return RenderState::Failed(failure_text(&code));
+            return RenderState::Failed(shot_failure_text(&self.dir, &code));
         }
         if !self.dir.join(DONE).is_file() {
             return RenderState::Running;
@@ -1376,7 +1378,8 @@ pub enum RenderState {
 pub struct RenderReport {
     /// The shot's frame rate (the project's, or a POV shot's own).
     pub fps: f64,
-    /// A POV shot: the script checked every frame was the player's eyes,
+    /// A POV shot: the script checked every frame was the player's eyes
+    /// (or in CS2's short dip under them after a landing, research §22.15),
     /// so there is no pose against the preview (research §22).
     pub pov: bool,
     pub frames: usize,
@@ -1748,6 +1751,37 @@ fn find_video(take: &Path) -> Option<PathBuf> {
     None
 }
 
+/// [`failure_text`], with how far off the view was if the script noted it
+/// (`view-side<u>-down<u>-tick<t>.campath.xml`).
+fn shot_failure_text(dir: &Path, code: &str) -> String {
+    let text = failure_text(code);
+    if code != "pov-view" {
+        return text;
+    }
+    let off = fs::read_dir(dir).ok().and_then(|files| {
+        files.flatten().find_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rest = name
+                .strip_prefix("view-side")?
+                .strip_suffix(".campath.xml")?;
+            let (side, rest) = rest.split_once("-down")?;
+            let (down, tick) = rest.split_once("-tick")?;
+            let number = |s: &str| s.parse::<f64>().ok().filter(|n| n.is_finite());
+            Some((number(side)?, number(down)?, number(tick)?))
+        })
+    });
+    match off {
+        Some((side, down, tick)) => {
+            let way = if down < 0.0 { "above" } else { "below" };
+            format!(
+                "{text}: {side:.1} units beside and {:.1} {way} them at tick {tick}",
+                down.abs()
+            )
+        }
+        None => text,
+    }
+}
+
 /// Words for a `failed-<code>` marker from the script.
 fn failure_text(code: &str) -> String {
     match code {
@@ -1772,6 +1806,33 @@ fn failure_text(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_view_off_the_eyes_says_how_far_and_where() {
+        let dir = TestDir::new("render-view-off");
+        let plain = "the view left the player's eyes during the POV shot";
+        assert_eq!(shot_failure_text(&dir, "pov-view"), plain);
+        let mark = |name: &str| fs::write(dir.join(name), "").unwrap();
+        mark("view-sideNaN-downNaN-tick5.campath.xml");
+        assert_eq!(shot_failure_text(&dir, "pov-view"), plain);
+        fs::remove_file(dir.join("view-sideNaN-downNaN-tick5.campath.xml")).unwrap();
+        mark("view-side33.4-down10.5-tick66656.campath.xml");
+        assert_eq!(
+            shot_failure_text(&dir, "pov-view"),
+            format!("{plain}: 33.4 units beside and 10.5 below them at tick 66656")
+        );
+        assert_eq!(
+            shot_failure_text(&dir, "pov-dead"),
+            failure_text("pov-dead")
+        );
+        fs::remove_file(dir.join("view-side33.4-down10.5-tick66656.campath.xml")).unwrap();
+        mark("view-side0.0-down-1.4-tick9.campath.xml");
+        assert_eq!(
+            shot_failure_text(&dir, "pov-view"),
+            format!("{plain}: 0.0 units beside and 1.4 above them at tick 9")
+        );
+    }
+
     use crate::test_dir::TestDir;
     use sightline_core::path::{CameraKey, DEFAULT_FOV};
     use sightline_core::quat::QEulerAngles;
@@ -2302,7 +2363,9 @@ mod tests {
 
         let cmd = batch.command_line().unwrap().to_string();
         assert!(
-            cmd.starts_with("-steam -insecure -console -sw -w 2560 -h 1440 +mirv_script_load \""),
+            cmd.starts_with(
+                "-steam -insecure -novconsole -console -sw -w 2560 -h 1440 +mirv_script_load \""
+            ),
             "{cmd}"
         );
         assert!(cmd.ends_with("render.js\""));

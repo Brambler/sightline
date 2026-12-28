@@ -506,8 +506,8 @@ fn main() -> Result<()> {
     println!("probe folder {}", out.display());
     println!("CS2 command line: {cmd}");
     println!("launching CS2 through HLAE");
-    let guard = SettingsGuard::snapshot(&installs.steam_dir);
-    launch(&installs, &cmd)?;
+    let guard = SettingsGuard::snapshot(&installs.steam_dir)?;
+    launch(&installs, &cmd, &guard)?;
 
     let began = Instant::now();
     let mut seen = false;

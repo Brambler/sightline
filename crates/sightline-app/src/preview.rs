@@ -51,7 +51,7 @@
 //!   by itself).
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -62,8 +62,8 @@ use bevy::prelude::{
 use sightline_core::visuals::DepthOfField;
 use sightline_core::{CameraPath, PovShot};
 use sightline_hlae::guard::{
-    Recovery, Waited, clear_pending, default_pending_dir, pending_stamp, recover_then_persist,
-    touch_pending, wait_tick,
+    RECORD, Recovery, Waited, clear_pending, default_pending_dir, own_pending, pending_stamp,
+    put_kept_back, recover_then_persist, touch_pending, wait_tick,
 };
 use sightline_hlae::launch::{InstallPaths, Installs, cs2_pids, cs2_running, launch_with, quiet};
 use sightline_hlae::preview::{
@@ -384,6 +384,11 @@ pub struct Preview {
     pub relaunch: bool,
     /// Play the selection once CS2 has closed ([`Want::Relaunch`]).
     replay: bool,
+    /// Which of CS2's settings to use, still to be answered, the oldest
+    /// first ([`settings_prompt`]).
+    settings_questions: Vec<SettingsQuestion>,
+    /// Putting the settings from before back.
+    settings_worker: Option<std::thread::JoinHandle<anyhow::Result<Vec<PathBuf>>>>,
 }
 
 impl Preview {
@@ -462,11 +467,61 @@ pub fn recovering() -> bool {
     RECOVERING.load(Ordering::SeqCst)
 }
 
-/// What a recovery at start did, for a toast.
-#[derive(Resource, Default)]
-struct RecoveryNote(Arc<Mutex<Option<Recovered>>>);
+/// What waiters and launches found, for a toast or the question
+/// ([`settings_prompt`]).
+static RECOVERY_NOTES: Mutex<Vec<Recovered>> = Mutex::new(Vec::new());
 
-/// What the check at start found.
+/// What a launch or a waiter did with an earlier copy of CS2's settings:
+/// logged, and told the player.
+pub fn note_recovery(r: Option<Recovery>) {
+    let Some(r) = r else {
+        return;
+    };
+    for p in &r.restored {
+        info!("put back {} (left by an earlier {})", p.display(), r.what);
+    }
+    if let Some(d) = &r.kept_dir {
+        warn!(
+            "CS2's settings changed after an earlier {} and were left as they are; copies from \
+             before it are in {}",
+            r.what,
+            d.display()
+        );
+    }
+    lock(&RECOVERY_NOTES).push(Recovered::Done(r));
+}
+
+/// How many waiters started by [`put_back_when_closed`] run.
+static PUTTING_BACK: AtomicUsize = AtomicUsize::new(0);
+
+/// A CS2 this Sightline started is still open and its settings wait for it.
+/// A headless render doesn't quit before they are back.
+pub fn putting_back() -> bool {
+    PUTTING_BACK.load(Ordering::SeqCst) > 0
+}
+
+/// Have this Sightline's copy of CS2's settings put back once no CS2 runs:
+/// HLAE failed after it had started one, or a CS2 couldn't be closed.
+/// Nothing to do when there is none, or only another Sightline's. Nothing is
+/// ended here.
+pub fn put_back_when_closed() {
+    let dir = default_pending_dir();
+    let Some(stamp) = own_pending(&dir) else {
+        return;
+    };
+    PUTTING_BACK.fetch_add(1, Ordering::SeqCst);
+    let spawned = std::thread::Builder::new()
+        .name("sightline-guard-wait".into())
+        .spawn(move || {
+            wait_and_put_back(&dir, Some(stamp), || {});
+            PUTTING_BACK.fetch_sub(1, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        PUTTING_BACK.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// What a waiter found.
 enum Recovered {
     Done(Recovery),
     Failed(String),
@@ -492,69 +547,182 @@ const RECOVERY_POLL: Duration = Duration::from_secs(2);
 /// because a CS2 runs, and every launch's own recovery takes the same lock.
 /// The thread is never joined: exiting leaves the snapshot pending, as
 /// before.
-fn recover_at_start(mut commands: bevy::prelude::Commands) {
+fn recover_at_start() {
     let dir = default_pending_dir();
     if !dir.join(sightline_hlae::guard::RECORD).is_file() {
         return;
     }
     RECOVERING.store(true, Ordering::SeqCst);
-    let note = RecoveryNote::default();
-    let out = note.0.clone();
-    commands.insert_resource(note);
     let spawned = std::thread::Builder::new()
         .name("sightline-guard-recovery".into())
         .spawn(move || {
-            let failed = |e: anyhow::Error| {
-                warn!("could not put back CS2's settings from an earlier session: {e:#}");
-                *lock(&out) = Some(Recovered::Failed(format!("{e:#}")));
-            };
-            let started = match pending_stamp(&dir) {
-                Ok(Some(s)) => s,
-                Ok(None) => return RECOVERING.store(false, Ordering::SeqCst),
-                Err(e) => {
-                    RECOVERING.store(false, Ordering::SeqCst);
-                    return failed(e);
-                }
-            };
-            let mut first = true;
-            let mut touch_failed = false;
-            loop {
-                let step = wait_tick(&dir, started, cs2_pids());
-                if first {
-                    RECOVERING.store(false, Ordering::SeqCst);
-                }
-                match step {
-                    Ok(Waited::Stopped) => return,
-                    // Goes on: the next tick tries again.
-                    Ok(Waited::TouchFailed(why)) => {
-                        if !std::mem::replace(&mut touch_failed, true) {
-                            warn!("could not note that CS2 still runs: {why}");
-                        }
-                        if first {
-                            *lock(&out) = Some(Recovered::Cs2Running);
-                        }
-                    }
-                    Ok(Waited::Recovered(r)) => {
-                        for p in &r.restored {
-                            info!("put back {} (left by an earlier {})", p.display(), r.what);
-                        }
-                        *lock(&out) = Some(Recovered::Done(r));
-                        return;
-                    }
-                    Ok(Waited::Touched | Waited::Waiting) if first => {
-                        info!("an earlier session's CS2 settings wait until CS2 closes");
-                        *lock(&out) = Some(Recovered::Cs2Running);
-                    }
-                    Ok(Waited::Touched | Waited::Waiting) => {}
-                    Err(e) => return failed(e),
-                }
-                first = false;
-                std::thread::sleep(RECOVERY_POLL);
-            }
+            let done = || RECOVERING.store(false, Ordering::SeqCst);
+            wait_and_put_back(&dir, None, done);
+            done();
         });
     if spawned.is_err() {
         RECOVERING.store(false, Ordering::SeqCst);
     }
+}
+
+/// How often in a row the waiter may fail before it leaves the copy for the
+/// next start: Steam's sync can hold a file just as CS2 quits.
+const RECOVERY_TRIES: u32 = 5;
+
+/// The waiter's loop: put the copy in `dir` back once no CS2 runs, and say
+/// what happened in [`RECOVERY_NOTES`]. `stamp`: the copy it is for, or the
+/// one that is there. `looked` runs after each look.
+fn wait_and_put_back(dir: &std::path::Path, stamp: Option<u64>, looked: impl Fn()) {
+    let failed = |e: anyhow::Error| {
+        warn!("could not put back CS2's settings from an earlier session: {e:#}");
+        lock(&RECOVERY_NOTES).push(Recovered::Failed(format!("{e:#}")));
+    };
+    let started = match stamp.map_or_else(|| pending_stamp(dir), |s| Ok(Some(s))) {
+        Ok(Some(s)) => s,
+        Ok(None) => return,
+        Err(e) => return failed(e),
+    };
+    let mut first = true;
+    let mut touch_failed = false;
+    let mut errors = 0;
+    loop {
+        let step = wait_tick(dir, started, cs2_pids());
+        looked();
+        errors = if step.is_err() { errors + 1 } else { 0 };
+        match step {
+            Ok(Waited::Stopped) => return,
+            // Goes on: the next tick tries again.
+            Ok(Waited::TouchFailed(why)) => {
+                if !std::mem::replace(&mut touch_failed, true) {
+                    warn!("could not note that CS2 still runs: {why}");
+                }
+                if first {
+                    lock(&RECOVERY_NOTES).push(Recovered::Cs2Running);
+                }
+            }
+            Ok(Waited::Recovered(r)) => return note_recovery(Some(r)),
+            Ok(Waited::Touched | Waited::Waiting) if first => {
+                info!("an earlier session's CS2 settings wait until CS2 closes");
+                lock(&RECOVERY_NOTES).push(Recovered::Cs2Running);
+            }
+            Ok(Waited::Touched | Waited::Waiting) => {}
+            Err(e) if errors >= RECOVERY_TRIES => return failed(e),
+            Err(_) => {}
+        }
+        first = false;
+        std::thread::sleep(RECOVERY_POLL);
+    }
+}
+
+/// Settings files nobody can tell whose changes they hold
+/// ([`Recovery::kept`]).
+struct SettingsQuestion {
+    /// Where the copies from before are.
+    dir: PathBuf,
+    /// When they were made (unix seconds).
+    created: u64,
+    files: Vec<PathBuf>,
+}
+
+/// Which version of CS2's settings does the player want? Both are kept
+/// either way. Not while a CS2 session has its own copy (a render runs, say):
+/// the question comes once that is over.
+pub fn settings_prompt(ctx: &bevy_egui::egui::Context, preview: &mut Preview, toasts: &mut Toasts) {
+    if preview
+        .settings_worker
+        .as_ref()
+        .is_some_and(std::thread::JoinHandle::is_finished)
+        && let Some(done) = preview.settings_worker.take()
+    {
+        match done.join() {
+            Ok(Ok(files)) => {
+                for p in &files {
+                    info!("put back {} (chosen)", p.display());
+                }
+                preview.settings_questions.remove(0);
+                toasts.push("CS2's settings from before are back.".to_owned(), false);
+            }
+            // The question stays, to try again.
+            Ok(Err(e)) => toasts.push(format!("Couldn't put CS2's settings back: {e:#}"), true),
+            Err(_) => toasts.push("Couldn't put CS2's settings back.".to_owned(), true),
+        }
+    }
+    let Some(q) = preview.settings_questions.first() else {
+        return;
+    };
+    if default_pending_dir().join(RECORD).is_file() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    match settings_question(ctx, q, now, preview.settings_worker.is_some()) {
+        None => {}
+        Some(false) => {
+            preview.settings_questions.remove(0);
+        }
+        Some(true) => {
+            let (dir, files) = (q.dir.clone(), q.files.clone());
+            preview.settings_worker = Some(std::thread::spawn(move || {
+                put_kept_back(&dir, &files, &default_pending_dir(), cs2_running())
+            }));
+        }
+    }
+}
+
+/// What the files hold, in the player's words.
+fn settings_in(files: &[PathBuf]) -> String {
+    use sightline_hlae::guard::{MACHINE_CONVARS, USER_CONVARS, VIDEO};
+    let has = |n: &str| files.iter().any(|p| p.file_name().is_some_and(|f| f == n));
+    [
+        (VIDEO, "video"),
+        (MACHINE_CONVARS, "game"),
+        (USER_CONVARS, "crosshair and other personal"),
+    ]
+    .iter()
+    .filter(|(n, _)| has(n))
+    .map(|(_, w)| *w)
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// The question itself: `Some(true)` for the settings from before. Neither
+/// answer is the suggested one.
+fn settings_question(
+    ctx: &bevy_egui::egui::Context,
+    q: &SettingsQuestion,
+    now: u64,
+    busy: bool,
+) -> Option<bool> {
+    use bevy_egui::egui;
+    let mut answer = None;
+    egui::Modal::new(egui::Id::new("cs2-settings-question")).show(ctx, |ui| {
+        ui.set_width(400.0);
+        ui.heading("Which CS2 settings do you want?");
+        ui.label(format!(
+            "Sightline kept a copy of your settings when it went to open CS2 ({}). They have changed \
+             since, and Sightline can't tell whether you or CS2 changed them.",
+            crate::settings::ago(now, q.created),
+        ));
+        ui.add_space(4.0);
+        ui.label(format!("Changed: {} settings.", settings_in(&q.files)));
+        ui.label(format!(
+            "The version you don't pick stays in {}.",
+            q.dir.display()
+        ));
+        ui.add_space(8.0);
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("From before Sightline opened CS2").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("As they are now").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+    });
+    answer
 }
 
 #[derive(Resource)]
@@ -1067,7 +1235,6 @@ fn after_close(stage: &Stage, exit_after: bool) -> AfterClose {
 fn status(
     mut preview: ResMut<Preview>,
     mut toasts: ResMut<Toasts>,
-    note: Option<Res<RecoveryNote>>,
     mut commands: MessageWriter<AppCommand>,
 ) {
     if preview
@@ -1077,9 +1244,17 @@ fn status(
         return;
     }
     preview.last_poll = Some(Instant::now());
-    if let Some(note) = note
-        && let Some(r) = lock(&note.0).take()
-    {
+    // From any launch: a render, Play in CS2, Test look or a body capture.
+    for n in sightline_hlae::console_port::take_notices() {
+        if n.warn {
+            warn!("{}", n.text);
+            toasts.push(n.text, true);
+        } else {
+            info!("{}", n.text);
+        }
+    }
+    let notes = std::mem::take(&mut *lock(&RECOVERY_NOTES));
+    for r in notes {
         let r = match r {
             Recovered::Done(r) => r,
             Recovered::Failed(e) => {
@@ -1104,15 +1279,12 @@ fn status(
                 false,
             );
         }
-        if let Some(dir) = &r.kept_dir {
-            toasts.push(
-                format!(
-                    "Some CS2 settings changed after an earlier session ended, so they were \
-                     left as they are. Copies from before it are in {}.",
-                    dir.display()
-                ),
-                true,
-            );
+        if let Some(dir) = r.kept_dir {
+            preview.settings_questions.push(SettingsQuestion {
+                dir,
+                created: r.created,
+                files: r.kept,
+            });
         }
     }
     if let Some(r) = lock(&preview.handle.0.restored).take() {
@@ -1291,8 +1463,9 @@ fn run_session(
     let pending = default_pending_dir();
     // Refused while a CS2 runs; puts back what an earlier session left,
     // then keeps a copy on disk (one at a time with the start-up waiter).
-    let guard = match recover_then_persist(&pending, &installs.steam_dir, "preview") {
-        Ok((guard, _)) => guard,
+    let guard = match recover_then_persist(&pending, &installs.steam_dir, "preview", note_recovery)
+    {
+        Ok(guard) => guard,
         Err(e) => return fail(format!("{e:#}")),
     };
     // No CS2 runs, so no other session folder is in use: remove those left a
@@ -1301,8 +1474,8 @@ fn run_session(
     if stale > 0 {
         info!("Play in CS2: removed {stale} old session folder(s)");
     }
-    if let Err(e) = launch_with(&installs, &cmd, reshade.as_ref()) {
-        let _ = clear_pending(&pending);
+    if let Err(e) = launch_with(&installs, &cmd, reshade.as_ref(), &pending) {
+        put_back_when_closed();
         return fail(format!("{e:#}"));
     }
     *lock(&shared.stage) = Stage::Open;
@@ -1908,5 +2081,77 @@ mod tests {
         *lock(&h.0.stage) = Stage::Open;
         assert!(!h.close_and_wait(Duration::from_millis(1)), "still open");
         assert!(h.0.quit.load(Ordering::SeqCst));
+    }
+
+    /// Draw the settings question and click the button that says `button`.
+    fn answer(button: Option<&str>) -> Option<bool> {
+        use bevy_egui::egui::{self, Event, Modifiers, PointerButton, Shape};
+        fn place(s: &Shape, text: &str) -> Option<egui::Pos2> {
+            match s {
+                Shape::Text(t) if t.galley.text() == text => {
+                    Some(t.pos + t.galley.rect.center().to_vec2())
+                }
+                Shape::Vec(v) => v.iter().find_map(|s| place(s, text)),
+                _ => None,
+            }
+        }
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let mut said = None;
+        let mut pass = |events: Vec<Event>| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                let q = SettingsQuestion {
+                    dir: PathBuf::from("C:/copies/guard-kept-1"),
+                    created: 0,
+                    files: vec![PathBuf::from("C:/cfg/cs2_video.txt")],
+                };
+                said = settings_question(ui.ctx(), &q, 7200, false).or(said);
+            });
+            out.textures_delta.clear();
+            out
+        };
+        pass(Vec::new());
+        pass(Vec::new());
+        let out = pass(Vec::new());
+        let at = button.map_or(egui::pos2(5.0, 5.0), |b| {
+            out.shapes
+                .iter()
+                .find_map(|s| place(&s.shape, b))
+                .expect("the button")
+        });
+        let press = |pressed| Event::PointerButton {
+            pos: at,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        pass(vec![Event::PointerMoved(at)]);
+        pass(vec![press(true)]);
+        pass(vec![press(false)]);
+        pass(Vec::new());
+        said
+    }
+
+    #[test]
+    fn the_settings_question_names_what_changed() {
+        let f = |n: &str| PathBuf::from("C:/cfg").join(n);
+        assert_eq!(settings_in(&[f("cs2_video.txt")]), "video");
+        assert_eq!(
+            settings_in(&[f("cs2_user_convars_0_slot0.vcfg"), f("cs2_video.txt")]),
+            "video, crosshair and other personal"
+        );
+    }
+
+    #[test]
+    fn the_settings_question_takes_only_a_clear_answer() {
+        assert_eq!(answer(Some("From before Sightline opened CS2")), Some(true));
+        assert_eq!(answer(Some("As they are now")), Some(false));
+        // A click beside it is no answer: it stays.
+        assert_eq!(answer(None), None);
     }
 }

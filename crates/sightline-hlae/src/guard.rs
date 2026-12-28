@@ -27,7 +27,9 @@
 //! isn't running, else once the CS2 it started has exited. A file changed
 //! later than Sightline last saw its own CS2 running (plus
 //! [`RECOVER_SLACK_SECS`]) was probably written by a CS2 the user started
-//! since, so it is left alone and its copy kept (research §27.5).
+//! since, so it is left alone and its copy kept (research §27.5), and so is
+//! every changed file once another CS2 was seen running
+//! ([`GuardRecord::other_cs2`], research §27.11).
 //!
 //! A snapshot that hasn't been put back is never replaced: every launch
 //! (render, Play in CS2, body capture) calls [`recover_then_persist`]
@@ -61,27 +63,37 @@ pub struct SettingsGuard {
 }
 
 impl SettingsGuard {
-    /// Copy every account's settings files under `steam_dir`.
-    pub fn snapshot(steam_dir: &Path) -> Self {
+    /// Copy every account's settings files under `steam_dir`. A file that
+    /// isn't there is left out; one that is but can't be read is an error,
+    /// so CS2 isn't started without a copy of everything it may change.
+    pub fn snapshot(steam_dir: &Path) -> Result<Self> {
         let mut files = Vec::new();
-        let Ok(accounts) = fs::read_dir(steam_dir.join("userdata")) else {
-            return Self { files };
+        let Some(accounts) = there(fs::read_dir(steam_dir.join("userdata")))
+            .context("Sightline couldn't look for CS2's settings, so it didn't start CS2")?
+        else {
+            return Ok(Self { files });
         };
-        let mut dirs: Vec<PathBuf> = accounts
-            .flatten()
-            .map(|e| e.path().join("730").join("local").join("cfg"))
-            .filter(|d| d.is_dir())
-            .collect();
+        let mut dirs = Vec::new();
+        for a in accounts {
+            let a =
+                a.context("Sightline couldn't look for CS2's settings, so it didn't start CS2")?;
+            dirs.push(a.path().join("730").join("local").join("cfg"));
+        }
         dirs.sort();
         for d in dirs {
             for name in [VIDEO, MACHINE_CONVARS, USER_CONVARS] {
                 let p = d.join(name);
-                if let Ok(bytes) = fs::read(&p) {
+                if let Some(bytes) = read_settled(&p).with_context(|| {
+                    format!(
+                        "Sightline couldn't copy {name}, one of CS2's settings files, so it \
+                         didn't start CS2"
+                    )
+                })? {
                     files.push((p, bytes));
                 }
             }
         }
-        Self { files }
+        Ok(Self { files })
     }
 
     /// How many files were copied.
@@ -127,7 +139,7 @@ impl SettingsGuard {
         if dir.join(RECORD).is_file() {
             bail!(
                 "an earlier copy of CS2's settings in {} hasn't been put back yet; \
-                 close CS2 and start Sightline again to put it back",
+                 close CS2, then try again",
                 dir.display()
             );
         }
@@ -147,6 +159,7 @@ impl SettingsGuard {
             created: now,
             seen: now,
             cs2_pid,
+            other_cs2: false,
         };
         record.write(dir)
     }
@@ -171,6 +184,27 @@ impl SettingsGuard {
     }
 }
 
+/// `None` when there is nothing at that path.
+fn there<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The file's bytes, `None` if it isn't there. Tried three times: Steam's
+/// cloud sync can hold a file for a moment.
+fn read_settled(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    for _ in 0..2 {
+        if let Ok(v) = there(fs::read(p)) {
+            return Ok(v);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    there(fs::read(p))
+}
+
 /// The record beside a persisted snapshot.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GuardRecord {
@@ -185,6 +219,10 @@ pub struct GuardRecord {
     pub seen: u64,
     /// The process id of the CS2 Sightline started, once known.
     pub cs2_pid: Option<u32>,
+    /// A CS2 that isn't Sightline's ran too, so nobody can tell which of
+    /// them changed the files: they are asked about, never written over.
+    #[serde(default)]
+    pub other_cs2: bool,
 }
 
 impl GuardRecord {
@@ -227,9 +265,25 @@ pub fn touch_pending(dir: &Path, cs2_pid: Option<u32>) -> Result<()> {
     record.write(dir)
 }
 
+/// Note that a CS2 which isn't Sightline's runs ([`GuardRecord::other_cs2`]).
+pub fn note_other_cs2(dir: &Path) -> Result<()> {
+    match SettingsGuard::load_pending(dir)? {
+        Some((_, mut record)) if !record.other_cs2 => {
+            record.other_cs2 = true;
+            record.write(dir)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// Remove a persisted snapshot once its files are back (or were never
-/// changed).
+/// changed). The record goes first: without it, whatever a failure leaves is
+/// no snapshot, and the next one replaces it.
 pub fn clear_pending(dir: &Path) -> Result<()> {
+    let record = dir.join(RECORD);
+    if record.exists() {
+        fs::remove_file(&record).with_context(|| format!("removing {}", record.display()))?;
+    }
     if dir.exists() {
         fs::remove_dir_all(dir).with_context(|| format!("removing {}", dir.display()))?;
     }
@@ -240,9 +294,12 @@ pub fn clear_pending(dir: &Path) -> Result<()> {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Recovery {
     pub what: String,
+    /// When the copy was made (unix seconds).
+    pub created: u64,
     /// Files put back.
     pub restored: Vec<PathBuf>,
-    /// Files changed after Sightline's CS2 was last seen: left alone.
+    /// Files changed after Sightline's CS2 was last seen, or while another
+    /// CS2 ran too: left alone.
     pub kept: Vec<PathBuf>,
     /// Where their copies were moved (`guard-kept-<created>` beside the
     /// pending folder), so the next start doesn't ask again.
@@ -268,6 +325,7 @@ fn recover_loaded(dir: &Path, guard: &SettingsGuard, record: &GuardRecord) -> Re
     let limit = record.seen.saturating_add(RECOVER_SLACK_SECS);
     let mut out = Recovery {
         what: record.what.clone(),
+        created: record.created,
         ..Recovery::default()
     };
     for (path, before) in &guard.files {
@@ -279,7 +337,7 @@ fn recover_loaded(dir: &Path, guard: &SettingsGuard, record: &GuardRecord) -> Re
                     .ok()
                     .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                     .map_or(0, |d| d.as_secs());
-                if modified > limit {
+                if record.other_cs2 || modified > limit {
                     out.kept.push(path.clone());
                     continue;
                 }
@@ -310,12 +368,73 @@ fn recover_loaded(dir: &Path, guard: &SettingsGuard, record: &GuardRecord) -> Re
     if out.kept.is_empty() {
         clear_pending(dir)?;
     } else {
-        let kept = dir.with_file_name(format!("guard-kept-{}", record.created));
-        let _ = fs::remove_dir_all(&kept);
+        // Never over another: a second Sightline may just have moved it.
+        let kept = (1u32..)
+            .map(|n| match n {
+                1 => dir.with_file_name(format!("guard-kept-{}", record.created)),
+                n => dir.with_file_name(format!("guard-kept-{}-{n}", record.created)),
+            })
+            .find(|p| !p.exists())
+            .expect("a free name");
         fs::rename(dir, &kept).with_context(|| format!("moving {}", dir.display()))?;
         out.kept_dir = Some(kept);
     }
     Ok(out)
+}
+
+/// The player chose the settings from before the session, for files that
+/// [`recover_pending`] had left as they were ([`Recovery::kept_dir`]). What
+/// is replaced is copied into the same folder first, as `<n>.now.bak`, so
+/// neither version is lost. Only `files` ([`Recovery::kept`]). Refused while
+/// a CS2 runs, or while `pending` holds a later session's copy. Returns the
+/// files put back.
+pub fn put_kept_back(
+    kept: &Path,
+    files: &[PathBuf],
+    pending: &Path,
+    cs2_running: bool,
+) -> Result<Vec<PathBuf>> {
+    let _one = recovery_lock();
+    if cs2_running || pending.join(RECORD).is_file() {
+        bail!("CS2 is in use; close it first");
+    }
+    let (guard, _) = SettingsGuard::load_pending(kept)?
+        .with_context(|| format!("the copies in {} are gone", kept.display()))?;
+    let mut out = Vec::new();
+    for (i, (path, before)) in guard.files.iter().enumerate() {
+        if !files.contains(path) {
+            continue;
+        }
+        let now = there(fs::read(path)).with_context(|| format!("reading {}", path.display()))?;
+        match now {
+            Some(now) if now == *before => continue,
+            Some(now) => {
+                // Never over an earlier try's.
+                let p = (1u32..)
+                    .map(|n| match n {
+                        1 => kept.join(format!("{i}.now.bak")),
+                        n => kept.join(format!("{i}.now-{n}.bak")),
+                    })
+                    .find(|p| !p.exists())
+                    .expect("a free name");
+                fs::write(&p, now).with_context(|| format!("writing {}", p.display()))?;
+            }
+            None => {}
+        }
+        write_back(path, before)?;
+        out.push(path.clone());
+    }
+    Ok(out)
+}
+
+/// Write `bytes` to `path` through a temporary file and a rename.
+fn write_back(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("sightline-tmp");
+    fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
 }
 
 /// Before starting CS2: put back a snapshot an earlier session left
@@ -339,14 +458,29 @@ pub fn recovery_lock() -> MutexGuard<'static, ()> {
 /// Before starting CS2, under [`RECOVERY_LOCK`]: put back what an earlier
 /// session left ([`recover_before_launch`]'s rule: refused while a CS2
 /// runs), then snapshot the settings in `steam_dir` and persist the copy to
-/// `dir` as `what`.
+/// `dir` as `what`. `told` gets what was done with the earlier copy, also
+/// when the launch is refused after it.
 pub fn recover_then_persist(
     dir: &Path,
     steam_dir: &Path,
     what: &str,
-) -> Result<(SettingsGuard, Option<Recovery>)> {
+    told: impl FnOnce(Option<Recovery>),
+) -> Result<SettingsGuard> {
     let _one = recovery_lock();
-    recover_and_persist_if_closed(dir, steam_dir, what, crate::launch::cs2_running())
+    let running = crate::launch::cs2_running();
+    let out = recover_and_persist_if_closed(dir, steam_dir, what, running, told)?;
+    *OWN_COPY.lock().unwrap_or_else(PoisonError::into_inner) = pending_stamp(dir)?;
+    Ok(out)
+}
+
+/// The `created` stamp of the last copy [`recover_then_persist`] made here.
+static OWN_COPY: Mutex<Option<u64>> = Mutex::new(None);
+
+/// The stamp of the copy in `dir`, if this Sightline made it: another
+/// Sightline looks after its own.
+pub fn own_pending(dir: &Path) -> Option<u64> {
+    let own = *OWN_COPY.lock().unwrap_or_else(PoisonError::into_inner);
+    own.filter(|_| pending_stamp(dir).ok().flatten() == own)
 }
 
 fn recover_and_persist_if_closed(
@@ -354,13 +488,14 @@ fn recover_and_persist_if_closed(
     steam_dir: &Path,
     what: &str,
     cs2_running: bool,
-) -> Result<(SettingsGuard, Option<Recovery>)> {
-    let recovered = recover_if_closed(dir, cs2_running)?;
-    let guard = SettingsGuard::snapshot(steam_dir);
+    told: impl FnOnce(Option<Recovery>),
+) -> Result<SettingsGuard> {
+    told(recover_if_closed(dir, cs2_running)?);
+    let guard = SettingsGuard::snapshot(steam_dir)?;
     guard
         .persist(dir, what, None)
         .context("keeping a copy of CS2's settings")?;
-    Ok((guard, recovered))
+    Ok(guard)
 }
 
 /// What the start-up waiter does next.
@@ -418,6 +553,15 @@ pub fn wait_tick(dir: &Path, started: u64, cs2: Result<Vec<u32>>) -> Result<Wait
     let _one = recovery_lock();
     let pending = SettingsGuard::load_pending(dir)?;
     let cs2 = cs2.as_deref().map_err(|_| ());
+    // One beside the record's own, or after it. Without a noted id nobody
+    // can tell whose it is.
+    if let (Some((_, r)), Ok(pids)) = (&pending, cs2)
+        && r.created == started
+        && !r.other_cs2
+        && pids.iter().any(|p| r.cs2_pid != Some(*p))
+    {
+        note_other_cs2(dir)?;
+    }
     Ok(
         match wait_step(started, pending.as_ref().map(|(_, r)| r), cs2) {
             WaitStep::Stop => Waited::Stopped,
@@ -461,6 +605,35 @@ mod tests {
     use super::*;
     use crate::test_dir::TestDir;
 
+    /// A copy that can't be deleted right now (a virus scanner reads it)
+    /// must not block the next launch.
+    #[cfg(windows)]
+    #[test]
+    fn a_snapshot_removed_only_in_part_is_no_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = crate::test_dir::TestDir::new("guard-part");
+        let cfg = root.join("steam/userdata/1/730/local/cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join(VIDEO), "user video").unwrap();
+        let guard = SettingsGuard::snapshot(&root.join("steam")).unwrap();
+        let dir = root.join("guard");
+        guard.persist(&dir, "render", None).unwrap();
+        // Shared for reading only, so it can't be deleted.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("0.bak"))
+            .unwrap();
+        assert!(clear_pending(&dir).is_err());
+        assert!(dir.join("0.bak").exists());
+        assert!(SettingsGuard::load_pending(&dir).unwrap().is_none());
+        drop(held);
+        guard.persist(&dir, "render", None).unwrap();
+        assert!(SettingsGuard::load_pending(&dir).unwrap().is_some());
+        clear_pending(&dir).unwrap();
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn a_persisted_snapshot_is_put_back_on_the_next_start() {
         let root = std::env::temp_dir()
@@ -473,7 +646,7 @@ mod tests {
         fs::write(cfg.join(MACHINE_CONVARS), "before machine").unwrap();
         fs::write(cfg.join(USER_CONVARS), "before user").unwrap();
         let pending = root.join("guard");
-        let guard = SettingsGuard::snapshot(&root.join("steam"));
+        let guard = SettingsGuard::snapshot(&root.join("steam")).unwrap();
         guard.persist(&pending, "preview", None).unwrap();
         touch_pending(&pending, Some(42)).unwrap();
         let (loaded, record) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
@@ -523,6 +696,7 @@ mod tests {
             created,
             seen: created,
             cs2_pid: pid,
+            other_cs2: false,
         };
         let ours = rec(100, Some(42));
         let no_pid = rec(100, None);
@@ -553,6 +727,7 @@ mod tests {
             created: 100,
             seen: 100,
             cs2_pid: None,
+            other_cs2: false,
         };
         let running: Result<&[u32], ()> = Ok(&[42]);
         assert_eq!(wait_step(100, Some(&no_pid), running), WaitStep::Wait);
@@ -568,6 +743,7 @@ mod tests {
         fs::write(cfg.join(VIDEO), "user video").unwrap();
         let pending = root.join("guard");
         SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
             .persist(&pending, "preview", Some(7))
             .unwrap();
         let started = pending_stamp(&pending).unwrap().unwrap();
@@ -623,18 +799,22 @@ mod tests {
         fs::write(cfg.join(VIDEO), "user video").unwrap();
         let pending = root.join("guard");
         SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
             .persist(&pending, "render", None)
             .unwrap();
         fs::write(cfg.join(VIDEO), "cs2 video").unwrap();
         // A CS2 runs (or can't tell): refused, nothing put back or replaced.
         let steam = root.join("steam");
-        assert!(recover_and_persist_if_closed(&pending, &steam, "preview", true).is_err());
+        let untold = |_| panic!("nothing was done");
+        assert!(recover_and_persist_if_closed(&pending, &steam, "preview", true, untold).is_err());
         let (_, r) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
         assert_eq!(r.what, "render");
         assert_eq!(fs::read_to_string(cfg.join(VIDEO)).unwrap(), "cs2 video");
         // None runs: the old copy goes back first, then the new one is kept.
-        let (guard, recovered) =
-            recover_and_persist_if_closed(&pending, &steam, "preview", false).unwrap();
+        let mut recovered = None;
+        let told = |r| recovered = r;
+        let guard =
+            recover_and_persist_if_closed(&pending, &steam, "preview", false, told).unwrap();
         assert_eq!(recovered.unwrap().restored, vec![cfg.join(VIDEO)]);
         assert_eq!(guard.files[0].1, b"user video");
         let (_, r) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
@@ -648,13 +828,13 @@ mod tests {
         fs::create_dir_all(&cfg).unwrap();
         fs::write(cfg.join(VIDEO), "user video").unwrap();
         let pending = root.join("guard");
-        let first = SettingsGuard::snapshot(&root.join("steam"));
+        let first = SettingsGuard::snapshot(&root.join("steam")).unwrap();
         first.persist(&pending, "render", None).unwrap();
 
         // The earlier CS2 changed the file and Sightline died. A new snapshot
         // would copy CS2's file; it must not replace the user's.
         fs::write(cfg.join(VIDEO), "cs2 video").unwrap();
-        let second = SettingsGuard::snapshot(&root.join("steam"));
+        let second = SettingsGuard::snapshot(&root.join("steam")).unwrap();
         let e = second.persist(&pending, "preview", None).unwrap_err();
         assert!(e.to_string().contains("hasn't been put back"), "{e}");
         let (kept, record) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
@@ -668,6 +848,7 @@ mod tests {
         assert_eq!(r.restored, vec![cfg.join(VIDEO)]);
         assert_eq!(fs::read_to_string(cfg.join(VIDEO)).unwrap(), "user video");
         SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
             .persist(&pending, "preview", None)
             .unwrap();
 
@@ -676,6 +857,7 @@ mod tests {
         fs::create_dir_all(&pending).unwrap();
         fs::write(pending.join("0.bak"), "half").unwrap();
         SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
             .persist(&pending, "capture", None)
             .unwrap();
     }
@@ -690,6 +872,7 @@ mod tests {
         fs::write(cfg.join(USER_CONVARS), "user convars").unwrap();
         let pending = root.join("guard");
         SettingsGuard::snapshot(&steam)
+            .unwrap()
             .persist(&pending, "preview", None)
             .unwrap();
 
@@ -714,6 +897,138 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_file_that_cant_be_read_refuses_the_start() {
+        let root = TestDir::new("guard-refuse");
+        let steam = root.join("steam");
+        let cfg = steam.join("userdata/1/730/local/cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(steam.join("userdata/a file"), "").unwrap();
+        fs::write(cfg.join(VIDEO), "user video").unwrap();
+        assert_eq!(SettingsGuard::snapshot(&steam).unwrap().len(), 1);
+        // A folder in the file's place can't be read as a file.
+        fs::create_dir(cfg.join(USER_CONVARS)).unwrap();
+        let pending = root.join("guard");
+        let e =
+            recover_and_persist_if_closed(&pending, &steam, "render", false, |_| ()).unwrap_err();
+        assert!(format!("{e:#}").contains(USER_CONVARS), "{e:#}");
+        assert!(!pending.exists(), "and nothing is left behind");
+
+        // An earlier copy whose files changed later is still told about.
+        let guard = SettingsGuard {
+            files: vec![(cfg.join(VIDEO), b"user video".to_vec())],
+        };
+        guard.persist(&pending, "render", None).unwrap();
+        let (_, mut r) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
+        r.seen = 1_000;
+        r.write(&pending).unwrap();
+        fs::write(cfg.join(VIDEO), "changed later").unwrap();
+        // A folder of that name is there already: it stays.
+        let taken = pending.with_file_name(format!("guard-kept-{}", r.created));
+        fs::create_dir(&taken).unwrap();
+        fs::write(taken.join("0.bak"), "another's").unwrap();
+        let mut done = None;
+        let told = |r| done = r;
+        recover_and_persist_if_closed(&pending, &steam, "render", false, told).unwrap_err();
+        let kept = done.unwrap().kept_dir.unwrap();
+        assert_ne!(kept, taken);
+        assert_eq!(
+            fs::read_to_string(kept.join("0.bak")).unwrap(),
+            "user video"
+        );
+        assert_eq!(
+            fs::read_to_string(taken.join("0.bak")).unwrap(),
+            "another's"
+        );
+    }
+
+    #[test]
+    fn choosing_the_settings_from_before_keeps_the_later_ones_too() {
+        let root = TestDir::new("guard-choice");
+        let cfg = root.join("steam/userdata/1/730/local/cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join(VIDEO), "video before").unwrap();
+        fs::write(cfg.join(USER_CONVARS), "convars before").unwrap();
+        let pending = root.join("guard");
+        SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
+            .persist(&pending, "render", Some(7))
+            .unwrap();
+        let (_, mut r) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
+        r.seen = 1_000;
+        r.write(&pending).unwrap();
+        fs::write(cfg.join(USER_CONVARS), "convars now").unwrap();
+        let kept = recover_pending(&pending)
+            .unwrap()
+            .unwrap()
+            .kept_dir
+            .unwrap();
+
+        // Not while a CS2 runs or a session has its own copy.
+        let files = [cfg.join(USER_CONVARS)];
+        assert!(put_kept_back(&kept, &files, &pending, true).is_err());
+        SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
+            .persist(&pending, "render", None)
+            .unwrap();
+        assert!(put_kept_back(&kept, &files, &pending, false).is_err());
+        clear_pending(&pending).unwrap();
+        let read = |n: &str| fs::read_to_string(cfg.join(n)).unwrap();
+        assert_eq!(read(USER_CONVARS), "convars now");
+
+        let back = put_kept_back(&kept, &files, &pending, false).unwrap();
+        assert_eq!(back, vec![cfg.join(USER_CONVARS)]);
+        assert_eq!(read(USER_CONVARS), "convars before");
+        assert_eq!(read(VIDEO), "video before");
+        assert_eq!(
+            fs::read_to_string(kept.join("1.now.bak")).unwrap(),
+            "convars now",
+            "the other version is kept"
+        );
+        // Again: nothing to do, and the later version is still there.
+        assert!(
+            put_kept_back(&kept, &files, &pending, false)
+                .unwrap()
+                .is_empty()
+        );
+        // Changed once more and answered again: neither earlier version goes.
+        fs::write(cfg.join(USER_CONVARS), "convars later").unwrap();
+        put_kept_back(&kept, &files, &pending, false).unwrap();
+        let copy = |n: &str| fs::read_to_string(kept.join(n)).unwrap();
+        assert_eq!(copy("1.now.bak"), "convars now");
+        assert_eq!(copy("1.now-2.bak"), "convars later");
+    }
+
+    #[test]
+    fn settings_a_players_own_cs2_may_have_changed_are_never_written_over() {
+        let root = TestDir::new("guard-other");
+        let cfg = root.join("steam/userdata/1/730/local/cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        fs::write(cfg.join(VIDEO), "video before").unwrap();
+        let pending = root.join("guard");
+        SettingsGuard::snapshot(&root.join("steam"))
+            .unwrap()
+            .persist(&pending, "render", Some(7))
+            .unwrap();
+        let stamp = pending_stamp(&pending).unwrap().unwrap();
+        // Ours is gone and the player's own runs, then quits, all within
+        // the 120 s.
+        assert_eq!(
+            wait_tick(&pending, stamp, Ok(vec![8])).unwrap(),
+            Waited::Waiting
+        );
+        fs::write(cfg.join(VIDEO), "the player's change").unwrap();
+        let Waited::Recovered(r) = wait_tick(&pending, stamp, Ok(Vec::new())).unwrap() else {
+            panic!("settled")
+        };
+        assert_eq!(r.kept, vec![cfg.join(VIDEO)]);
+        assert_eq!(
+            fs::read_to_string(cfg.join(VIDEO)).unwrap(),
+            "the player's change"
+        );
+        assert!(r.kept_dir.unwrap().join("0.bak").is_file(), "to ask about");
+    }
+
+    #[test]
     fn puts_back_only_what_changed() {
         let steam = TestDir::new("guard");
         let cfg = steam
@@ -729,7 +1044,7 @@ mod tests {
         fs::write(cfg.join(USER_CONVARS), "\"cl_crosshairstyle\" \"4\"").unwrap();
         fs::write(cfg.join("cs2_user_keys_0_slot0.vcfg"), "keys").unwrap();
 
-        let guard = SettingsGuard::snapshot(&steam);
+        let guard = SettingsGuard::snapshot(&steam).unwrap();
         assert_eq!(guard.len(), 3);
         assert!(guard.restore(true).unwrap().is_empty(), "nothing changed");
 
@@ -762,7 +1077,11 @@ mod tests {
         );
         assert!(!cfg.join("cs2_video.sightline-tmp").exists());
 
-        assert!(SettingsGuard::snapshot(&steam.join("missing")).is_empty());
+        assert!(
+            SettingsGuard::snapshot(&steam.join("missing"))
+                .unwrap()
+                .is_empty()
+        );
         let _ = fs::remove_dir_all(&steam);
     }
 }

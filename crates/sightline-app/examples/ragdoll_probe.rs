@@ -439,8 +439,8 @@ fn main() -> Result<()> {
         // CS2 runs), so the snapshot is of the user's own settings.
         recover_before_launch(&default_pending_dir())?;
         println!("launching CS2 through HLAE");
-        let guard = SettingsGuard::snapshot(&installs.steam_dir);
-        launch(&installs, &cmd)?;
+        let guard = SettingsGuard::snapshot(&installs.steam_dir)?;
+        launch(&installs, &cmd, &guard)?;
         let began = Instant::now();
         let mut seen = false;
         loop {

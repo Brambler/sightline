@@ -20,16 +20,26 @@
 //! The match can then still be edited; CS2 needs the real demo to record.
 //! A salvaged load never writes the cache, so the only copy of the match
 //! isn't replaced. A valid demo whose stamp differs is parsed again, as
-//! before.
+//! before; if it now holds less than its cache (a demo cut short can still
+//! parse), that cache is first kept as `<hash>-kept-<unix secs>`
+//! ([`keep_fuller`]).
+//!
+//! A current cache without kills is made again if its demo turns out to have
+//! some (`refreshed`), so those caches need no new format version.
+//!
+//! Before the format version or `PARSER_ID` changes: a cache of another
+//! format or parser is written over without a copy, and can't be salvaged.
 
 use std::fs;
+use std::io::{ErrorKind, Write as _};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, anyhow, bail};
 use sightline_core::TickRate;
 
-use crate::parse::{PARSER_ID, parse_demo};
+use crate::parse::{PARSER_ID, parse_demo, parse_unnamed};
 use crate::timeline::{
     AreaEffect, DemoInfo, EffectKind, Frame, GrenadeKind, GrenadeTrack, KillEvent, Player,
     PlayerSample, RoundSpan, Team, Timeline, TrackPoint,
@@ -113,36 +123,203 @@ pub fn load_or_parse(demo: &Path, cache_dir: Option<&Path>) -> Result<Loaded> {
         Err(e) => return salvage(demo, cache_dir, e),
     };
     let mut warning = None;
-    if let Some(dir) = cache_dir {
-        let path = cache_path(dir, demo);
-        if path.exists() {
-            match read_cache(&path, st) {
-                Ok(Some(timeline)) => {
-                    return Ok(Loaded {
-                        timeline,
-                        source: LoadSource::Cache,
-                        warning: None,
-                    });
-                }
-                Ok(None) => {}
-                Err(e) => warning = Some(format!("ignoring cache {}: {e:#}", path.display())),
+    // Once, while the demo is there: a share that goes away during the parse
+    // would give another name.
+    let path = cache_dir.map(|dir| cache_path(dir, demo));
+    if let Some(path) = &path
+        && path.exists()
+    {
+        match read_cache(path, st) {
+            Ok(Some(timeline)) => {
+                return Ok(refreshed(timeline, path, st, |cached| {
+                    let timeline = parse_unnamed(demo, cached)?;
+                    if stamp(demo)? != st {
+                        bail!("the demo changed while it was read");
+                    }
+                    Ok(timeline)
+                }));
             }
+            Ok(None) => {}
+            Err(e) => warning = Some(format!("ignoring cache {}: {e:#}", path.display())),
         }
     }
-    let timeline = match parse_demo(demo) {
+    // A damaged demo that makes the parser panic still has its cache.
+    let parsed = catch_unwind(AssertUnwindSafe(|| parse_demo(demo)))
+        .unwrap_or_else(|_| Err(anyhow!("the parser panicked")));
+    let timeline = match parsed {
         Ok(tl) => tl,
         Err(e) => return salvage(demo, cache_dir, e),
     };
-    if let Some(dir) = cache_dir
-        && let Err(e) = write_cache(&cache_path(dir, demo), st, &timeline)
-    {
-        warning = Some(format!("could not write cache: {e:#}"));
+    if let Some(path) = &path {
+        match keep_fuller(path, &timeline) {
+            Ok(Some(kept)) => {
+                warning = Some(format!(
+                    "This demo has changed and no longer holds everything in Sightline's saved \
+                     copy of it. The old copy was kept as {}.",
+                    kept.display()
+                ));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Ok(Loaded {
+                    timeline,
+                    source: LoadSource::Parsed,
+                    warning: Some(format!("could not keep the old cache: {e:#}")),
+                });
+            }
+        }
+        if let Err(e) = write_cache(path, st, &timeline) {
+            let kept = warning.map_or_else(String::new, |w| format!("{w} "));
+            warning = Some(format!("{kept}could not write cache: {e:#}"));
+        }
     }
     Ok(Loaded {
         timeline,
         source: LoadSource::Parsed,
         warning,
     })
+}
+
+/// Before `new` is written to `path`: a cache there for another version of the
+/// demo that holds more than `new` gets a second name, which is returned. A
+/// demo cut short or partly zeroed can still parse, and the cache may be the
+/// only whole copy of the match. It also stays at `path` until
+/// [`write_cache`] replaces that, so a write that fails loses nothing.
+fn keep_fuller(path: &Path, new: &Timeline) -> Result<Option<PathBuf>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        // There may be a whole match in it.
+        Err(e) => return Err(e.into()),
+    };
+    // Not a cache this Sightline can read, or nothing in it to miss.
+    match decode_cache(&bytes, None) {
+        Ok(Some(old)) if !covers(new, &old) => {}
+        _ => return Ok(None),
+    }
+    // Kept already, by a load whose write then failed.
+    let same = |p: &PathBuf| fs::read(p).is_ok_and(|b| b == bytes);
+    if let Some(kept) = kept_copies(path).into_iter().find(same) {
+        return Ok(Some(kept));
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    for n in secs.. {
+        let kept = path.with_file_name(format!("{stem}-kept-{n}.{EXTENSION}"));
+        // Neither way writes over a file that is there.
+        let made = fs::hard_link(path, &kept).or_else(|e| match e.kind() {
+            ErrorKind::AlreadyExists => Err(e),
+            // A drive without hard links.
+            _ => write_new(&kept, &bytes),
+        });
+        match made {
+            Ok(()) => return Ok(Some(kept)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("no free name")
+}
+
+/// Write a file that isn't there yet, whole or not at all.
+fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = fs::File::create_new(path)?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    if written.is_err() {
+        drop(file);
+        let _ = fs::remove_file(path);
+    }
+    written
+}
+
+/// The caches [`keep_fuller`] kept of the one at `path`.
+fn kept_copies(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}-kept-", stem.to_string_lossy());
+    let files = fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .filter(|f| f.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|f| f.path())
+        .collect()
+}
+
+/// A current cache, or if it has no kills, the demo read again by `parse`
+/// (`None` when that can't add anything). Caches made before Sightline could
+/// read demos without their event list (research §36) have no kills, smokes
+/// or fires, and the format and parser id must stay the same, so those caches
+/// are found by their missing kills. The cache is written again only when the
+/// new timeline [`improves`] on it; otherwise it stays as it is and is used.
+fn refreshed(
+    cached: Timeline,
+    path: &Path,
+    st: Stamp,
+    parse: impl FnOnce(&Timeline) -> Result<Option<Timeline>>,
+) -> Loaded {
+    // A panic in the parser must not cost the load: the cache is still good.
+    if cached.kills.is_empty()
+        && let Ok(Ok(Some(timeline))) = catch_unwind(AssertUnwindSafe(|| parse(&cached)))
+        && improves(&timeline, &cached)
+    {
+        let warning = write_cache(path, st, &timeline)
+            .err()
+            .map(|e| format!("could not write cache: {e:#}"));
+        return Loaded {
+            timeline,
+            source: LoadSource::Parsed,
+            warning,
+        };
+    }
+    Loaded {
+        timeline: cached,
+        source: LoadSource::Cache,
+        warning: None,
+    }
+}
+
+/// Whether `new` has kills, smokes or fires `old` lacks and nothing less.
+fn improves(new: &Timeline, old: &Timeline) -> bool {
+    let gains =
+        new.kills.len() > old.kills.len() || (old.effects.is_empty() && !new.effects.is_empty());
+    gains && covers(new, old)
+}
+
+/// Whether `new` is the same match as `old` with nothing less of anything, so
+/// a demo that could only be read in part never replaces a saved match, nor
+/// does another match of the same players. The players must keep their places:
+/// captured bodies (`crate::ragdoll`) name them by index. `old`'s last round
+/// may end otherwise, since its demo may have been cut short there.
+fn covers(new: &Timeline, old: &Timeline) -> bool {
+    let who = |p: &Player| (p.steamid, p.name.clone());
+    let span = |tl: &Timeline| Some((tl.frames.first()?.tick, tl.frames.last()?.tick));
+    new.info == old.info
+        && new.players.len() >= old.players.len()
+        && new
+            .players
+            .iter()
+            .map(who)
+            .zip(old.players.iter().map(who))
+            .all(|(n, o)| n == o)
+        && new.frames.len() >= old.frames.len()
+        && new.samples.len() >= old.samples.len()
+        && match (span(new), span(old)) {
+            (Some(n), Some(o)) => n.0 <= o.0 && n.1 >= o.1,
+            (_, None) => true,
+            (None, Some(_)) => false,
+        }
+        && new.rounds.len() >= old.rounds.len()
+        && new
+            .rounds
+            .iter()
+            .zip(&old.rounds)
+            .take(old.rounds.len().saturating_sub(1))
+            .all(|(n, o)| (n.end_tick, n.winner) == (o.end_tick, o.winner))
+        && new.grenades.len() >= old.grenades.len()
+        && new.effects.len() >= old.effects.len()
+        && new.kills.starts_with(&old.kills)
 }
 
 /// The demo can't be read (`err`): use its cache if there is one of this
@@ -153,13 +330,22 @@ fn salvage(demo: &Path, cache_dir: Option<&Path>, err: anyhow::Error) -> Result<
     };
     for path in salvage_candidates(dir, demo) {
         if let Ok(Some(timeline)) = read_cache_for(&path, None) {
+            let mut warning = format!(
+                "The demo file can't be read ({err:#}). Sightline opened its saved copy of \
+                 the match, so you can edit; recording in CS2 needs the demo itself."
+            );
+            // Only one that opens and holds something this one doesn't.
+            let more = kept_copies(&path).into_iter().filter_map(|kept| {
+                let tl = read_cache_for(&kept, None).ok()??;
+                (!covers(&timeline, &tl)).then_some((tl.frames.len(), kept))
+            });
+            if let Some((_, kept)) = more.max() {
+                warning += &format!(" An earlier copy is kept in {}.", kept.display());
+            }
             return Ok(Loaded {
                 timeline,
                 source: LoadSource::Salvaged,
-                warning: Some(format!(
-                    "The demo file can't be read ({err:#}). Sightline opened its saved copy of \
-                     the match, so you can edit; recording in CS2 needs the demo itself."
-                )),
+                warning: Some(warning),
             });
         }
     }
@@ -183,7 +369,7 @@ fn salvage_candidates(dir: &Path, demo: &Path) -> Vec<PathBuf> {
         let keys = resolved
             .map(|p| p.to_string_lossy().into_owned())
             .into_iter()
-            .chain([text.to_string(), format!(r"\\?\{text}")]);
+            .chain([text.to_string(), verbatim(&text)]);
         for key in keys {
             let p = dir.join(format!("{:016x}.{EXTENSION}", fnv1a64(key.as_bytes())));
             if !out.contains(&p) {
@@ -194,6 +380,18 @@ fn salvage_candidates(dir: &Path, demo: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// An absolute Windows path in the form `fs::canonicalize` gives:
+/// `\\?\C:\…`, and `\\?\UNC\server\share\…` for a network share.
+fn verbatim(path: &str) -> String {
+    if path.starts_with(r"\\?\") {
+        path.to_string()
+    } else if let Some(share) = path.strip_prefix(r"\\") {
+        format!(r"\\?\UNC\{share}")
+    } else {
+        format!(r"\\?\{path}")
+    }
+}
+
 /// `Ok(None)` when the file is a valid cache for another version of the demo
 /// or of the format.
 fn read_cache(path: &Path, want: Stamp) -> Result<Option<Timeline>> {
@@ -202,8 +400,11 @@ fn read_cache(path: &Path, want: Stamp) -> Result<Option<Timeline>> {
 
 /// As [`read_cache`]; `want: None` accepts any demo stamp (salvage).
 fn read_cache_for(path: &Path, want: Option<Stamp>) -> Result<Option<Timeline>> {
-    let bytes = fs::read(path)?;
-    let mut r = Reader { b: &bytes };
+    decode_cache(&fs::read(path)?, want)
+}
+
+fn decode_cache(bytes: &[u8], want: Option<Stamp>) -> Result<Option<Timeline>> {
+    let mut r = Reader { b: bytes };
     if r.take(4)? != MAGIC {
         bail!("not a Sightline timeline cache");
     }
@@ -235,11 +436,41 @@ fn write_cache(path: &Path, st: Stamp, tl: &Timeline) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    // Write then rename, so a crash never leaves a half-written cache.
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, &w.0)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    // Write then rename, so a crash never leaves a half-written cache. The
+    // data must be on the disk before the rename puts it over an old cache,
+    // and two Sightlines must not share the file.
+    remove_old_parts(path);
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let written = fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(&w.0).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(written?)
+}
+
+/// Remove what a crash during an earlier [`write_cache`] of `path` left:
+/// its `.tmp` files unchanged for a day, so never another Sightline's.
+fn remove_old_parts(path: &Path) {
+    let (Some(dir), Some(stem)) = (path.parent(), path.file_stem()) else {
+        return;
+    };
+    let prefix = format!("{}.", stem.to_string_lossy());
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let old = || {
+            let age = entry.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+            Some(age.as_secs() > 24 * 60 * 60)
+        };
+        let pid = name
+            .strip_prefix(&prefix)
+            .and_then(|n| n.strip_suffix(".tmp"));
+        let ours = pid.is_some_and(|p| p.parse::<u32>().is_ok());
+        if ours && old() == Some(true) {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 fn encode(w: &mut Writer, tl: &Timeline) {
@@ -816,6 +1047,319 @@ mod tests {
         // No cache at all.
         fs::remove_file(&cache).unwrap();
         assert!(load_or_parse(&demo, Some(&caches)).is_err());
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    fn without_kills() -> Timeline {
+        sample_timeline().with_kills(Vec::new())
+    }
+
+    #[test]
+    fn a_cache_without_kills_is_made_again_once() {
+        let dir = temp_dir("cache-kills");
+        let path = dir.join("x.sltimeline");
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        write_cache(&path, st, &without_kills()).unwrap();
+        let cached = read_cache(&path, st).unwrap().unwrap();
+        let loaded = refreshed(cached, &path, st, |_| Ok(Some(sample_timeline())));
+        assert_eq!(loaded.source, LoadSource::Parsed);
+        assert!(loaded.warning.is_none());
+        assert_eq!(loaded.timeline, sample_timeline());
+        // Saved for the same demo, so the next load doesn't read it again.
+        let again = read_cache(&path, st).unwrap().unwrap();
+        assert_eq!(again, sample_timeline());
+        let loaded = refreshed(again, &path, st, |_| panic!("already has kills"));
+        assert_eq!(loaded.source, LoadSource::Cache);
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn a_partly_read_demo_never_replaces_a_saved_match() {
+        let dir = temp_dir("cache-partial");
+        let path = dir.join("x.sltimeline");
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        write_cache(&path, st, &without_kills()).unwrap();
+        let before = fs::read(&path).unwrap();
+        // Each has the kills, but less or other of something else.
+        let worse: [fn(&mut Timeline); 11] = [
+            |t| t.info.map_name = "de_other".into(),
+            |t| t.info.tick_rate = TickRate::new(128.0).unwrap(),
+            |t| t.info.patch_version = None,
+            |t| t.players.truncate(1),
+            |t| t.players.swap(0, 1),
+            |t| t.frames.truncate(1),
+            |t| t.frames.last_mut().unwrap().tick -= 1,
+            |t| t.samples.truncate(1),
+            |t| t.rounds.clear(),
+            |t| t.grenades.clear(),
+            |t| t.effects.clear(),
+        ];
+        for (i, spoil) in worse.into_iter().enumerate() {
+            let mut partial = sample_timeline();
+            spoil(&mut partial);
+            let loaded = refreshed(without_kills(), &path, st, |_| Ok(Some(partial)));
+            assert_eq!(loaded.source, LoadSource::Cache, "case {i}");
+            assert_eq!(loaded.timeline, without_kills(), "case {i}");
+        }
+        assert_eq!(fs::read(&path).unwrap(), before);
+        // More of the rest is fine.
+        let mut more = sample_timeline();
+        more.rounds.push(more.rounds[0]);
+        let loaded = refreshed(without_kills(), &path, st, |_| Ok(Some(more.clone())));
+        assert_eq!(loaded.timeline, more);
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    /// The whole way, with a demo awpy parses: unnamed kills are found, saved,
+    /// and put into a cache made before Sightline could find them.
+    #[test]
+    fn a_demo_without_its_event_list_loads_with_its_kills() {
+        let dir = temp_dir("cache-unnamed");
+        let demo = dir.join("match.dem");
+        let caches = dir.join("cache");
+        fs::write(&demo, crate::event_names::tests::parsable_demo(2)).unwrap();
+        let load = || {
+            let l = load_or_parse(&demo, Some(&caches)).unwrap();
+            assert!(l.warning.is_none(), "{:?}", l.warning);
+            let ticks: Vec<_> = l.timeline.kills.iter().map(|k| k.tick).collect();
+            (l.source, ticks)
+        };
+        assert_eq!(load(), (LoadSource::Parsed, vec![100, 101]));
+        assert_eq!(load(), (LoadSource::Cache, vec![100, 101]));
+
+        let path = cache_path(&caches, &demo);
+        let st = stamp(&demo).unwrap();
+        let old = read_cache(&path, st).unwrap().unwrap();
+        write_cache(&path, st, &old.with_kills(Vec::new())).unwrap();
+        assert_eq!(load(), (LoadSource::Parsed, vec![100, 101]));
+        assert_eq!(load(), (LoadSource::Cache, vec![100, 101]));
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn a_changed_demo_with_less_in_it_keeps_the_old_cache_aside() {
+        let dir = temp_dir("cache-aside");
+        let demo = dir.join("match.dem");
+        let caches = dir.join("cache");
+        let whole = crate::event_names::tests::parsable_demo(3);
+        fs::write(&demo, &whole).unwrap();
+        load_or_parse(&demo, Some(&caches)).unwrap();
+        let path = cache_path(&caches, &demo);
+        let before = fs::read(&path).unwrap();
+        let files = || fs::read_dir(&caches).unwrap().count();
+
+        // The demo now stops after its first kill, and still parses. The new
+        // cache can't be written, twice: the old one stays where it is found.
+        fs::write(&demo, crate::event_names::tests::parsable_demo(1)).unwrap();
+        let in_the_way = path.with_extension(format!("{}.tmp", std::process::id()));
+        fs::create_dir(&in_the_way).unwrap();
+        for _ in 0..2 {
+            let loaded = load_or_parse(&demo, Some(&caches)).unwrap();
+            let warning = loaded.warning.unwrap();
+            assert!(warning.contains("-kept-") && warning.contains("could not write"));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(files(), 3);
+        }
+        fs::remove_dir(&in_the_way).unwrap();
+
+        let loaded = load_or_parse(&demo, Some(&caches)).unwrap();
+        assert_eq!(loaded.source, LoadSource::Parsed);
+        assert_eq!(loaded.timeline.kills.len(), 1);
+        assert!(loaded.warning.unwrap().contains("-kept-"));
+        let short = loaded.timeline;
+        let kept = fs::read_dir(&caches).unwrap().flatten().map(|e| e.path());
+        let kept: Vec<_> = kept.filter(|p| *p != path).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(fs::read(&kept[0]).unwrap(), before);
+        assert_ne!(fs::read(&path).unwrap(), before);
+
+        // As much or more replaces the cache, as before.
+        fs::write(&demo, &whole).unwrap();
+        let loaded = load_or_parse(&demo, Some(&caches)).unwrap();
+        assert_eq!(loaded.timeline.kills.len(), 3);
+        assert!(loaded.warning.is_none());
+        assert_eq!(files(), 2);
+        // Gone, the whole match opens, and the kept copy has nothing to add.
+        fs::remove_file(&demo).unwrap();
+        let loaded = load_or_parse(&demo, Some(&caches)).unwrap();
+        assert_eq!(loaded.source, LoadSource::Salvaged);
+        assert!(!loaded.warning.unwrap().contains("-kept-"));
+        // Had it been the short one, the copy would be named, and a file that
+        // isn't a whole cache wouldn't.
+        write_cache(&path, stamp(&caches).unwrap(), &short).unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy();
+        fs::write(caches.join(format!("{stem}-kept-1.sltimeline")), b"SLTL").unwrap();
+        let loaded = load_or_parse(&demo, Some(&caches)).unwrap();
+        let name = kept[0].file_name().unwrap().to_string_lossy();
+        assert!(loaded.warning.unwrap().contains(&*name));
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn another_match_of_the_same_players_is_not_the_same_match() {
+        let mut old = sample_timeline();
+        old.rounds.push(old.rounds[0]);
+        assert!(covers(&old, &old));
+        // As much of everything, but it went another way.
+        let mut other = old.clone();
+        other.rounds[0].end_tick += 1;
+        assert!(!covers(&other, &old));
+        let mut other = old.clone();
+        other.kills[0].tick += 1;
+        assert!(!covers(&other, &old));
+        // The last round of a demo cut short may end otherwise in a whole one.
+        let mut whole = old.clone();
+        whole.rounds[1].end_tick += 1;
+        assert!(covers(&whole, &old));
+    }
+
+    #[test]
+    fn keeping_a_cache_never_writes_over_a_file() {
+        let dir = temp_dir("cache-keep");
+        let path = dir.join("aa.sltimeline");
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        write_cache(&path, st, &sample_timeline()).unwrap();
+        // Every name for the next minute is taken.
+        let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.unwrap().as_secs();
+        let taken = (now..now + 60).map(|n| dir.join(format!("aa-kept-{n}.sltimeline")));
+        let taken: Vec<_> = taken.collect();
+        for p in &taken {
+            fs::write(p, b"other").unwrap();
+        }
+        let kept = keep_fuller(&path, &without_kills()).unwrap().unwrap();
+        assert!(!taken.contains(&kept));
+        assert!(taken.iter().all(|p| fs::read(p).unwrap() == b"other"));
+        assert_eq!(fs::read(&kept).unwrap(), fs::read(&path).unwrap());
+
+        // The way without hard links.
+        let copy = dir.join("copy");
+        write_new(&copy, b"one").unwrap();
+        let again = write_new(&copy, b"two").unwrap_err();
+        assert_eq!(again.kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&copy).unwrap(), b"one");
+
+        // Nothing there is fine; something that can't be read is not.
+        assert!(matches!(
+            keep_fuller(&dir.join("bb"), &without_kills()),
+            Ok(None)
+        ));
+        assert!(keep_fuller(&dir, &without_kills()).is_err());
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn a_share_is_found_by_the_name_it_had() {
+        assert_eq!(verbatim(r"C:\a\b.dem"), r"\\?\C:\a\b.dem");
+        assert_eq!(verbatim(r"\\nas\d\b.dem"), r"\\?\UNC\nas\d\b.dem");
+        assert_eq!(verbatim(r"\\?\C:\b.dem"), r"\\?\C:\b.dem");
+    }
+
+    #[test]
+    fn a_panic_in_the_parser_leaves_the_cache_in_use() {
+        let dir = temp_dir("cache-panic");
+        let path = dir.join("x.sltimeline");
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        write_cache(&path, st, &without_kills()).unwrap();
+        let before = fs::read(&path).unwrap();
+        let loaded = refreshed(without_kills(), &path, st, |_| panic!("damaged demo"));
+        assert_eq!(loaded.source, LoadSource::Cache);
+        assert_eq!(loaded.timeline, without_kills());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn only_old_parts_of_the_same_cache_are_removed() {
+        let dir = temp_dir("cache-parts");
+        let path = dir.join("aa.sltimeline");
+        let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86400);
+        let parts = [
+            ("aa.1.tmp", true),
+            ("aa.2.tmp", false),
+            ("ab.1.tmp", true),
+            ("aa.tmp", true),
+        ];
+        for (name, old) in parts {
+            let f = fs::File::create(dir.join(name)).unwrap();
+            if old {
+                f.set_modified(long_ago).unwrap();
+            }
+        }
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        write_cache(&path, st, &sample_timeline()).unwrap();
+        let mut left: Vec<_> = fs::read_dir(&*dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["aa.2.tmp", "aa.sltimeline", "aa.tmp", "ab.1.tmp"]);
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn effects_without_kills_are_saved_once() {
+        let dir = temp_dir("cache-effects");
+        let path = dir.join("x.sltimeline");
+        let st = Stamp {
+            size: 1,
+            mtime_ns: 2,
+        };
+        let mut bare = without_kills();
+        bare.effects.clear();
+        write_cache(&path, st, &bare).unwrap();
+        let load = || {
+            let cached = read_cache(&path, st).unwrap().unwrap();
+            refreshed(cached, &path, st, |_| Ok(Some(without_kills())))
+        };
+        let first = load();
+        assert_eq!(first.source, LoadSource::Parsed);
+        assert_eq!(first.timeline, without_kills());
+        // Nothing left to gain: used as it is.
+        assert_eq!(load().source, LoadSource::Cache);
+        assert_eq!(load().timeline, without_kills());
+        fs::remove_dir_all(&*dir).unwrap();
+    }
+
+    #[test]
+    fn a_cache_without_kills_is_kept_when_its_demo_gives_none() {
+        let dir = temp_dir("cache-no-kills");
+        let (demo, caches, cache) = demo_with_cache(&dir);
+        let st = stamp(&demo).unwrap();
+        write_cache(&cache, st, &without_kills()).unwrap();
+        let before = fs::read(&cache).unwrap();
+        // The demo has its list, still has nothing, or can't be parsed.
+        let mut nothing = without_kills();
+        nothing.effects.clear();
+        for parsed in [Ok(None), Ok(Some(nothing)), Err(anyhow::anyhow!("damaged"))] {
+            let loaded = refreshed(without_kills(), &cache, st, |_| parsed);
+            assert_eq!(loaded.source, LoadSource::Cache);
+            assert_eq!(loaded.timeline, without_kills());
+        }
+        // Through the front door: the demo matches its cache but isn't a real
+        // one, then it is written over, then it is gone.
+        let source = || load_or_parse(&demo, Some(&caches)).unwrap().source;
+        assert_eq!(source(), LoadSource::Cache);
+        fs::write(&demo, b"garbage").unwrap();
+        assert_eq!(source(), LoadSource::Salvaged);
+        fs::remove_file(&demo).unwrap();
+        assert_eq!(source(), LoadSource::Salvaged);
+        assert_eq!(fs::read(&cache).unwrap(), before);
         fs::remove_dir_all(&*dir).unwrap();
     }
 

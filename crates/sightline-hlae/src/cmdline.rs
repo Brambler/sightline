@@ -10,6 +10,10 @@ use std::fmt;
 /// The flag every HLAE launch of CS2 must carry.
 pub const INSECURE: &str = "-insecure";
 
+/// Switches CS2's remote console off. As fixed as `-insecure`;
+/// [`crate::console_port`] checks that it worked.
+pub const NO_REMOTE_CONSOLE: &str = "-novconsole";
+
 /// Default window size: HLAE's own CS2 default (`hlae/Config.cs`,
 /// `CfgLauncherCs2` defaults, L242-243; research §4). A render's settings can
 /// pick another size; the game is always windowed.
@@ -41,13 +45,15 @@ pub fn window_size_problem(width: u32, height: u32) -> Option<String> {
 /// Command line HLAE passes to `cs2.exe` (its `-cmdLine` value; HLAE's
 /// `Loader.cs` passes it on verbatim).
 ///
-/// Always starts as `-steam -insecure -console -sw -w <width> -h <height>`
+/// Always starts as
+/// `-steam -insecure -novconsole -console -sw -w <width> -h <height>`
 /// (1920 × 1080 unless [`Cs2CommandLine::with_window`] picks another size):
 /// - `-steam -insecure` and `-sw -w -h` are what `hlae/LaunchCs2.cs` builds;
 ///   `-sw` is windowed (wiki `AfxHookSource2`, "Launch options").
 /// - `-console` comes from HLAE's default custom launch options
 ///   (`hlae/Config.cs`, `CfgLauncherCs2`, L246), so the console is open for
 ///   Sightline's log lines. HLAE's `+sv_lan 1` isn't needed to play a demo.
+/// - `-novconsole` is [`NO_REMOTE_CONSOLE`].
 ///
 /// Callers can only append.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +86,7 @@ impl Cs2CommandLine {
         let args = [
             "-steam",
             INSECURE,
+            NO_REMOTE_CONSOLE,
             "-console",
             "-sw",
             "-w",
@@ -152,13 +159,15 @@ mod tests {
         let mut cmd = Cs2CommandLine::new();
         assert_eq!(
             cmd.to_string(),
-            "-steam -insecure -console -sw -w 1920 -h 1080"
+            "-steam -insecure -novconsole -console -sw -w 1920 -h 1080"
         );
         assert_eq!(cmd, Cs2CommandLine::default());
         cmd.push("+mirv_script_load")
             .push_quoted("C:\\a b\\render.js")
             .unwrap();
-        assert_eq!(cmd.args().iter().filter(|a| *a == INSECURE).count(), 1);
+        for fixed in [INSECURE, NO_REMOTE_CONSOLE] {
+            assert_eq!(cmd.args().iter().filter(|a| *a == fixed).count(), 1);
+        }
         assert!(
             cmd.to_string()
                 .ends_with("-h 1080 +mirv_script_load \"C:\\a b\\render.js\"")
@@ -170,7 +179,7 @@ mod tests {
         let cmd = Cs2CommandLine::with_window(2560, 1440).unwrap();
         assert_eq!(
             cmd.to_string(),
-            "-steam -insecure -console -sw -w 2560 -h 1440"
+            "-steam -insecure -novconsole -console -sw -w 2560 -h 1440"
         );
         assert_eq!(
             Cs2CommandLine::with_window(1920, 1080).unwrap(),
@@ -186,6 +195,6 @@ mod tests {
     fn refuses_quotes() {
         let mut cmd = Cs2CommandLine::new();
         assert!(cmd.push_quoted("a\"b").is_err());
-        assert_eq!(cmd.args().len(), 8);
+        assert_eq!(cmd.args().len(), 9);
     }
 }

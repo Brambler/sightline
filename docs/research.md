@@ -210,7 +210,7 @@ HLAE has no CLI for its CS2 launcher dialog. The generic custom loader is script
 "<HLAE>\HLAE.exe" -customLoader -noGui -autoStart -noConfig
   -hookDllPath "<HLAE>\x64\AfxHookSource2.dll"
   -programPath "<CS2>\game\bin\win64\cs2.exe"
-  -cmdLine "-steam -insecure -console -sw -w <W> -h <H> <extra>"
+  -cmdLine "-steam -insecure -novconsole -console -sw -w <W> -h <H> <extra>"
   -addEnv "SteamPath=<Steam>"
   -addEnv "SteamClientLaunch=1"
   -addEnv "SteamGameId=730"
@@ -221,6 +221,7 @@ HLAE has no CLI for its CS2 launcher dialog. The generic custom loader is script
 - `<Steam>`: registry `HKLM\SOFTWARE\WOW6432Node\Valve\Steam`, value `InstallPath` (as LaunchCs2 does). User-overridable.
 - `<CS2>`: `steamapps\common\Counter-Strike Global Offensive` (local: under `C:\Program Files (x86)\Steam`).
 - `-sw -w 1920 -h 1080`: CS2 always runs windowed at a fixed 1920x1080 (owner's request, 2026-11-29). `Cs2CommandLine::new` adds these with `-insecure`; the constants are `WINDOW_WIDTH` and `WINDOW_HEIGHT` in `sightline-hlae::cmdline`. The path camera's preview is framed to the same 16:9 (§12).
+- `-novconsole` switches CS2's remote console off (a CS2 launch option; checked with CS2 1.42.0.2 on 2026-12-27). `Cs2CommandLine` always adds it, and `console_port` looks after each launch whether it worked.
 - `<extra>` for a render is `+mirv_script_load "<render folder>\render.js"`: CS2 runs `+` arguments as console commands at startup, so the render script loads without typing in the console or writing into the game folder. Checked by renders 4-7 (§12).
 - `-noConfig` is also accepted by Program.cs (skip HLAE's saved config); Sightline passes it so the user's HLAE settings don't leak in.
 - **`-insecure` is mandatory.** `sightline-hlae` builds the command line through one type, `Cs2CommandLine`, whose constructor always inserts `-insecure` and whose API has no way to remove it; unit tests assert every built command contains it.
@@ -1484,7 +1485,7 @@ Built from §22.1, §22.2, §22.6 and the Phase A results (§22.11). Run in CS2 
 - **Job.** A batch holds camera paths and POV shots (`RenderJob::kind`, `ShotKind::Path`/`Pov`, sorted by first tick). A POV job writes no `shot.campath.xml` and no roundtrip campath. `job.json` from before Phase C still opens (the kind is flattened into the job, so old files read as paths).
 - **Per shot** (`ShotConfig`): `fps` (a POV shot's own, else the project's), `lead_in`, `audio` (`startMovieWav`) and `pov { steamid, fov }`. `host_framerate`, `mirv_streams record fps` and the frame check all use the shot's `fps`.
 - **Script, on arming a POV shot:** `mirv_fov <fov>` if the shot sets one; `spec_autodirector 0`, `cl_obs_interp_enable 0` (both saved and put back with the batch's cvars, `POV_CVARS`); `spec_mode 2`; `spec_player <index>`, where `<index>` is the player controller whose `getSteamId()` equals the shot's SteamID64 (`pov-player` if none). It then waits until `getObserverTargetHandle()` points at that controller's pawn in mode 2 (re-sending `spec_mode 2` and `spec_player` every 25 frames; `pov-acquire` only once the demo reaches the shot's lead-in, or after `POV_ACQUIRE_MS` = 60 s of wall-clock time, with a `seen-mode…-target…-pawn…-tick…` marker of what the spectator was on), runs `spec_lock_to_current_player`, and records.
-- **Per-frame checks while recording** (each fails the shot, and the batch goes on to the next): target is another pawn (`pov-target`); observer mode isn't 2 (`pov-mode`); the target's health is 0 (`pov-dead`); the rendered view is more than `POV_EYE_TOLERANCE` (1 u) from the target's `getRenderEyeOrigin()` (`pov-view`); a getter threw (`pov-check`). After the shot: `mirv_fov default`.
+- **Per-frame checks while recording** (each fails the shot, and the batch goes on to the next): target is another pawn (`pov-target`); observer mode isn't 2 (`pov-mode`); the target's health is 0 (`pov-dead`); the rendered view is more than `POV_EYE_TOLERANCE` (1 u) from the target's `getRenderEyeOrigin()` (`pov-view`), except in the dip after a landing, §22.15; a getter threw (`pov-check`). After the shot: `mirv_fov default`.
 - **Sound.** POV shots record sound unless the shot's Audio is off; camera paths only with Render > Video > Sound for camera paths (`RenderSettings::path_audio`, off by default). After the video exists (HLAE's preset, or `make_video`), `ffmpeg::add_audio` runs the §22.6 command, logs to `ffmpeg-audio.log` beside the take and replaces `video.<ext>`. The WAV is kept. A shot that asked for sound and got no `audio.wav` fails its check.
 - **App.** Render (one) takes the selected POV shot, else the active path, in the drawer, the Render menu and `--render`; Render all and `--render-all` take every path and POV shot.
 - **In-game run (2026-12-02, de_cache demo one patch old, debug build, `--render-all`, MP4 preset):**
@@ -1561,6 +1562,18 @@ The path camera, Player view and the key preview's PiP draw a schematic of what 
   - Team bar, health, armour, ammo and radar are labelled outlines where CS2 puts them, not their look.
 - **Crosshair:** Drawn uses the same `sprite` as the frames (§23.12). Own uses the player's code from the demo through the same sprite, else CS2's default; a style Sightline doesn't draw falls back to the default.
 - **Not previewed (in game only):** sky, viewmodel, fog, exposure, colour grade, post-processing, sound. A tag at the bottom-left of the viewport says so.
+
+### 22.15 CS2's dip after a landing (2026-12-27)
+
+A POV shot failed with `pov-view` while its frames looked right: the player had just landed. Measured in CS2 (1.42.0.2, 64-tick Premier demo) with a listener that saved `currentView`, `getRenderEyeOrigin()`, the demo's time and the target's health on every frame:
+
+- **What CS2 does.** After a landing it lowers the in-eye view under the player's eyes and raises it again. `getRenderEyeOrigin()` doesn't have the dip.
+- **Shape.** Straight down (0.000 u sideways), always 3.00 u at most, over in 0.2 s. Per frame at 60 fps: 0.06, 0.44, 1.50, 2.55, 2.94, 3.00, 2.94, 2.56, 1.50, 0.44, 0.06. Over 1 u for 7 frames (0.1 s).
+- **When.** The same on 13 landings, falling at 256 to 581 u/s in the demo, 3 of them jumps in place (an ordinary jump lands at about 300 u/s). Landings up to 214 u/s had none, and crouching, standing up and steps don't move the view off the eyes.
+- **Not prediction.** The same curve with `cl_demo_predict` 1 and 0.
+- **A death looks different.** On the first frame after six deaths, one of them 25 ticks after a landing, the view was 16 to 23 u beside the eyes and 10 to 15 u under them, and further on the next frames.
+
+So the script allows the view under the eyes, with at most `POV_EYE_TOLERANCE` (1 u) sideways, down to `POV_DIP_DEPTH` (4 u) and for at most `POV_DIP_SECS` (0.25 s) more than 1 u away. Anything else fails as before. A `pov-view` failure notes how far off the view was and the tick (`view-side<u>-down<u>-tick<t>.campath.xml`), and any shot that fails while recording keeps its receipts up to that frame. Follow shots place the camera themselves and Play in CS2 records nothing: neither has this check.
 
 ## 23. Crosshair and world look (checked 2026-12-02, research only)
 
@@ -2268,8 +2281,16 @@ While a Play shows, `preview::live_look` builds the playing shot's look every fr
   - A Play becomes the one in force only once CS2 has taken it (any answer but `loadfailed` or `skipped`). Until then the live look sends nothing; once a Play has failed, looks go on for the Play CS2 still runs. Pruning keeps that Play's files and the last Play's answers, so the status line keeps showing the failure. A Play CS2 couldn't load leaves the previous one in force, so its campath is still there for a Loop or seek back. The status line shows the failure.
   - Round 4: a Stop, too, changes nothing until CS2 has taken it, and a write that fails is toasted. Plays and Stops sent within one status poll all wait in a list until answered; the newest one taken wins, and pruning keeps every one not settled yet. Once Quit is sent (a render closing the preview, Close CS2, an exit) no Look, Play or Stop is written after it, since the script would load that instead and CS2 would wait to be forced.
   - Batch 5 (Spark's should-fix): a new session resets the last answer toasted (`said`; numbers start again at 1); `Session::prune` also removes the `.part` of each message it prunes (`message_number` reads through `.part`); `recover_at_start` no longer holds Plays back while a CS2 runs (batch 6 adds the waiter, next item); a body capture forces only its own CS2 by process id, and with none known gives up instead of `taskkill /IM`, leaving the snapshot for the next launch (`close_action`); `play_probe` closes only the CS2 it saw start.
-  - Batch 6: the start-up waiter, described in §27.6 item 6. A CS2 running at start no longer means waiting for the next launch: `guard::wait_tick` (every 2 s, under `RECOVERY_LOCK`, which every launch's `recover_then_persist` also holds) puts the snapshot back once no CS2 runs, touches the record while the record's own CS2 runs, and stops once the record is gone or carries another `created` stamp. It reads the record once per step, so what goes back is the snapshot whose stamp was checked. A failed touch is logged once and the waiter goes on; a record that can't be read or files that can't be put back end it with a toast, the snapshot left for the next launch or start. The lock is per process; a second Sightline or a dev probe beside it relies on the stamp check (and `persist` refusing a folder with a record).
+  - Batch 6: the start-up waiter, described in §27.6 item 6. A CS2 running at start no longer means waiting for the next launch: `guard::wait_tick` (every 2 s, under `RECOVERY_LOCK`, which every launch's `recover_then_persist` also holds) puts the snapshot back once no CS2 runs, touches the record while the record's own CS2 runs, and stops once the record is gone or carries another `created` stamp. It reads the record once per step, so what goes back is the snapshot whose stamp was checked. A failed touch is logged once and the waiter goes on; a record that can't be read or files that can't be put back end it with a toast (since §27.11 only after five tries in a row), the snapshot left for the next launch or start. The lock is per process; a second Sightline or a dev probe beside it relies on the stamp check (and `persist` refusing a folder with a record).
   - `play_probe` touches its copy on disk every 10 s while CS2 runs, as the app does, so a long run's quit-time writes aren't taken for the user's. Once CS2 is confirmed closed it puts this session's snapshot back with `restore` and removes the copy only if that worked. A run error counts as a failure, and the probe exits with an error after cleanup.
+
+### 27.11 When HLAE fails after CS2 has started (2026-12-25, from the source; not reproduced)
+
+- **The fault, in 0.1.8 and before.** `Loader.Load` creates CS2 suspended and injects the hook. If that fails, its `finally` still resumes CS2 ([Loader.cs](https://github.com/advancedfx/advancedfx/blob/d732556bb62d8e6b594cec23dcb3f5ebe2f43fbe/hlae/Loader.cs)), then HLAE shows an error window and ends with exit code 1 once it is closed. So CS2 runs on without the hook, with Sightline's window size, and saves that as it quits. Renders, Play in CS2 and body capture took every failed launch for "CS2 didn't start" and dropped the copy of the player's settings.
+- **Now** `launch::launch_with` takes the pending folder and decides itself. HLAE never ran (refused before, or the program couldn't be started): nothing changed, the copy goes. HLAE ran and failed: the copy stays, and `preview::put_back_when_closed` puts it back with the start-up waiter's own loop (`guard::wait_tick`) once no CS2 runs. The user is told to close CS2; nothing is ended. A CS2 that couldn't be closed after a Cancel or a capture gets the same waiter instead of waiting for Sightline's next start. A headless render waits for that CS2 to close, without a limit, before it exits with 1. The waiter only takes a copy this Sightline made (`guard::own_pending`).
+- **The 120 s rule** (`RECOVER_SLACK_SECS`) would have kept CS2's version if nobody noted that CS2 still runs. So `run_hlae` looks for CS2 every 2 s while HLAE is open, its error window included, and notes the process id and the time in the record; the waiter goes on from there. A CS2 counts as HLAE's only if Windows gives this HLAE as its parent (`Win32_Process.ParentProcessId`; Sightline still holds HLAE's handle, so no other process can have its number). The player can start their own CS2 behind HLAE's error window: such a one, or one whose parent Windows can't name, is noted as `GuardRecord::other_cs2`, as is any CS2 the waiter sees beside or after Sightline's own. The files are then never written over, however recent: the player is asked.
+- **When the rule does apply** (Sightline crashed or was closed while CS2 stayed open, and CS2 quit more than 120 s later), nobody can tell whose changes the files hold. Sightline used to leave CS2's version and say so in a toast. It now asks which settings the player wants (`preview::settings_prompt`); `guard::put_kept_back` copies what it replaces into the same `guard-kept-<created>` folder first (`<n>.now.bak`), so both versions stay. Every launch and the waiter report through `preview::note_recovery` (also when the launch is refused right after), which also logs the folder (all a headless render can do). The question waits while a session has its own copy, and only the files left alone are put back. It isn't asked again after Sightline is closed without an answer; the copies stay in that folder.
+- **A settings file that is there but can't be read** refuses the start (`SettingsGuard::snapshot`, after three tries). Before, it was left out of the copy without a word.
 
 ## 30. Ragdolls: a follow camera that stays on the body (checked 2026-12-21, research and two probes)
 
@@ -2642,3 +2663,78 @@ Owner's asks (2026-12-21): a Test look button that pauses Sightline like a rende
 - [IntersectionObserver](https://developer.mozilla.org/en-US/docs/Web/API/Intersection_Observer_API) starts the muted trailer once 35% is visible. The [autoplay policy](https://developer.mozilla.org/en-US/docs/Web/Media/Guides/Autoplay) can still block playback; native controls stay available. Clicking “Watch the trailer” requests playback with sound.
 - **Record in CS2:** the [trailer](https://github.com/Brambler/sightline/blob/docs/assets/promo/README.md) wipe at 43.2 s, split back into its two original inputs. The local edit (`one-round/film.py`, 40.8–45.6 s) samples the preview at `(43.2 − 40.8) × 0.85` seconds (frame 122 at 60 fps) and the game take 11.53125 s later (frame 407 at 30 fps). Both use the trailer’s 1.12× framing after cropping the editor viewport. A [range input](https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/input/range) controls the [clip](https://developer.mozilla.org/en-US/docs/Web/CSS/clip-path) over the full CS2 still. No second timeline or separate camera interpolation.
 - **Frame the action:** frame 152 of the original 30 fps POV recording, before adding the five diamonds. The fixed crosshair is retouched out. The gun-off example is a composite with the unobstructed doorway from frame 179 and nearby floor, not another CS2 recording. As in the desktop [HUD mock-up](../crates/sightline-app/src/hud_preview.rs), the overlay illustrates the [visual presets](../crates/sightline-core/src/visuals.rs) and overrides. The radar, counters and kill notice are examples, not game data.
+
+## 36. Demos recorded without their event list (checked 2026-12-24)
+
+A 2023 demo (patch 13969) opened in 0.1.8 with rounds, players and grenades, but no kills, smokes or fires, and no error. The events are in the file. What is missing is the message that names them.
+
+### 36.1 What the file holds
+
+- **Whole, not cut short:** `DEM_Stop` at tick 157840, then `DEM_FileInfo` (157840 ticks) ending on the file's last byte. 20 rounds. Read with a scratch walker of the raw packets, separate from awpy's.
+- **Events are ids and unnamed values** (`CMsgSource1LegacyGameEvent`, message 207). The names and each value's name come once, at tick -1, in `CMsgSource1LegacyGameEventList` (message 205). This demo has 31,246 events of 53 ids and **no message 205**.
+- **219 events are kills:** id 53 with the 24 value types of `player_death`. Checked against the list in a demo of patch 13964, all 53 ids have exactly the types that list gives them, and the counts agree with each other (219 `entity_killed`, 20 `round_freeze_end`, 14 plants).
+
+### 36.2 Where they are lost
+
+- awpy 3.3.1 names an event without a description `event_<id>` and gives it no keys ([`events.rs` `decode_legacy_event`](https://docs.rs/crate/awpy/3.3.1/source/src/demo/events.rs)). `Parser::kills` keeps events named `player_death`, so it returns an empty list, not an error.
+- **Smokes and fires go too:** awpy takes their start and end from `smokegrenade_detonate`, `smokegrenade_expired`, `inferno_startburn` and `inferno_expire` ([`datasets.rs`](https://docs.rs/crate/awpy/3.3.1/source/src/datasets.rs)).
+- Rounds, positions, weapons in hand, grenade flights, agents and crosshair codes come from entities and are complete.
+- awpy's main branch, after 3.7.0, is no different ([`events.rs` at 65e4b84b](https://github.com/pnxenopoulos/awpy/blob/65e4b84bd611a2b80b79394c13d5aefe0502d7e4/crates/awpy/src/demo/events.rs#L44)), and none of its issues mentioned it. An upgrade wouldn't help. Reported on 2026-12-24 as [awpy #551](https://github.com/pnxenopoulos/awpy/issues/551).
+
+### 36.3 Which demos
+
+- Start of each of the owner's 44 CS2 demos (first 8 MB, read only): **14 of the 17 from patches 13960 to 13971 have no list**; all 27 from 13985 on have one. Demos of 13961 and 13964 exist both with and without, so it depends on the recording, not the patch.
+- demoinfocs puts it down to "a CS2 bug with `sv_hibernate_when_empty`" ([options.go](https://github.com/markus-wa/demoinfocs-golang/blob/e1fd8279e101988711b8557d5de4e5f00bbab049/pkg/demoinfocs/options.go#L119-L121)). demoparser had the same report about Esportal demos in November 2023 ([#63](https://github.com/LaihoE/demoparser/issues/63)).
+- Different problem, same symptom: in #63 demoparser's author says some matchmaking demos of that month hold no game events at all. Those kills can't be recovered this way. None of the owner's demos is like that.
+
+### 36.4 What others do
+
+Both ship whole lists and use one when the demo has none: demoinfocs picks by patch, one list for everything before 13992 ([s2_commands.go](https://github.com/markus-wa/demoinfocs-golang/blob/e1fd8279e101988711b8557d5de4e5f00bbab049/pkg/demoinfocs/s2_commands.go#L512)); demoparser has a single one ([parser.rs](https://github.com/LaihoE/demoparser/blob/857808f32a57e5d4b3ecc9e2ff3fa308cfdc3a17/src/parser/src/first_pass/parser.rs#L193-L239)).
+
+Ids in nine lists read from demos (the lists of 13961, 13964, 13985, 13990 and 13992 are identical, 277 events):
+
+| Patch | `player_death` | smoke detonate, expired | inferno start, expire |
+|---|---|---|---|
+| 13961 to 13992 | 53, 24 values | 190, 191 | 196, 197 |
+| 13993, 14002 | 53, 24 values | 191, 192 | 197, 198 |
+| 14012 | 53, 25 values (`attackerinair`) | 189, 190 | 195, 196 |
+| 14202 | 53, 25 values | 191, 192 | 197, 198 |
+
+demoinfocs already changes list at 13992, while the 13992 demo read here still has the older ids, so Sightline trusts the smoke and fire ids only up to 13990, where both agree. In the lists of 13964, 14002 and 14202, no other event starts with `player_death`'s 24 types. The smoke and fire events share theirs with others.
+
+### 36.5 What Sightline does (`sightline_demo::event_names`)
+
+- awpy can't be handed descriptions, but it reads a demo from memory. When a demo parses without kills and none of its events has a name, Sightline puts one signon packet with the missing descriptions after the file header, in a copy in memory (the header's two offsets move with it), and awpy reads that. No new dependency, no Valve data. Such a demo is parsed twice, once (10.6 s instead of 5), and needs its own size in memory meanwhile. The normal parse comes first because awpy's event scan believes the sizes a demo claims (an 84-byte file can ask for 1 GiB), while the other passes have limits.
+- `player_death` is found by its types, on any patch. Smokes and fires go by id, only up to patch 13990, and only if the types fit. A later demo without a list would get its kills but no smokes or fires; none is known.
+- **Caches:** format 6 and `PARSER_ID` are unchanged. A current cache without kills has its demo's events scanned (0.2 s for a 142 MB demo without any). The demo is parsed again only if its list is missing and its events can add something the cache lacks, so one with smokes but no kills is parsed again once, not on every load. (Left: a demo with a smoke or fire start awpy can't match to its grenade, no other effects and no kills is parsed again each time.) The cache is replaced only if the demo is still the same file afterwards and the new timeline is no worse (`cache::improves`): same map, tick rate and patch, the same players in the same places (captured bodies name them by index), at least as many ticks, samples, rounds, grenades, smokes and fires, the same kills as far as the old one goes, and the same end and winner for every round but its last. Otherwise the cache is kept and used. A demo that is gone or damaged leaves it as it was, byte for byte.
+- **A demo that changed and holds less.** A demo cut between two commands, or with a zeroed tail, can still parse (its header's file-info offset, if set, must lie inside the file). Before, that short parse replaced the whole saved match. Now `cache::keep_fuller` first gives the old cache a second name, `<hash>-kept-<unix secs>.sltimeline` (a hard link, else a copy), so nothing is lost if the new one can't be written, and the load says so. Sightline reads kept files twice: before keeping another, so the same one isn't kept twice, and when a saved match is opened without its demo, where it reads every one (many would slow that opening) and the warning names the fullest that holds something the opened one lacks. It never shows or removes one itself. To use it, give it the old name while the demo is missing.
+- With no kills read, the Match and Highlights tabs say "No kills could be read from this demo."
+
+### 36.6 Checked
+
+- The list was removed from copies of demos that have one, and each parsed next to its original. Patches 13964 and 13990: **the whole timelines are equal** (140 and 136 kills, 133 and 181 smokes and fires). Patches 14002 and 14202: the same 160 and 143 kills, field for field, and no smokes or fires, as expected.
+- The demo in question: 219 kills (99 headshots, 210 with both players known), 200 smokes and fires, 18 highlights. A cache written by 0.1.8's code was replaced on the first load (5.9 s) and read as usual on the second (0.16 s); the file is the same, byte for byte, as one made from nothing. Apart from kills, smokes and fires, the new timeline equals the old cache's.
+- In the app (`--screenshot`): the Match tab lists each round's kills and the Highlights tab its 18 moments. The second start read the cache.
+- The same demo cut to a third, its header offsets cleared: 103 kills load, and the cache of the whole match is kept aside byte for byte.
+- Not related: one demo of patch 13960 was cut off while recording, and awpy refuses the whole file. Only its last command is incomplete, 89 bytes of 129 MB. A scratch copy without them and with a `DEM_Stop` added parses to tick 140759: 22 rounds, 163 kills. Sightline doesn't do this yet (§36.7).
+
+### 36.7 Idea for a later release: demos cut off while recording (not built)
+
+**The problem.** A recording that stops halfway through a command (a crash, a full disk, a server killed) ends in part of one. pbdems2's `CommandIter` returns an error there, awpy passes it on, and nothing opens, though everything before it is whole. One of the owner's 44 demos is like this (§36.6).
+
+**What it takes**
+
+1. Only after the normal parse fails: walk the outer commands (command, tick, size, body; [`stream.rs`](https://docs.rs/crate/pbdems2/0.4.2/source/src/demo/stream.rs)) to the last whole one. The walk reads headers only, so it is quick, and it must keep pbdems2's size limits.
+2. If only the last command is incomplete, parse a copy in memory cut after the last whole one. The demo itself is never written. `named_parser` already parses from such a copy, so a cut-off demo without its event list needs both steps on the same one.
+3. The test copy also got a `DEM_Stop`. From the code it may not need one, since the iterator ends quietly at the end of the data. Try without first.
+4. Zero the header's file-info offset if it points past the cut.
+5. A new `LoadSource`, or a warning, saying the recording ends early and where. `recording_refusal` has to decide about Render, Test look, Play in CS2 and body capture.
+
+**What could go wrong**
+
+- **A cache is replaced by less.** Today a demo that fails to parse leaves its cache alone and `salvage` opens it. If it parses in part, it takes the ordinary path and writes a cache. `keep_fuller` would keep the old one, but the short one would then be the one that opens. The saved copy must win whenever it holds more. This matters most for a match whose only copy is its cache.
+- **A copy or download still running looks the same.** Its partial timeline would be saved. The size and time change when it finishes, so the next load parses it again, but it shouldn't be saved in the first place.
+- **Damage in the middle isn't a cut.** After one wrong size the walk reads nonsense, which can look like an incomplete last command. Accept a cut only when the ticks never go back and the lost part is small, and say how much was lost.
+- **The last round is unfinished:** no winner, perhaps a last kill without its victim's death. Rounds, highlights and shots near the end need checking.
+- **CS2 may not play it.** Unknown, and it needs a test. Until then the timeline should be for editing only.
+- **Memory:** a second copy of the demo while it is parsed, as in §36.5.

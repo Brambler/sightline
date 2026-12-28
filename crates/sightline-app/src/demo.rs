@@ -161,6 +161,9 @@ fn finish_loading(mut commands: Commands, mut status: ResMut<DemoStatus>) {
                 tl.frame_count(),
                 tl.players.len()
             );
+            if let Some(w) = &loaded.warning {
+                warn!("{w}");
+            }
             match patch.warning() {
                 Some(w) => warn!("{w}"),
                 None => info!("demo patch: {patch}"),

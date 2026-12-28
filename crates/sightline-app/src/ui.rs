@@ -654,6 +654,7 @@ fn ui(
     crate::menu::show_toasts(&ctx, &mut shell.toasts, rest);
     crate::menu::unsaved_prompt(&ctx, &mut shell, &ed.project);
     crate::menu::paste_prompt(&ctx, ed, &mut rec.user, tl, &bindings);
+    crate::preview::settings_prompt(&ctx, &mut rec.preview, &mut shell.toasts);
     render_prompt(&ctx, ed, &mut rec);
     report_window(
         &ctx,
@@ -1480,6 +1481,10 @@ fn kills_in<'a>(
         .filter(move |(_, k)| (lo..hi).contains(&k.tick))
 }
 
+/// The Match and Highlights tabs, for a demo none of whose kills were read
+/// (research §36).
+const NO_KILLS: &str = "No kills could be read from this demo.";
+
 /// The Match tab: rounds, the playhead round's kills, players by team.
 fn match_tab(
     ui: &mut egui::Ui,
@@ -1501,7 +1506,9 @@ fn match_tab(
             &format!("ROUND {} KILLS", r.num),
             &kills.len().to_string(),
         );
-        if kills.is_empty() {
+        if tl.kills.is_empty() {
+            ui.weak(NO_KILLS);
+        } else if kills.is_empty() {
             ui.weak("No kills this round.");
         }
         let rate = tl.tick_rate();
@@ -4153,7 +4160,7 @@ fn report_window(
                     if i == 0 {
                         let guard = rec.rec.guard();
                         if let Some(line) = guard_line(&guard) {
-                            if matches!(guard, GuardStage::Failed(_)) {
+                            if matches!(guard, GuardStage::Failed(_) | GuardStage::Left) {
                                 ui.colored_label(ERROR, line);
                             } else {
                                 ui.weak(line);

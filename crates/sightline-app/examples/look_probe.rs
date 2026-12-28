@@ -758,8 +758,8 @@ fn main() -> Result<()> {
     cmd.push("+mirv_script_load").push_quoted(&plain(&script))?;
     println!("probe folder {}", out.display());
     println!("launching CS2 through HLAE ({} variants)", variants.len());
-    let guard = SettingsGuard::snapshot(&installs.steam_dir);
-    launch(&installs, &cmd)?;
+    let guard = SettingsGuard::snapshot(&installs.steam_dir)?;
+    launch(&installs, &cmd, &guard)?;
 
     let began = Instant::now();
     let mut seen = false;
