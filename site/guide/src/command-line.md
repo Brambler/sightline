@@ -40,6 +40,7 @@ window and quits. These pick what it shows:
 | `--workspace edit\|render` | Start in this workspace |
 | `--render-tab output\|look\|advanced` | Open the Render workspace on this tab |
 | `--camera-grid` | Show the Angles grid for the selected player shot |
+| `--settings <page>` | Open Settings on this page: `paths`, `presets`, `keys`, `interface`, `play` or `add-ons` |
 | `--tour <step>` | Hold the getting started tour on one step |
 
 ## Rendering without the window

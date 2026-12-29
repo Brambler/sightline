@@ -98,6 +98,22 @@ Sightline keeps the version you don't pick, in the folder named in the question.
 Sightline doesn't start CS2 if it can't copy your settings first. The message
 names the file. Close CS2 and any program that has the file open, then try again.
 
+## An older Sightline can't open my project
+
+Projects saved with 0.2.0 don't open in 0.1.10 or older. Update that copy of Sightline.
+See [Projects](files.md#projects).
+
+## Sightline asks about a project before it opens
+
+The project uses a shared folder on another computer, or brings its own commands for
+CS2. See [Projects](files.md#this-project-asks-for-more-than-its-cameras).
+
+## An add-on doesn't start or connect
+
+Its card in **Settings > Add-ons** says why. See
+[If an add-on doesn't start](add-ons.md#if-an-add-on-doesnt-start), and for the
+Assistant [If it doesn't connect](sightline-assistant.md#if-it-doesnt-connect).
+
 ## Still stuck?
 
 [Open an issue](https://github.com/Brambler/sightline/issues/new/choose) with

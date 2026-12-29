@@ -26,18 +26,23 @@ set the look and record.
   monitor. Closing the pop-out puts it back.
 - **Inspector** (right). Cards for whatever is selected: the key, the path, or
   the POV or follow shot.
+- **CS2 bar** (top). Only there while CS2 is open from Sightline. It says what CS2 is
+  doing. See [The CS2 bar](check-in-cs2.md#the-cs2-bar).
 - **Timeline** (bottom). The transport (round and tick steps, play, the key
   navigator and speed), then the ruler and a track per path and shot. Drag its top
   edge to make it taller; double-click the edge to fit the tracks again. The wheel
   zooms over the tracks and scrolls over their names.
 - **Status bar.** Chips for the demo, the map and HLAE. Click one for details and
-  fixes.
+  fixes. Some [add-ons](add-ons.md#the-add-on-chip) have a chip there too.
 
 ## The Shot list
 
 **+ Add shot** makes a camera path, a POV shot or a follow shot. **Play list** plays
 through every take, skipping the gaps between them. The list, the timeline and the
 render queue all use the same order.
+
+While CS2 is open from Sightline, the button is **Play list in CS2** and plays the list
+in the game. See [Play the whole list](check-in-cs2.md#play-the-whole-list).
 
 - **Reorder:** drag a shot by its number, or press **Alt+↑** and **Alt+↓**.
   **Sort by time** puts the list in time order once.
@@ -85,8 +90,9 @@ in **Settings > Interface**.
 
 ## Settings
 
-**Settings** (**Ctrl+,**) has pages for Paths, Presets, Play in CS2, Keys and
-Interface, and a search box that finds settings, shortcuts and preset names.
+**Settings** (**Ctrl+,**) has pages for Paths, Presets, Keys, Interface, Play
+in CS2 and [Add-ons](add-ons.md), and a search box that finds settings, shortcuts and
+preset names.
 Interface holds UI scale, Reduce motion, the startup animation, map textures, what
 to do when a map is missing, and the update check.
 
@@ -96,3 +102,6 @@ A project (`.sightline`) holds your camera paths, POV shots, render settings and
 the view you left it in. It points to the demo and the map rather than copying
 them. **Ctrl+S** saves; the window title shows `●` when there are unsaved
 changes. Undo and redo (**Ctrl+Z**, **Ctrl+Y**) keep 200 steps.
+
+Older versions of Sightline can't open a project saved with 0.2.0. See
+[Projects](files.md#projects).

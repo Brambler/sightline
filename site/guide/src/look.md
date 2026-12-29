@@ -17,16 +17,36 @@ each shot and puts every setting back afterwards.
 | Preset | What it shows |
 |---|---|
 | **Clean** | No HUD, no names over players, no X-ray, no demo bar, no build number or FPS readouts. The default. |
-| **Frag clip** | The crosshair and kill feed only. The kill feed shows just the POV player's kills, highlighted. |
+| **Frag clip** | The crosshair and kill feed only. The kill feed shows just the POV player's kills, highlighted and without assists. |
 | **Game HUD** | CS2's normal HUD. |
 
 **+ Save as preset** keeps your current settings as a preset of your own. Your
-presets are saved per Windows user and listed in **Settings > Presets**.
+presets are saved per Windows user and listed in **Settings > Presets**. You can't save
+over the three presets above.
+
+### Change a preset you already use
+
+To change one of your presets, save it again under the same name. The button then says
+**Update preset**.
+
+Every path and shot in the open project that uses the preset unchanged follows it, in
+one undo step. The ones you customised stay as they are.
+
+Opening an older project never changes a look by itself. If one of its presets is newer
+now, Sightline says so and offers:
+
+- **Update shots** takes the newer preset.
+- **Keep as customised** keeps the look as it is and stops asking.
+
+For an older project with the **Frag clip** look, **Update shots** also takes the
+preset's [Show on](#show-on). The HUD and kill feed then go from that project's camera
+paths and follow shots.
 
 ## The cards
 
 - **HUD and kill feed.** Which HUD to show, and the kill feed's options: only the
-  POV player's kills, highlight them, and how long each notice stays.
+  POV player's kills, highlight them, [hide assists](#hiding-assists), and how long each
+  notice stays. In the project's look it also has [Show on](#show-on).
 - **Player view** (POV shots only). The gun (shown or hidden, position, FOV and
   hand) and the crosshair:
   - **Player's own**: CS2 draws the player's crosshair when the HUD shows one.
@@ -46,6 +66,24 @@ presets are saved per Windows user and listed in **Settings > Presets**.
 
 To check a look in the game before you render, see
 [Checking shots in CS2](check-in-cs2.md).
+
+## Show on
+
+**Show on** chooses which shots get the project's HUD and kill feed: **POV shots**,
+**Follow shots** and **Camera paths**. It is in the **HUD and kill feed** card on the
+Render workspace's **Look** tab.
+
+New projects start with POV shots only. Projects from older versions keep all three, so
+they look as before.
+
+A path or shot with a look of its own doesn't follow **Show on**.
+
+## Hiding assists
+
+Tick **Hide assists** in the **HUD and kill feed** card, with the other kill feed
+options. Only the killer is named then: no assister, no "+" and no flash icon.
+
+It is off unless you turn it on. The **Frag clip** preset has it on.
 
 ## Depth of field
 

@@ -26,6 +26,18 @@ The installer needs WiX Toolset v3.14:
 powershell -ExecutionPolicy Bypass -File tools\installer\build.ps1
 ```
 
+## Making an add-on
+
+An add-on is a Windows program that Sightline starts, or that talks to the running
+Sightline. You publish it as a release of your own GitHub repository, and players install
+it by that link.
+
+- [`docs/addons.md`](https://github.com/Brambler/sightline/blob/main/docs/addons.md)
+  says what an add-on must contain, how Sightline talks to it, and how to get it on the
+  list.
+- [`crates/sightline-addon-examples`](https://github.com/Brambler/sightline/tree/main/crates/sightline-addon-examples)
+  has small working examples.
+
 ## Where to read more
 
 - [`CONTRIBUTING.md`](https://github.com/Brambler/sightline/blob/main/CONTRIBUTING.md):
