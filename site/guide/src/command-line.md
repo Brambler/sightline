@@ -19,7 +19,7 @@ sightline --project <file.sightline> [--maps-dir <dir>] [--path-camera]
 | `--map <file.glb>` | Use this map file instead of looking it up by name |
 | `--maps-dir <dir>` | Use this map folder |
 | `--cache-dir <dir>` | Keep parsed demos here |
-| `--config <file>` | Read this settings file instead of `./sightline.local.ron` |
+| `--config <file>` | Read this settings file. Without it, none is read |
 | `--tick <tick>` | Show this tick when the demo opens |
 | `--path-camera` | Start looking through the active path |
 | `--debug-overlay` | Start with the debug overlay (tick, time, pose) shown |
@@ -58,11 +58,12 @@ Both start CS2 through HLAE once the demo loads, print the check report, and exi
 with **0** if every shot passed. They exit with **1** if any failed, or if CS2's
 settings couldn't be put back.
 
-## Local settings file
+## Settings file
 
-Settings can also go in `sightline.local.ron` in the working directory. Keys:
+Settings can also go in a file that you name with `--config <file>`. Keys:
 `demo`, `map`, `maps_dir`, `cache_dir`, `models_dir`, `source2viewer_cli`,
-`hlae_dir`, `steam_dir`, `cs2_exe` and `render_dir`.
+`hlae_dir`, `steam_dir`, `cs2_exe` and `render_dir`. Relative paths count from
+the file's own folder.
 
 What wins, first to last: the command line, then the project's demo and map, then
-`sightline.local.ron`, then **Settings > Paths**.
+the `--config` file, then **Settings > Paths**.
