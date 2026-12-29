@@ -44,7 +44,7 @@ pub const STEAM_REG_VALUE: &str = "InstallPath";
 pub const CS2_UNDER_STEAM: &str =
     r"steamapps\common\Counter-Strike Global Offensive\game\bin\win64\cs2.exe";
 
-/// User overrides, from `sightline.local.ron`.
+/// User overrides, from Settings > Paths or the `--config` file.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct InstallPaths {
@@ -84,20 +84,20 @@ impl Installs {
             cs2_exe,
         };
         for (file, setting) in [
-            (found.hlae_exe(), "hlae_dir"),
-            (found.hook_dll(), "hlae_dir"),
-            (found.cs2_exe.clone(), "cs2_exe"),
+            (found.hlae_exe(), "the HLAE folder"),
+            (found.hook_dll(), "the HLAE folder"),
+            (found.cs2_exe.clone(), "cs2.exe"),
         ] {
             if !file.is_file() {
                 bail!(
-                    "{} not found; set `{setting}` in sightline.local.ron",
+                    "{} not found; set {setting} in Settings > Paths",
                     file.display()
                 );
             }
         }
         if !found.steam_dir.is_dir() {
             bail!(
-                "Steam folder {} not found; set `steam_dir` in sightline.local.ron",
+                "Steam folder {} not found; set the Steam folder in Settings > Paths",
                 found.steam_dir.display()
             );
         }
@@ -114,7 +114,7 @@ impl Installs {
         };
         if !cs2_exe.is_file() {
             bail!(
-                "{} not found; set `cs2_exe` in sightline.local.ron",
+                "{} not found; set cs2.exe in Settings > Paths",
                 cs2_exe.display()
             );
         }
@@ -490,7 +490,7 @@ fn steam_from_registry() -> Result<PathBuf> {
         .context("running reg query")?;
     parse_reg_sz(&String::from_utf8_lossy(&out.stdout), STEAM_REG_VALUE).with_context(|| {
         format!(
-            "Steam not found in the registry ({STEAM_REG_KEY}); set `steam_dir` in sightline.local.ron"
+            "Steam not found in the registry ({STEAM_REG_KEY}); set the Steam folder in Settings > Paths"
         )
     })
 }

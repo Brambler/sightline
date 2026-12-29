@@ -278,6 +278,10 @@ impl FileDialogs {
                     d.save_file()
                 }
             };
+            // A folder dialog can leave the program in the picked folder.
+            if let Err(e) = crate::folder::leave() {
+                warn!("after a file dialog: {e:#}");
+            }
             // The receiver is gone only if the app is closing.
             let _ = tx.send(picked);
         });
@@ -739,7 +743,7 @@ impl Doers<'_> {
     }
 
     /// Change a Settings > Paths entry, save it, and use it now where the
-    /// command line and `sightline.local.ron` leave it to the settings. The
+    /// command line and the `--config` file leave it to the settings. The
     /// map folder is fixed at startup, so it waits for a restart.
     fn set_path(&mut self, s: PathSetting, v: Option<PathBuf>) {
         s.set(&mut self.user.settings.paths, v);

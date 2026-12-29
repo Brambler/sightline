@@ -1,8 +1,9 @@
-//! Command line and the user's local config file.
+//! Command line and the config file named on it.
 //!
 //! Paths to demos and maps are always user-configured, never in the repo.
-//! The config file is `sightline.local.ron` in the working directory
-//! (gitignored), or the file given with `--config`:
+//! A config file is read only when `--config` names it; no file is looked for.
+//! `sightline.local.ron` is the usual name (gitignored). Relative paths in it
+//! are relative to its own folder:
 //!
 //! ```ron
 //! (
@@ -40,9 +41,6 @@ use sightline_hlae::render::default_render_root;
 
 use crate::project::ProjectFile;
 
-/// Default config file name, looked up in the working directory.
-pub const CONFIG_FILE: &str = "sightline.local.ron";
-
 pub const USAGE: &str = "\
 Usage: sightline [OPTIONS] [DEMO]
 
@@ -52,7 +50,7 @@ Options:
   --map <FILE>       Map glTF/GLB to load, overriding the lookup by map name
   --maps-dir <DIR>   Folder of exported map glTFs, looked up by the demo's map name
   --cache-dir <DIR>  Where parsed demos are cached
-  --config <FILE>    Config file (default: ./sightline.local.ron)
+  --config <FILE>    Config file to read (none is read without this)
   --tick <TICK>      Tick to show when the demo opens
   --screenshot <PNG> Save a screenshot once the demo and map are shown, then quit
   --path-camera      Start looking through the active camera path
@@ -126,6 +124,28 @@ pub struct Args {
 }
 
 impl Args {
+    /// Make every path absolute, for the folder Sightline was started from,
+    /// so that they still hold after [`crate::folder::leave`].
+    pub fn absolute(mut self) -> Result<Self> {
+        for p in [
+            &mut self.project,
+            &mut self.demo,
+            &mut self.map,
+            &mut self.maps_dir,
+            &mut self.cache_dir,
+            &mut self.config,
+            &mut self.screenshot,
+            &mut self.render_dir,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *p = std::path::absolute(&*p)
+                .with_context(|| format!("{:?} isn't a usable path", p.display()))?;
+        }
+        Ok(self)
+    }
+
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
         let mut out = Self::default();
         let mut it = args.into_iter();
@@ -274,7 +294,7 @@ impl Args {
     }
 }
 
-/// Contents of `sightline.local.ron`. Every field is optional.
+/// Contents of the config file. Every field is optional.
 #[derive(Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct FileConfig {
@@ -293,6 +313,32 @@ pub struct FileConfig {
 impl FileConfig {
     pub fn parse(text: &str) -> Result<Self> {
         Ok(ron::from_str(text)?)
+    }
+
+    /// The file at `path`, its relative paths resolved against its folder.
+    fn read(path: &Path) -> Result<Self> {
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        let mut file = Self::parse(&text).with_context(|| format!("reading {}", path.display()))?;
+        let dir = path.parent().unwrap_or(Path::new(""));
+        for p in [
+            &mut file.demo,
+            &mut file.map,
+            &mut file.maps_dir,
+            &mut file.models_dir,
+            &mut file.cache_dir,
+            &mut file.hlae_dir,
+            &mut file.steam_dir,
+            &mut file.cs2_exe,
+            &mut file.render_dir,
+            &mut file.source2viewer_cli,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            *p = dir.join(&*p);
+        }
+        Ok(file)
     }
 
     /// Take each path this file doesn't give from the user's settings.
@@ -364,30 +410,20 @@ impl Config {
             .unwrap_or_else(|| self.render_dir.clone())
     }
 
-    /// Read the config file (if present), then the startup project's demo
-    /// and map, then the command line on top. Paths from the user's
-    /// settings (Settings > Paths) fill whatever the file leaves out. A
-    /// missing default file is fine; a missing `--config` file is an error.
+    /// Read the `--config` file (if one is named), then the startup project's
+    /// demo and map, then the command line on top. Paths from the user's
+    /// settings (Settings > Paths) fill whatever the file leaves out.
     pub fn load(
         args: &Args,
         project: Option<&ProjectFile>,
         user: &crate::settings::UserPaths,
     ) -> Result<Self> {
-        let (path, required) = match &args.config {
-            Some(p) => (p.clone(), true),
-            None => (PathBuf::from(CONFIG_FILE), false),
+        let mut file = match &args.config {
+            Some(path) => FileConfig::read(path)?,
+            None => FileConfig::default(),
         };
-        let file = match std::fs::read_to_string(&path) {
-            Ok(text) => Some(
-                FileConfig::parse(&text).with_context(|| format!("reading {}", path.display()))?,
-            ),
-            Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        let source = file.is_some().then_some(path);
-        let mut file = file.unwrap_or_default();
         file.fill_from(user);
-        Ok(Self::merge(file, project, args, source))
+        Ok(Self::merge(file, project, args, args.config.clone()))
     }
 
     fn merge(
@@ -537,6 +573,66 @@ mod tests {
         assert!(a.render_workspace);
         assert_eq!(a.render_tab.as_deref(), Some("look"));
         assert!(args(&["--render-tab", "video"]).is_err());
+    }
+
+    #[test]
+    fn the_config_file_is_read_only_when_named() {
+        let dir = TestDir::new("config-file");
+        let file = dir.join("sightline.local.ron");
+        let text = r#"(hlae_dir: Some("H"), models_dir: Some("D:/models"))"#;
+        std::fs::write(&file, text).unwrap();
+        let load = |list: &[&str]| {
+            Config::load(
+                &args(list).unwrap(),
+                None,
+                &crate::settings::UserPaths::default(),
+            )
+        };
+        let named = load(&["--config", &file.to_string_lossy()]).unwrap();
+        assert_eq!(named.installs.hlae_dir, Some(dir.join("H")));
+        assert_eq!(named.models_dir, Some(PathBuf::from("D:/models")));
+        assert_eq!(named.source, Some(file));
+        let none = load(&[]).unwrap();
+        assert_eq!(
+            (none.installs, none.source),
+            (InstallPaths::default(), None)
+        );
+        assert!(load(&["--config", &dir.join("gone.ron").to_string_lossy()]).is_err());
+    }
+
+    #[test]
+    fn arguments_hold_from_any_folder() {
+        let list = [
+            "--project",
+            "p.sightline",
+            "--map",
+            "D:/m.glb",
+            "--maps-dir",
+            "maps",
+            "--cache-dir",
+            "c",
+            "--config",
+            "a.ron",
+            "--screenshot",
+            "s.png",
+            "--render-dir",
+            "r",
+            "x.dem",
+        ];
+        let a = args(&list).unwrap().absolute().unwrap();
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(a.project, Some(here.join("p.sightline")));
+        assert_eq!(a.demo, Some(here.join("x.dem")));
+        for p in [
+            a.map,
+            a.maps_dir,
+            a.cache_dir,
+            a.config,
+            a.screenshot,
+            a.render_dir,
+        ] {
+            assert!(p.as_ref().is_some_and(|p| p.is_absolute()), "{p:?}");
+        }
     }
 
     #[test]

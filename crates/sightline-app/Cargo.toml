@@ -1,6 +1,6 @@
 [package]
 name = "sightline-app"
-version = "0.1.9"
+version = "0.1.10"
 description = "Sightline desktop app (Bevy + bevy_egui)."
 edition.workspace = true
 rust-version.workspace = true
@@ -39,8 +39,13 @@ winit = { version = "0.30.13", default-features = false }
 # report) is then not shown; `cargo run` builds keep the console.
 windowed = []
 
-[lints]
-workspace = true
+# The workspace's, but `deny` in place of `forbid`: `folder.rs` has one call
+# into Windows.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
 
 [build-dependencies]
 embed-resource = "3.0.12"

@@ -674,7 +674,7 @@ fn prepare(
     let models_dir = cfg
         .models_dir
         .clone()
-        .context("no models folder: set models_dir in sightline.local.ron")?;
+        .context("no models folder: set models_dir in a --config file")?;
     let cs2 = Installs::locate_cs2(&cfg.installs)?;
     let game = map_import::game_dir(&cs2)
         .with_context(|| format!("{} is not inside a CS2 install", cs2.display()))?;

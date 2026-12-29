@@ -25,6 +25,7 @@ mod config;
 mod demo;
 mod editor;
 mod files;
+mod folder;
 mod follow_aim;
 mod guides;
 mod hlae_setup;
@@ -75,12 +76,12 @@ use bevy::prelude::*;
 use bevy_egui::EguiPlugin;
 
 use crate::bindings::Bindings;
-use crate::config::{Args, Config, USAGE};
+use crate::config::{Config, USAGE};
 use crate::demo::AppConfig;
 use crate::project::ProjectFile;
 
 fn main() -> ExitCode {
-    let args = match Args::parse(std::env::args_os().skip(1)) {
+    let args = match folder::begin(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e:#}\n\n{USAGE}");

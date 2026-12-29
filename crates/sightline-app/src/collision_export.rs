@@ -456,7 +456,7 @@ fn prepare(cfg: &Config, map: &str) -> Result<CollisionJob> {
     let maps_dir = cfg
         .map_root
         .clone()
-        .context("no map folder: set maps_dir in sightline.local.ron or pass --maps-dir")?;
+        .context("no map folder: set it in Settings > Paths or pass --maps-dir")?;
     let cli = find_cli(
         cfg.source2viewer_cli.as_deref(),
         default_tools_dir().as_deref(),

@@ -71,7 +71,7 @@ pub const TIMEOUT: Duration = Duration::from_secs(20 * 60);
 const LOG_LINES: usize = 8;
 
 const GET_CLI: &str = "Get Source2Viewer-CLI from the ValveResourceFormat releases on GitHub, \
-     then set source2viewer_cli in sightline.local.ron or unpack it into a folder under \
+     then name it in Settings > Paths or unpack it into a folder under \
      %LOCALAPPDATA%\\Sightline\\tools";
 
 pub struct MapImportPlugin;
@@ -992,7 +992,7 @@ fn prepare(cfg: &Config, map: &str) -> Result<ImportJob> {
     let maps_dir = cfg
         .map_root
         .clone()
-        .context("no map folder: set maps_dir in sightline.local.ron or pass --maps-dir")?;
+        .context("no map folder: set it in Settings > Paths or pass --maps-dir")?;
     let cli = find_cli(
         cfg.source2viewer_cli.as_deref(),
         default_tools_dir().as_deref(),

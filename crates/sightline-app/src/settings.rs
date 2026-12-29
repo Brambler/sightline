@@ -37,7 +37,7 @@
 //!   top edge was dragged; `None` (the default) fits its tracks. Clamped to
 //!   the window when used, so a bad value can't hide the viewport.
 //! - `paths`: install and folder paths set in Settings > Paths. The command
-//!   line and `sightline.local.ron` win over them.
+//!   line and the `--config` file win over them.
 //! - `keys`: the actions rebound or unbound in Settings > Keys, each with
 //!   its chords (`[]` = unbound); absent means the defaults.
 //!
@@ -232,7 +232,7 @@ impl RecentProject {
 }
 
 /// Paths set in Settings > Paths. Each one is used only when neither the
-/// command line nor `sightline.local.ron` gives it.
+/// command line nor the `--config` file gives it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserPaths {

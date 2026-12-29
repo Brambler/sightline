@@ -39,6 +39,13 @@ fn main() {
         return;
     }
 
+    // Libraries needed before `main` come only from Sightline's own folder
+    // (0x200) or Windows' system folder (0x800), like the ones after it
+    // (src/folder.rs, docs/research.md §20.8).
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0xA00");
+    }
+
     assert!(icon.is_file(), "missing {}", icon.display());
     let version = Version::from_env();
     let rc = out.join("sightline.rc");

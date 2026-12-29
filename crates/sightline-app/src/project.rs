@@ -68,8 +68,8 @@
 //!
 //! - Key times are demo ticks; positions are Source units; rotations are
 //!   Source-space quaternions (`sightline_core::CameraKey`).
-//! - Relative `demo` and `map` paths are resolved against the project
-//!   file's folder.
+//! - Relative paths are resolved against the project file's folder when it
+//!   is opened.
 //! - A file with a newer `version` is refused rather than half-read.
 //! - `render` (Phase 3, [`RenderSettings`]) and each of its fields default
 //!   when missing, so files written before Phase 3 still load as version 1.
@@ -364,20 +364,32 @@ impl ProjectFile {
         Ok(())
     }
 
-    /// Read a project file, resolving relative paths against its folder.
+    /// Read a project file, resolving every relative path in it against its
+    /// folder.
     pub fn read(file: &Path) -> Result<Self> {
         let text =
             std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?;
         let mut p = Self::from_ron(&text).with_context(|| format!("reading {}", file.display()))?;
         let dir = file.parent().unwrap_or(Path::new(""));
-        for slot in [&mut p.demo, &mut p.map] {
-            if let Some(path) = slot
-                && path.is_relative()
-            {
+        for path in p.files_mut() {
+            if path.is_relative() && !path.as_os_str().is_empty() {
                 *path = dir.join(&*path);
             }
         }
         Ok(p)
+    }
+
+    /// Every file and folder the project names.
+    fn files_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        let r = &mut self.render;
+        let own = self.paths.iter_mut().filter_map(|p| p.visuals.as_mut());
+        let shots = self.shots.iter_mut().filter_map(|s| s.visuals.as_mut());
+        let looks = std::iter::once(&mut r.visuals).chain(own).chain(shots);
+        [&mut self.demo, &mut self.map, &mut r.output_dir]
+            .into_iter()
+            .flatten()
+            .chain(&mut r.configs)
+            .chain(looks.filter_map(|v| v.settings.grade.lut.as_mut()))
     }
 
     /// Write the project: to a temporary file first, then renamed over the
@@ -1566,6 +1578,45 @@ mod tests {
         assert!(err.to_string().contains("newer Sightline"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&newer).unwrap(), text);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn everything_a_project_names_counts_from_its_folder() {
+        let dir = TestDir::new("project-paths");
+        let file = dir.join("shot.sightline");
+        let graded = |lut: &str| {
+            let mut v = sightline_core::visuals::Visuals::default();
+            v.settings.grade.lut = Some(lut.into());
+            v
+        };
+        let mut p = sample();
+        p.render.output_dir = Some("renders".into());
+        p.render.configs = vec!["my.cfg".into(), "D:/cfg/other.cfg".into()];
+        p.render.visuals = graded("all.cube");
+        p.paths[0].visuals = Some(graded("path.cube"));
+        p.shots[0].visuals = Some(graded("D:/luts/shot.cube"));
+        p.write(&file).unwrap();
+        let back = ProjectFile::read(&file).unwrap();
+        let lut = |v: &sightline_core::visuals::Visuals| v.settings.grade.lut.clone().unwrap();
+        assert_eq!(back.render.output_dir, Some(dir.join("renders")));
+        assert_eq!(
+            back.render.configs,
+            [dir.join("my.cfg"), "D:/cfg/other.cfg".into()]
+        );
+        assert_eq!(lut(&back.render.visuals), dir.join("all.cube"));
+        assert_eq!(
+            lut(back.paths[0].visuals.as_ref().unwrap()),
+            dir.join("path.cube")
+        );
+        assert_eq!(
+            lut(back.shots[0].visuals.as_ref().unwrap()),
+            PathBuf::from("D:/luts/shot.cube")
+        );
+        // None stays none, and an empty one isn't the project's folder.
+        p.render.output_dir = Some(PathBuf::new());
+        p.write(&file).unwrap();
+        let back = ProjectFile::read(&file).unwrap();
+        assert_eq!(back.render.output_dir, Some(PathBuf::new()));
     }
 
     #[test]

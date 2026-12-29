@@ -4,7 +4,7 @@
 //!
 //! - Paths: HLAE, Steam, cs2.exe, Source2Viewer-CLI, map folder and render
 //!   folder, each with Browse and Clear. The command line and
-//!   `sightline.local.ron` win over them (`Config::load`).
+//!   the `--config` file win over them (`Config::load`).
 //! - Render presets: rename, delete and drag to reorder (they are saved
 //!   from the Render workspace).
 //! - Keys: rebind any action by pressing the new chord; unbind; reset all.
@@ -317,7 +317,7 @@ fn paths_page(
     cfg: &AppConfig,
     commands: &mut bevy::prelude::MessageWriter<AppCommand>,
 ) {
-    ui.weak("Used when the command line and sightline.local.ron don't give them.");
+    ui.weak("Used when the command line and its --config file don't give them.");
     ui.add_space(6.0);
     egui::Grid::new("paths")
         .num_columns(4)

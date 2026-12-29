@@ -398,7 +398,7 @@ Checked against the locked crates, not the web prototype:
     - Sightline reads the user's file and runs its lines from the render script, the way `render.commands` already does, so nothing is written into the game folder;
     - lines that fight what Sightline controls (FOV and camera from the campath, demo seeking and timescale, `mirv_streams record`) are shown and skipped, not run silently;
     - check whether changed settings stay in the user's normal CS2 config after the session, and put them back if so.
-15. **Key bindings file.** Decided 2026-11-29: rebound keys are saved per Windows user in `%APPDATA%\Sightline\settings.ron`. Sightline owns and writes that file, and it holds only the keys that differ from the defaults. It is not `sightline.local.ron`, which depends on the working directory and is hand-written, so rewriting it would drop comments. It is not the project either, because bindings belong to a person, not a shot. Built with the rebind screen (Phase 5, Settings > Keys; the stored shape is in §14).
+15. **Key bindings file.** Decided 2026-11-29: rebound keys are saved per Windows user in `%APPDATA%\Sightline\settings.ron`. Sightline owns and writes that file, and it holds only the keys that differ from the defaults. It is not the `--config` file, which is hand-written, so rewriting it would drop comments. It is not the project either, because bindings belong to a person, not a shot. Built with the rebind screen (Phase 5, Settings > Keys; the stored shape is in §14).
 16. **POV shots and visual presets** (2026-12-02, §22). Checked in game 2026-12-02 (§22.11): `spec_lock_to_accountid` alone does not move a demo spectator, `spec_player <controller index>` does and holds across seeks; the view leaves the eyes on the death tick; `mirv_fov` and `startMovieWav 0` work. Look cvars and crosshair checked in game 2026-12-02 (§23.8): a POV take always shows the observed player's own crosshair, and of the world cvars only fog off (Phase D) and exposure change the picture. Still open: sync by ear. The original questions:
     - does `spec_mode 2` together with `spec_lock_to_accountid` hold a player through a tick range;
     - what happens at the player's death;
@@ -480,13 +480,13 @@ Sightline's own format; nothing external reads it. HLAE gets campaths (§1) expo
 ```
 
 - `version` is read first. A newer version than the build knows is refused with a clear message instead of being half-read. Older versions load.
-- `demo` and `map` are optional. Relative paths are resolved against the project file's folder. Save writes absolute paths.
+- `demo` and `map` are optional. Relative paths, also of config files, LUTs and the render folder, are resolved against the project file's folder when it is opened. Save writes absolute paths.
 - Key `tick` is a demo tick (§5), the single source of time. `pos` is Source units, `rot` a Source-space quaternion in HLAE's convention (§3), `fov` degrees as HLAE stores it (its meaning is checked against a recording, §9.3).
 - Interpolator names are HLAE's four (§2); `hold` is HLAE's flag. On export these map one to one onto `positionInterp`, `rotationInterp`, `fovInterp` and `hold` (§1).
 - A key whose position, rotation or FOV is not a finite number is refused on load, with the path's name and the tick (round 7). So is a POV shot whose frame rate or FOV is not finite, a number in any visual settings (a path's, a shot's, `render`'s: kill feed lifetime, viewmodel offset and FOV, sky brightness, the colour grade) and `render.fps`. A follow camera's values are not refused: they are reset to defaults on load. The saved `view` isn't checked; it only places the free camera.
 - Keys are kept sorted by tick, at most one per tick per path; a file with duplicates or out-of-order keys loads sorted, the later duplicate winning.
 - Writes go to a temporary file in the same folder, then rename over the target, so a failed save never leaves half a project.
-- Command-line flags win over the project's `demo` and `map`; the project wins over `sightline.local.ron`.
+- Command-line flags win over the project's `demo` and `map`; the project wins over the `--config` file.
 - `render` (Phase 3) holds how to record (§12). It and each of its fields default, so files without it load.
 - `view` (version 2, Phase 5) is where the session was looking when it was saved: playhead tick, free camera pose and fly speed, Free/Path view, active path and selected key. It is optional and every field defaults, so version 1 files open unchanged; a version 1 file is written back as version 2 on its next save. Changing the view alone doesn't mark the project unsaved.
 - `left_out` (UI-5b, the Render workspace's queue): `true` on a path or a POV shot whose tick is cleared, so Start render leaves it out. Ticked is the default, so the field is only written when `true` (`skip_serializing_if`), older files open with everything ticked, and the version stays 3. The ticks are part of the paths and shots, so they are undone like any other edit.
@@ -501,7 +501,7 @@ The round trip: Sightline exports the active camera path, starts CS2 through HLA
 
 ### The render folder
 
-Every render gets its own folder under Sightline's render root: `%TEMP%\Sightline\renders` by default, or `--render-dir` / `render_dir` in `sightline.local.ron`. Nothing is written into the game folder.
+Every render gets its own folder under Sightline's render root: `%TEMP%\Sightline\renders` by default, or `--render-dir` / `render_dir` in the `--config` file. Nothing is written into the game folder.
 
 ```text
 <root>\<path name>-<unix seconds>\
@@ -649,7 +649,7 @@ What works: HLAE's `mirv_panorama panelStyle panelId=<id> opacity=<f>` ([DeathMs
   ```
 
   Every field has a default, so a hand-written file can leave things out. A file that doesn't parse, or has a newer version, is never overwritten.
-- The output folder: `--render-dir`, else the project's `render.output_dir`, else `sightline.local.ron`'s `render_dir`, else `%TEMP%\Sightline\renders`. Never the game folder.
+- The output folder: `--render-dir`, else the project's `render.output_dir`, else the `--config` file's `render_dir`, else `%TEMP%\Sightline\renders`. Never the game folder.
 
 ### Batches and the lead-in
 
@@ -696,7 +696,7 @@ Source2Viewer-CLI.exe -i "<CS2>\game\csgo\maps\<map>.vpk" -f "maps/<map>.vmap_c"
 
 - Geometry only, as in §3. It writes `<map>.glb` and `<map>_physics.glb`.
 - It runs in a scratch folder inside the map folder, which is also its working directory, so `exceptions.txt` stays there. When it exits 0, the `.glb` files are moved into the map folder, `<map>.glb` last so the map never appears half-moved. An existing `<map>.glb` is never replaced. The scratch folder is always removed.
-- Which CLI: `source2viewer_cli` in `sightline.local.ron`, else the newest `Source2Viewer-CLI.exe` under `%LOCALAPPDATA%\Sightline\tools\*\`. Sightline doesn't download it (owner rule).
+- Which CLI: `source2viewer_cli` in the `--config` file or Settings > Paths, else the newest `Source2Viewer-CLI.exe` under `%LOCALAPPDATA%\Sightline\tools\*\`. Sightline doesn't download it (owner rule).
 - The map name must be plain (letters, digits, `_`, `-`, `.`; no `..`), and the VPK must exist.
 - Limits: it is stopped above 6 GB of memory (the CLI's working set from `tasklist`, read every second, since the app's memory watchdog doesn't see child processes), after 20 minutes, or on Cancel. The UI shows the time, peak memory and the CLI's last output line.
 - The map folder (`maps_dir`) now defaults to `%LOCALAPPDATA%\Sightline\maps`, so an import works without configuring anything. `map://` is fixed at startup, so a folder only chosen later would need a restart.
@@ -763,7 +763,7 @@ Source2Viewer-CLI.exe -i "<CS2>\game\csgo\maps\<map>.vpk" -f "maps/<map>.vmap_c"
 - `recent`: up to 10 projects, newest first. Each keeps its map name and path count, so the start screen doesn't open them.
 - `demo_folders`, `show_start_screen` and `ui_scale` (egui's zoom factor, 0.75 to 2).
 - `reduce_motion` (UI Phase 4, default off): turns off the interface's animations (camera glides, timeline zoom easing, key pops and rings, drawer and toast slides, pulses, hover lifts) by setting egui's `animation_time` to 0. Animations only ever change what is drawn; the demo tick, the path preview's pose and renders are the same either way.
-- `paths`: the install paths set in Settings > Paths. The command line and `sightline.local.ron` win over them.
+- `paths`: the install paths set in Settings > Paths. The command line and the `--config` file win over them.
 - `keys`: only the actions whose chords differ from the defaults (§9.15).
   - Each entry is the action's whole chord list, and `[]` means unbound.
   - An unbound action, or one whose chord another action took, stays that way after a restart.
@@ -1297,6 +1297,13 @@ Sightline accepts a signature only if: it is v4, binary (`0x00`), Ed25519Legacy,
 - **Afterwards.** Before closing, Sightline saves `installing_update` (the version) in `settings.ron`. The next start compares it with its own version: the same or newer says "Updated to Sightline X", older names the log. Either way the field is cleared.
 - **How often.** The startup check is on by default (`check_for_updates`, owner 2026-12-03), at most once every 24 hours (`last_update_check`, Unix seconds; a clock that went back checks again), and quiet if the release is the one the user skipped (`skipped_version`). Help > Check for updates... always checks and shows the result. GitHub's unauthenticated rate limit is 60 requests an hour per IP ([rate limits](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api)), far above one a day.
 - **Development builds** (no `windowed` feature) show the release and its link but never install, since the MSI would replace the installed copy, not the one being run.
+
+### 20.8 Where Sightline takes its files and libraries from (checked 2026-12-29)
+
+- **Settings** come from `%APPDATA%\Sightline\settings.ron`, and from a config file only when `--config` names it.
+- **Libraries by name:** `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)` is the first call in `main` (`folder::begin`). That leaves the program's own folder, `System32` and folders added with `AddDllDirectory` ([Microsoft](https://learn.microsoft.com/en-us/windows/win32/api/libloaderapi/nf-libloaderapi-setdefaultdlldirectories)). It "applies only to the calling process", so HLAE and CS2 start as before; [`SetDllDirectoryW("")`](https://learn.microsoft.com/en-us/windows/win32/api/winbase/nf-winbase-setdlldirectoryw) would also change it for them.
+- **Libraries needed before `main`:** the linker option [`/DEPENDENTLOADFLAG:0xA00`](https://learn.microsoft.com/en-us/cpp/build/reference/dependentloadflag), the program's own folder (0x200) and `System32` (0x800). Windows 10 1607 and later follow it. `tests/started_in.rs` reads it back from the program.
+- **The current folder** is Sightline's own from the start (`folder::leave`). Paths on the command line are made absolute before that. Relative paths in a project count from the project's folder (`ProjectFile::read`): the demo, the map, config files, LUTs and the render folder. `rfd`'s folder dialog sets its options without `FOS_NOCHANGEDIR`, so the folder is set again after each dialog.
 
 ## 21. Inter, the UI font (checked 2026-12-01)
 
