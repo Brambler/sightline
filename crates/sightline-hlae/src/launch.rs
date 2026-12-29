@@ -440,13 +440,18 @@ const PARENT_WAIT: Duration = Duration::from_secs(5);
 
 /// The id of the process that started process `pid`, from Windows.
 fn parent_of(pid: u32) -> Result<u32> {
-    about_process(pid, "ParentProcessId")?
+    parent_within(pid, PARENT_WAIT)
+}
+
+/// [`parent_of`], giving Windows up to `wait` to answer.
+fn parent_within(pid: u32, wait: Duration) -> Result<u32> {
+    about_process(pid, "ParentProcessId", wait)?
         .and_then(|p| p.parse().ok())
         .context("asking which program started CS2")
 }
 
-/// One property of process `pid` (`Win32_Process`).
-fn about_process(pid: u32, property: &str) -> Result<Option<String>> {
+/// One property of process `pid` (`Win32_Process`), or an error after `wait`.
+fn about_process(pid: u32, property: &str, wait: Duration) -> Result<Option<String>> {
     let mut ask = quiet("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!(
@@ -460,7 +465,7 @@ fn about_process(pid: u32, property: &str) -> Result<Option<String>> {
         .context("asking which program started CS2")?;
     let began = Instant::now();
     while ask.try_wait()?.is_none() {
-        if began.elapsed() >= PARENT_WAIT {
+        if began.elapsed() >= wait {
             let _ = ask.kill();
             let _ = ask.wait();
             bail!("Windows didn't say which program started CS2");
@@ -758,8 +763,14 @@ mod tests {
 
     #[test]
     fn windows_says_which_process_started_another() {
-        let mut child = stand_in(0, 20).spawn().unwrap();
-        let parent = parent_of(child.id());
+        // GitHub's machines need about as long as PARENT_WAIT for the answer,
+        // so the test gives them more. It is about the answer, not the wait.
+        let mut child = quiet("ping")
+            .args(["-n", "91", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let parent = parent_within(child.id(), Duration::from_secs(60));
         let _ = child.kill();
         let _ = child.wait();
         assert_eq!(parent.unwrap(), std::process::id());
