@@ -72,13 +72,23 @@ Expect rough edges anyway.
 - **HLAE, handled.** Sightline finds HLAE, Steam and CS2, and installs or
   updates HLAE after checking the download's SHA-256 and OpenPGP signature.
   It also tells you when a new Sightline is out and installs it for you.
+- **Add-ons.** Settings > Add-ons installs extras from a signed list, or from a
+  GitHub link you paste.
+  - **Render in Blender** draws camera paths and follow shots in Blender instead
+    of recording them in CS2, with other light, weather, lenses and materials.
+  - **Sightline Assistant** lets an assistant app such as Claude or ChatGPT find
+    a play, build a camera for it, look at it and improve it in the Sightline
+    you have open. You choose what it may do, and every change it makes is one
+    undo step.
+
+  [Make your own](docs/addons.md).
 
 ## What you need
 
 - Windows 10 or 11 (64-bit), and a GPU with Vulkan or DirectX 12.
 - Counter-Strike 2. A demo from an older patch gets a warning, not a
   refusal: CS2 decides what it plays, and one patch older has recorded fine.
-- [HLAE](https://github.com/advancedfx/advancedfx) 2.190.0 or newer. Sightline
+- [HLAE](https://github.com/advancedfx/advancedfx) 2.191.0 or newer. Sightline
   can install it.
 - Optional:
   - [Source2Viewer-CLI](https://github.com/ValveResourceFormat/ValveResourceFormat/releases),
@@ -140,10 +150,19 @@ the command line.
   by it.
 - **Rendered frames show what CS2 shows.** The default looks hide names, but
   check your frames before you publish them.
-- **Nothing is uploaded.** The only network traffic is to GitHub releases,
-  HLAE's and Sightline's own. At startup Sightline checks for a newer version of
-  itself at most once a day (Settings > Interface turns it off). It downloads an
-  installer, HLAE's or its own, only when you click Install or Update.
+- **Sightline uploads nothing.** At startup it asks GitHub for a newer version
+  of itself, at most once a day (Settings > Interface turns it off). It asks
+  GitHub for the list of add-ons when you open Settings > Add-ons, and once in a
+  while if you have one installed. It downloads HLAE, ReShade, an add-on or its
+  own update only when you click Install or Update.
+- **An add-on is a program of its own.** What it sends or downloads is up to it,
+  so install only those you trust. "Not reviewed" means nobody but its author
+  has looked at it.
+- **Add-ons are off** until you turn them on in Settings > Add-ons, and connect
+  only from your own computer. An add-on you connect to an AI assistant sends
+  what it reads (positions, kills, pictures of the 3D view) to that assistant's
+  provider. Player names and SteamIDs go only if you tick "Share player
+  identities".
 - **No Valve files or demos** are ever part of this repository.
 
 ## Contributing

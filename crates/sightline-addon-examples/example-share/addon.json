@@ -1,0 +1,12 @@
+{
+  "format": "sightline-addon",
+  "manifest": 1,
+  "id": "example-share",
+  "name": "Example render on",
+  "publisher": "Sightline",
+  "version": "0.1.0",
+  "about": "Draws the example renderer's clips on pretend computers. Shows how renders are shared.",
+  "program": "example-share.exe",
+  "uses": { "setup": 1, "share": 2 },
+  "share": { "draws_for": "example-renderer" }
+}

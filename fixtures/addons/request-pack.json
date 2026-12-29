@@ -1,0 +1,18 @@
+{
+  "format": "sightline-render-request",
+  "request": 1,
+  "task": {
+    "pack": {
+      "version": null,
+      "into": "C:\\Work\\part-1f0c\\into",
+      "way": "cuda"
+    }
+  },
+  "folder": "C:\\Renders\\2026-12-24-example",
+  "look": {
+    "tint": "dark"
+  },
+  "quality": "good",
+  "settings": {},
+  "paths": {}
+}

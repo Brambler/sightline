@@ -247,7 +247,7 @@ pub fn inside_solid(bvh: &Bvh, p: V3) -> bool {
 
 /// [`inside_solid`] under `budget`; `false` once it is spent or cancelled
 /// (the caller reads [`Budget::stopped`]).
-fn inside_solid_within(bvh: &Bvh, p: V3, budget: &mut Budget) -> bool {
+pub(crate) fn inside_solid_within(bvh: &Bvh, p: V3, budget: &mut Budget) -> bool {
     const DIRS: [V3; 6] = [
         [1.0, 0.0, 0.0],
         [-1.0, 0.0, 0.0],

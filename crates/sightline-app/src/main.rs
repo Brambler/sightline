@@ -14,7 +14,9 @@
 // The installer's build has no console window (feature `windowed`).
 #![cfg_attr(feature = "windowed", windows_subsystem = "windows")]
 
+mod addons;
 mod app_update;
+mod asks;
 mod bindings;
 mod bodies;
 mod camera;
@@ -22,6 +24,7 @@ mod capture;
 mod collision;
 mod collision_export;
 mod config;
+mod cs2;
 mod demo;
 mod editor;
 mod files;
@@ -30,6 +33,7 @@ mod follow_aim;
 mod guides;
 mod hlae_setup;
 mod hud_preview;
+mod impact;
 mod key_gizmo;
 mod key_preview;
 mod loading;
@@ -53,6 +57,8 @@ mod preview;
 mod project;
 mod record;
 mod redraw;
+mod remote;
+mod renderer;
 mod reshade_setup;
 mod scene;
 mod settings;
@@ -81,7 +87,7 @@ use crate::demo::AppConfig;
 use crate::project::ProjectFile;
 
 fn main() -> ExitCode {
-    let args = match folder::begin(std::env::args_os().skip(1)) {
+    let mut args = match folder::begin(std::env::args_os().skip(1)) {
         Ok(a) => a,
         Err(e) => {
             eprintln!("error: {e:#}\n\n{USAGE}");
@@ -96,7 +102,7 @@ fn main() -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
-    let project = match &args.project {
+    let mut project = match &args.project {
         Some(file) => match ProjectFile::read(file) {
             Ok(p) => Some(p),
             Err(e) => {
@@ -107,6 +113,19 @@ fn main() -> ExitCode {
         None => None,
     };
     let user = settings::UserSettingsFile::load(settings::default_file());
+    // A project that asks for more than its cameras waits for the player's
+    // word (`asks`), so nothing it names is used below. A command line that
+    // names the work to do is that word.
+    let mut question = args
+        .project
+        .as_deref()
+        .zip(project.as_ref())
+        .and_then(|(file, p)| asks::Question::about(file, p, &user.settings));
+    let unasked = question.take_if(|_| args.names_the_work());
+    if question.is_some() {
+        args.project = None;
+        project = None;
+    }
     let cfg = match Config::load(&args, project.as_ref(), &user.settings.paths) {
         Ok(c) => c,
         Err(e) => {
@@ -124,25 +143,35 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    if args.render_with.is_some() && cfg.demo.is_none() {
+        eprintln!("error: --render-with needs a demo (--demo, or a --project that names one)");
+        return ExitCode::from(2);
+    }
+
     // The start screen opens when nothing was asked for on the command line.
     let start_screen = args.start_screen
         || (user.settings.show_start_screen
             && cfg.demo.is_none()
             && project.is_none()
+            && question.is_none()
             && screenshot.is_none()
             && !cfg.render);
 
     // The logo animation plays unless the run is unattended or it's turned off.
-    let splash = screenshot.is_none()
-        && !cfg.render
-        && user.settings.startup_animation
-        && !user.settings.reduce_motion;
+    let unattended = screenshot.is_some() || render || args.render_with.is_some();
+    let splash = !unattended && user.settings.startup_animation && !user.settings.reduce_motion;
 
     // No loading panel and no missing-map prompt in a screenshot or a headless render.
-    let quiet = loading::quiet(screenshot.is_some(), cfg.render, cfg.render_all);
+    let quiet = loading::quiet(unattended, cfg.render, cfg.render_all);
 
     // `--tour` holds the getting-started tour on one step (never in a render).
     let tour = args.tour.filter(|_| !cfg.render);
+
+    let addons = addons::AddonsPlugin {
+        catalog: cfg.addons_catalog.clone(),
+        local: cfg.addons_dir.clone(),
+        quiet,
+    };
 
     let mut app = App::new();
     // Map glTFs live outside the repo, in a folder the user configures. The
@@ -182,6 +211,11 @@ fn main() -> ExitCode {
                 }),
         )
         .add_systems(Startup, log_file::report)
+        .add_systems(Startup, move || {
+            if let Some(q) = &unasked {
+                info!("{}", q.not_asked());
+            }
+        })
         .add_plugins(EguiPlugin::default())
         .insert_resource(AppConfig(cfg))
         .insert_resource(
@@ -193,15 +227,17 @@ fn main() -> ExitCode {
         .insert_resource(user)
         .insert_resource(files::StartArgs(start_args))
         .insert_resource(menu::Windows {
-            start_screen,
-            workspace: if args.render_workspace {
+            start_screen: start_screen && args.settings.is_none(),
+            settings: args.settings.is_some(),
+            settings_page: args.settings.unwrap_or(menu::SettingsPage::Paths),
+            workspace: if args.render_workspace || args.render_with.is_some() {
                 menu::Workspace::Render
             } else {
                 menu::Workspace::Edit
             },
             ..default()
         })
-        .insert_resource(editor::StartupProject(project))
+        .insert_resource(editor::StartupProject { project, question })
         .add_plugins((
             demo::DemoPlugin,
             playback::PlaybackPlugin,
@@ -237,7 +273,7 @@ fn main() -> ExitCode {
                 enabled: screenshot.is_none() && !render,
             },
             app_update::AppUpdatePlugin {
-                enabled: screenshot.is_none() && !render,
+                enabled: !unattended,
             },
             collision_export::CollisionExportPlugin,
             wall_check::WallCheckPlugin {
@@ -249,7 +285,13 @@ fn main() -> ExitCode {
         names::NamesPlugin,
         player_pick::PlayerPickPlugin,
         reshade_setup::ReShadeSetupPlugin,
+        addons,
     ));
+    let programs = app.world().resource::<addons::LiveAddons>().0.clone();
+    app.add_plugins(remote::RemotePlugin {
+        enabled: !unattended,
+        programs: remote::RemotePrograms(programs),
+    });
     app.add_plugins(look_test::LookTestPlugin {
         at_start: if args.test_all_looks {
             Some(record::RenderScope::Queued)
@@ -262,6 +304,10 @@ fn main() -> ExitCode {
     app.add_plugins(preview::PreviewPlugin {
         quiet: screenshot.is_some() || render,
         play_at_start: args.play_in_cs2,
+    });
+    app.add_plugins(renderer::RendererPlugin {
+        at_start: args.render_with.clone(),
+        quiet: screenshot.is_some() || render,
     });
     if let Some(path) = screenshot {
         app.add_plugins(capture::CapturePlugin(path));

@@ -1,0 +1,31 @@
+{
+  "kinds": [
+    { "id": "tint", "label": "Tint", "about": "How bright, and in which colour." },
+    { "id": "frame", "label": "Frame", "about": "What is around the picture." }
+  ],
+  "groups": [
+    {
+      "id": "picture",
+      "label": "Picture",
+      "kind": "tint",
+      "settings": [
+        { "id": "grey", "label": "Grey", "type": "number", "default": 0.5, "min": 0.0, "max": 1.0, "help": "How bright the picture is." },
+        { "id": "colour", "label": "Colour", "type": "colour", "default": [1.0, 1.0, 1.0], "help": "What the light is multiplied with." },
+        { "id": "pattern", "label": "Pattern", "type": "choice", "default": "plain", "options": [["plain", "Plain"], ["stripes", "Stripes"]], "help": "Plain is one colour." },
+        { "id": "border", "kind": "frame", "label": "Border", "type": "int", "default": 0, "min": 0, "max": 4, "unit": " px", "help": "A black border around the picture." }
+      ]
+    },
+    {
+      "id": "quality",
+      "label": "Quality",
+      "settings": [
+        { "id": "size", "label": "Picture size", "type": "int", "default": 2, "min": 1, "max": 8, "help": "1 is 16 x 9 pixels." },
+        { "id": "check", "label": "Read each frame again", "type": "bool", "default": false, "help": "Slower, and sure." }
+      ]
+    }
+  ],
+  "qualities": [
+    { "id": "draft", "label": "Draft", "about": "Small.", "settings": { "quality": { "size": 1 } } },
+    { "id": "good", "label": "Good", "about": "Big enough to look at.", "default": true, "settings": { "quality": { "size": 4 } } }
+  ]
+}

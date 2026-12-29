@@ -1,0 +1,32 @@
+{
+  "format": "sightline-share-request",
+  "request": 2,
+  "job": "C:\\Work\\part-1f0c\\into\\job",
+  "job_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "files": [
+    {
+      "path": "inputs/versions/001/scene.blend",
+      "size": 1234,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "path": "inputs/base/textures/wall-01.png",
+      "size": 567,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ],
+  "drawing": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "way": "cuda",
+  "out": "C:\\Renders\\2026-12-24-example\\.sent\\001-example-0123456789ab\\out",
+  "frames": [
+    2,
+    3,
+    4
+  ],
+  "on": {
+    "this_pc": true,
+    "computers": [
+      "1f0c9a7be2d34456"
+    ]
+  }
+}

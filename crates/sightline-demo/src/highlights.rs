@@ -257,7 +257,7 @@ fn credited(k: &KillEvent) -> Option<(u16, u16)> {
 }
 
 /// awpy's own test for a melee kill (`datasets.rs`, `mark_knife_rounds`).
-fn is_knife(weapon: &str) -> bool {
+pub(crate) fn is_knife(weapon: &str) -> bool {
     weapon.contains("knife") || weapon.contains("bayonet")
 }
 

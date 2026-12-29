@@ -1,11 +1,11 @@
 //! Project files (`.sightline`) and the edit history.
 //!
 //! A project is Sightline's own file, written as RON. HLAE never reads it;
-//! Phase 3 exports campaths for HLAE separately. Version 5 looks like this:
+//! Phase 3 exports campaths for HLAE separately. Version 6 looks like this:
 //!
 //! ```ron
 //! (
-//!     version: 5,
+//!     version: 6,
 //!     demo: Some("D:/demos/match.dem"),
 //!     map: Some("D:/sightline-maps/de_inferno.glb"),
 //!     paths: [
@@ -109,10 +109,28 @@
 //!   research §30) is new in 0.1.7 too: written only when set, so a file
 //!   without such a shot differs only in the number; the bump keeps 0.1.6
 //!   from opening one as a shot that ends at the death.
+//! - Version 6 (2026-12-29) adds `show_on`
+//!   ([`sightline_core::visuals::ShowOn`]) to the project's `visuals`: which
+//!   kinds of shot (POV, follow, camera path) show its HUD and kill feed.
+//!   Missing means every kind, as before, and it is written only when a kind
+//!   is off; a new project starts with POV shots only
+//!   ([`Document::new_project`]). The bump keeps 0.1.9 from showing the HUD
+//!   on camera paths again and dropping the choice on saving.
+//!   It also adds `hide_assists` to the kill feed settings
+//!   ([`sightline_core::visuals::KillFeed`]); missing means off, as before.
+//!   And it adds `from` ([`sightline_core::visuals::PresetCopy`]) to any
+//!   `visuals` copied from a visual preset: what the preset was then, which
+//!   tells a customised copy from one whose preset was saved over since
+//!   (research §22.13). Renders never read it. Older files have none, and
+//!   [`Document::note_origins`] fills it in only where it is certain.
 //!
 //! Undo/redo is snapshot based: [`History`] keeps whole copies of the camera
-//! paths and POV shots (render settings are not undone; they are a handful of fields). They are small (a few hundred keys at most), so copying is cheaper
-//! than getting a command log right.
+//! paths and POV shots (render settings are not undone, except the project's
+//! look when a visual preset's button changed it: [`History::commit_look`]).
+//! They are small (a few hundred keys at most), so copying is cheaper than
+//! getting a command log right.
+
+pub mod preset_update;
 
 use std::path::{Path, PathBuf};
 
@@ -120,7 +138,8 @@ use anyhow::{Context, Result, bail};
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
 use sightline_core::names::PlayerNames;
-use sightline_core::visuals::Visuals;
+use sightline_core::preset_link::Place;
+use sightline_core::visuals::{VisualPreset, VisualSettings, Visuals};
 use sightline_core::{CameraPath, PovShot};
 use sightline_hlae::render::RenderSettings;
 
@@ -128,7 +147,7 @@ use sightline_hlae::render::RenderSettings;
 pub const EXTENSION: &str = "sightline";
 /// The project format this build writes. Older versions are read; newer ones
 /// are refused.
-pub const FORMAT_VERSION: u32 = 5;
+pub const FORMAT_VERSION: u32 = 6;
 /// Undo steps kept.
 pub const HISTORY_LIMIT: usize = 200;
 
@@ -291,7 +310,8 @@ impl ProjectFile {
     /// FOV, or a POV shot's frame rate or FOV. The wall check, the preview
     /// and renders use them as numbers, so the file is refused, naming the
     /// path and the key's tick, or the shot. (A follow camera's values are
-    /// replaced by their defaults on load, `FollowCamera::normalize`.)
+    /// replaced by their defaults on load, `FollowCamera::normalize`.) So is
+    /// one with such a number in what a path remembers as an impact shot.
     ///
     /// The visual settings' numbers (a path's, a shot's, the render
     /// settings') and the render frame rate are refused too: undo, the
@@ -299,20 +319,23 @@ impl ProjectFile {
     /// every frame, and NaN never equals itself.
     fn check_numbers(&self) -> Result<()> {
         fn visuals_ok(v: Option<&Visuals>) -> bool {
+            // The preset it came from is compared with `==` too.
             v.is_none_or(|v| {
-                let s = &v.settings;
-                let m = &s.viewmodel;
-                s.kill_feed
-                    .lifetime
-                    .iter()
-                    .chain(&m.offset)
-                    .all(|x| x.is_finite())
-                    && [m.fov, s.sky_brightness]
-                        .iter()
-                        .chain(&[s.grade.brightness, s.grade.contrast, s.grade.saturation])
-                        .chain(&[s.dof.focus, s.dof.blur])
-                        .all(|x| x.is_finite())
+                settings_ok(&v.settings) && v.from.as_ref().is_none_or(|f| settings_ok(&f.settings))
             })
+        }
+        fn settings_ok(s: &VisualSettings) -> bool {
+            let m = &s.viewmodel;
+            s.kill_feed
+                .lifetime
+                .iter()
+                .chain(&m.offset)
+                .all(|x| x.is_finite())
+                && [m.fov, s.sky_brightness]
+                    .iter()
+                    .chain(&[s.grade.brightness, s.grade.contrast, s.grade.saturation])
+                    .chain(&[s.dof.focus, s.dof.blur])
+                    .all(|x| x.is_finite())
         }
         for path in &self.paths {
             if !visuals_ok(path.visuals.as_ref()) {
@@ -348,6 +371,12 @@ impl ProjectFile {
                     k.tick.0
                 );
             }
+            if path.impact().is_some_and(|i| !i.is_finite()) {
+                bail!(
+                    "camera path {:?} has an impact shot number that is not a number",
+                    path.name
+                );
+            }
         }
         for shot in &self.shots {
             if [shot.fps, shot.fov]
@@ -380,7 +409,7 @@ impl ProjectFile {
     }
 
     /// Every file and folder the project names.
-    fn files_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+    pub(crate) fn files_mut(&mut self) -> impl Iterator<Item = &mut PathBuf> {
         let r = &mut self.render;
         let own = self.paths.iter_mut().filter_map(|p| p.visuals.as_mut());
         let shots = self.shots.iter_mut().filter_map(|s| s.visuals.as_mut());
@@ -389,7 +418,12 @@ impl ProjectFile {
             .into_iter()
             .flatten()
             .chain(&mut r.configs)
-            .chain(looks.filter_map(|v| v.settings.grade.lut.as_mut()))
+            .chain(looks.flat_map(|v| {
+                // The copy of its preset names one too.
+                let from = v.from.as_mut().map(|c| &mut c.settings);
+                let both = std::iter::once(&mut v.settings).chain(from);
+                both.filter_map(|s| s.grade.lut.as_mut())
+            }))
     }
 
     /// Write the project: to a temporary file first, then renamed over the
@@ -519,7 +553,29 @@ pub struct Slot {
     pub index: usize,
 }
 
+/// Where a path or shot was, to put it back there ([`Document::put_back`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ListPlace {
+    /// Its row in the shot list, folder rows counted.
+    pub row: usize,
+    /// Its index in `paths` or `shots`.
+    pub index: usize,
+    slot: Slot,
+    /// The item before it at the top level or in its folder.
+    after: Option<ListItem>,
+}
+
 impl Document {
+    /// What File > New and a start without a project give.
+    /// `Document::default()` is what an old file means instead: the HUD on
+    /// every kind of shot.
+    pub fn new_project() -> Self {
+        Self {
+            render: RenderSettings::new_project(),
+            ..Self::default()
+        }
+    }
+
     /// A document from a project file, its list tidied (a file before
     /// version 5 gets its items in start-tick order).
     pub fn from_project(p: &ProjectFile) -> Self {
@@ -532,6 +588,31 @@ impl Document {
         };
         doc.tidy(None);
         doc
+    }
+
+    /// Every look the project holds: its own, then the paths' and shots'
+    /// that have one.
+    pub fn looks(&self) -> impl Iterator<Item = (Place, &Visuals)> {
+        let paths = self.paths.iter().filter_map(|p| p.visuals.as_ref());
+        let shots = self.shots.iter().filter_map(|s| s.visuals.as_ref());
+        std::iter::once((Place::Project, &self.render.visuals))
+            .chain(paths.chain(shots).map(|v| (Place::Own, v)))
+    }
+
+    pub fn looks_mut(&mut self) -> impl Iterator<Item = (Place, &mut Visuals)> {
+        let paths = self.paths.iter_mut().filter_map(|p| p.visuals.as_mut());
+        let shots = self.shots.iter_mut().filter_map(|s| s.visuals.as_mut());
+        std::iter::once((Place::Project, &mut self.render.visuals))
+            .chain(paths.chain(shots).map(|v| (Place::Own, v)))
+    }
+
+    /// Note down where the copies of an older file came from, where that is
+    /// certain ([`Visuals::note_origin`]). Right after opening, before the
+    /// undo history and the unsaved mark start.
+    pub fn note_origins(&mut self, presets: &[VisualPreset]) {
+        for (place, v) in self.looks_mut() {
+            v.note_origin(presets, place);
+        }
     }
 
     pub fn id_of(&self, item: Item) -> Option<ListItem> {
@@ -776,6 +857,47 @@ impl Document {
             }
         }
         None
+    }
+
+    /// Where an item is now.
+    pub fn place_of(&self, id: ListItem) -> Option<ListPlace> {
+        let item = self.find(id)?;
+        let slot = self.slot_of(id)?;
+        let row = self
+            .rows()
+            .iter()
+            .position(|r| matches!(r, Row::Item { item: i, .. } if *i == item))?;
+        let before = slot.index.checked_sub(1);
+        let after = before.and_then(|i| match slot.folder {
+            Some(f) => self.folder(f)?.items.get(i).copied(),
+            None => self.list.get(i)?.item(),
+        });
+        let (Item::Path(index) | Item::Shot(index)) = item;
+        Some(ListPlace {
+            row,
+            index,
+            slot,
+            after,
+        })
+    }
+
+    /// Put an item that isn't in the list back: after the item it followed
+    /// if that is still there, else at its old index; at the end if its
+    /// folder is gone.
+    pub fn put_back(&mut self, id: ListItem, place: &ListPlace) {
+        self.remove(id);
+        let slot = match place.after.and_then(|a| self.slot_of(a)) {
+            Some(s) if s.folder == place.slot.folder => Slot {
+                index: s.index + 1,
+                ..s
+            },
+            _ if place.slot.folder.is_none_or(|f| self.folder(f).is_some()) => place.slot,
+            _ => Slot {
+                folder: None,
+                index: self.list.len(),
+            },
+        };
+        self.insert_at(slot, id);
     }
 
     fn insert_at(&mut self, slot: Slot, id: ListItem) {
@@ -1044,6 +1166,12 @@ impl Edits {
         }
     }
 
+    fn looks_mut(&mut self) -> impl Iterator<Item = (Place, &mut Visuals)> {
+        let paths = self.paths.iter_mut().filter_map(|p| p.visuals.as_mut());
+        let shots = self.shots.iter_mut().filter_map(|s| s.visuals.as_mut());
+        paths.chain(shots).map(|v| (Place::Own, v))
+    }
+
     fn matches(&self, doc: &Document) -> bool {
         self.paths == doc.paths
             && self.shots == doc.shots
@@ -1057,6 +1185,13 @@ impl Edits {
         doc.list.clone_from(&self.list);
         doc.names.clone_from(&self.names);
     }
+
+    /// A copy of `doc` with these edits in place.
+    fn on(&self, doc: &Document) -> Document {
+        let mut doc = doc.clone();
+        self.apply(&mut doc);
+        doc
+    }
 }
 
 /// Snapshot undo/redo over [`Document`].
@@ -1067,9 +1202,58 @@ impl Edits {
 /// frame.
 #[derive(Resource, Debug, Default)]
 pub struct History {
-    undo: Vec<Edits>,
-    redo: Vec<Edits>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
     committed: Edits,
+    /// One up for every settled change, undo and redo included (an add-on's
+    /// guard, research §28).
+    revision: u64,
+    /// One up for every [`History::reset`].
+    epoch: u64,
+    /// The highest path and shot number any settled state had.
+    used: (u32, u32),
+}
+
+/// Who made the change a step holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum By {
+    User,
+    /// An add-on (research §28): it may undo and redo its own steps, never
+    /// the user's.
+    AddOn,
+}
+
+/// The document on the other side of a change, and who made the change (on
+/// the redo side: who undid it).
+#[derive(Debug)]
+struct Step {
+    edits: Edits,
+    by: By,
+    look: Option<Box<LookChange>>,
+}
+
+/// The project's look before and after a change that is part of a step.
+/// Only the changes a visual preset makes are ([`History::commit_look`]);
+/// the render settings are otherwise not undone.
+#[derive(Debug)]
+struct LookChange {
+    before: Visuals,
+    after: Visuals,
+}
+
+impl LookChange {
+    /// Put the look back, unless the user changed it since.
+    fn undo(&self, doc: &mut Document) {
+        if doc.render.visuals == self.after {
+            doc.render.visuals.clone_from(&self.before);
+        }
+    }
+
+    fn redo(&self, doc: &mut Document) {
+        if doc.render.visuals == self.before {
+            doc.render.visuals.clone_from(&self.after);
+        }
+    }
 }
 
 impl History {
@@ -1078,33 +1262,175 @@ impl History {
         self.undo.clear();
         self.redo.clear();
         self.committed = Edits::of(doc);
+        self.epoch += 1;
+        self.revision = 0;
+        self.used = (0, 0);
+        self.used = self.highest(doc);
+    }
+
+    /// The highest path and shot number, in `doc` or ever settled.
+    fn highest(&self, doc: &Document) -> (u32, u32) {
+        let paths = doc.paths.iter().map(|p| p.id);
+        let shots = doc.shots.iter().map(|s| s.id);
+        (
+            paths.fold(self.used.0, u32::max),
+            shots.fold(self.used.1, u32::max),
+        )
+    }
+
+    /// Give what was added since the last settled state numbers that nothing
+    /// ever had: what an add-on changed is remembered by number (research
+    /// §28.8), so a deleted item's number must not come to mean another one.
+    /// Nothing changes for an item already in the settled state. False, with
+    /// nothing done, if the numbers ran out.
+    pub fn number_new(&self, doc: &mut Document) -> bool {
+        let old = &self.committed;
+        let same = old.paths.len() == doc.paths.len()
+            && old.shots.len() == doc.shots.len()
+            && (old.paths.iter().zip(&doc.paths)).all(|(a, b)| a.id == b.id)
+            && (old.shots.iter().zip(&doc.shots)).all(|(a, b)| a.id == b.id);
+        if same {
+            return true;
+        }
+        let known: std::collections::HashSet<ListItem> = (old.paths.iter())
+            .map(|p| ListItem::Path(p.id))
+            .chain(old.shots.iter().map(|s| ListItem::Shot(s.id)))
+            .collect();
+        let (mut path, mut shot) = self.highest(doc);
+        let room =
+            |last: u32, n: usize| u32::try_from(n).is_ok_and(|n| last.checked_add(n).is_some());
+        if !room(path, doc.paths.len()) || !room(shot, doc.shots.len()) {
+            return false;
+        }
+        let mut moved = std::collections::HashMap::new();
+        for p in &mut doc.paths {
+            if p.id == 0 || (p.id <= self.used.0 && !known.contains(&ListItem::Path(p.id))) {
+                path += 1;
+                moved.insert(ListItem::Path(p.id), ListItem::Path(path));
+                p.id = path;
+            }
+        }
+        for s in &mut doc.shots {
+            if s.id == 0 || (s.id <= self.used.1 && !known.contains(&ListItem::Shot(s.id))) {
+                shot += 1;
+                moved.insert(ListItem::Shot(s.id), ListItem::Shot(shot));
+                s.id = shot;
+            }
+        }
+        if !moved.is_empty() {
+            for row in &mut doc.list {
+                match row {
+                    ListRow::Folder(f) => {
+                        for id in &mut f.items {
+                            *id = moved.get(id).copied().unwrap_or(*id);
+                        }
+                    }
+                    _ => {
+                        if let Some(id) = row.item().and_then(|id| moved.get(&id)) {
+                            *row = (*id).into();
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Settled changes since the last [`History::reset`].
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Resets since the app started.
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    /// Whether `doc` has no change waiting for [`History::commit`].
+    pub fn settled(&self, doc: &Document) -> bool {
+        self.committed.matches(doc)
     }
 
     /// Record the document as a new step if it changed. Returns whether it
     /// did.
     pub fn commit(&mut self, doc: &Document) -> bool {
+        self.commit_by(doc, By::User)
+    }
+
+    /// [`History::commit`], saying who made the change.
+    pub fn commit_by(&mut self, doc: &Document, by: By) -> bool {
         if self.committed.matches(doc) {
             return false;
         }
-        let prev = std::mem::replace(&mut self.committed, Edits::of(doc));
-        self.undo.push(prev);
+        self.push(doc, by, None);
+        true
+    }
+
+    /// [`History::commit`] a change that may include the project's look,
+    /// which was `before`: one step for both.
+    pub fn commit_look(&mut self, doc: &Document, before: Visuals) -> bool {
+        let after = &doc.render.visuals;
+        if before == *after {
+            return self.commit(doc);
+        }
+        let after = after.clone();
+        self.push(doc, By::User, Some(Box::new(LookChange { before, after })));
+        true
+    }
+
+    /// Note down which looks are a copy of `p`, in `doc` and in every step
+    /// ([`Visuals::note_copy`]), so that undo brings none back that reads as
+    /// customised. It is no change of its own.
+    pub fn note_copies(&mut self, doc: &mut Document, p: &VisualPreset) {
+        let steps = self.undo.iter_mut().chain(&mut self.redo).flat_map(|s| {
+            let look = s.look.as_deref_mut().into_iter();
+            look.flat_map(|l| [&mut l.before, &mut l.after])
+                .map(|v| (Place::Project, v))
+                .chain(s.edits.looks_mut())
+        });
+        let settled = self.committed.looks_mut();
+        for (place, v) in doc.looks_mut().chain(settled).chain(steps) {
+            v.note_copy(p, place);
+        }
+    }
+
+    fn push(&mut self, doc: &Document, by: By, look: Option<Box<LookChange>>) {
+        self.used = self.highest(doc);
+        let edits = std::mem::replace(&mut self.committed, Edits::of(doc));
+        self.undo.push(Step { edits, by, look });
         if self.undo.len() > HISTORY_LIMIT {
             self.undo.remove(0);
         }
         self.redo.clear();
-        true
+        self.revision += 1;
     }
 
     /// Step back. An edit still in progress is committed first, so undo
     /// reverts it.
     pub fn undo(&mut self, doc: &mut Document) -> bool {
         self.commit(doc);
+        self.back(doc, By::User)
+    }
+
+    /// Step back over a change an add-on made; false (nothing changed) when
+    /// the last change was the user's or isn't settled.
+    pub fn undo_add_on(&mut self, doc: &mut Document) -> bool {
+        self.can_undo_add_on(doc) && self.back(doc, By::AddOn)
+    }
+
+    fn back(&mut self, doc: &mut Document, by: By) -> bool {
         let Some(prev) = self.undo.pop() else {
             return false;
         };
-        let cur = std::mem::replace(&mut self.committed, prev);
-        self.redo.push(cur);
+        let edits = std::mem::replace(&mut self.committed, prev.edits);
+        // An add-on may redo only what an add-on undid.
         self.committed.apply(doc);
+        if let Some(look) = &prev.look {
+            look.undo(doc);
+        }
+        let look = prev.look;
+        self.redo.push(Step { edits, by, look });
+        self.revision += 1;
         true
     }
 
@@ -1117,10 +1443,20 @@ impl History {
         let Some(next) = self.redo.pop() else {
             return false;
         };
-        let cur = std::mem::replace(&mut self.committed, next);
-        self.undo.push(cur);
+        let edits = std::mem::replace(&mut self.committed, next.edits);
         self.committed.apply(doc);
+        if let Some(look) = &next.look {
+            look.redo(doc);
+        }
+        let (by, look) = (next.by, next.look);
+        self.undo.push(Step { edits, by, look });
+        self.revision += 1;
         true
+    }
+
+    /// Step forward over a change an add-on undid.
+    pub fn redo_add_on(&mut self, doc: &mut Document) -> bool {
+        self.can_redo_add_on(doc) && self.redo(doc)
     }
 
     pub fn can_undo(&self, doc: &Document) -> bool {
@@ -1130,6 +1466,27 @@ impl History {
     pub fn can_redo(&self, doc: &Document) -> bool {
         !self.redo.is_empty() && self.committed.matches(doc)
     }
+
+    pub fn can_undo_add_on(&self, doc: &Document) -> bool {
+        self.settled(doc) && self.undo.last().is_some_and(|s| s.by == By::AddOn)
+    }
+
+    pub fn can_redo_add_on(&self, doc: &Document) -> bool {
+        self.settled(doc) && self.redo.last().is_some_and(|s| s.by == By::AddOn)
+    }
+
+    /// The project as [`Self::undo_add_on`] would leave it; `None` when that
+    /// would do nothing.
+    pub fn after_undo_add_on(&self, doc: &Document) -> Option<Document> {
+        let step = self.undo.last().filter(|_| self.can_undo_add_on(doc))?;
+        Some(step.edits.on(doc))
+    }
+
+    /// The project as [`Self::redo_add_on`] would leave it.
+    pub fn after_redo_add_on(&self, doc: &Document) -> Option<Document> {
+        let step = self.redo.last().filter(|_| self.can_redo_add_on(doc))?;
+        Some(step.edits.on(doc))
+    }
 }
 
 #[cfg(test)]
@@ -1137,6 +1494,7 @@ mod tests {
     use super::*;
     use crate::test_dir::TestDir;
     use sightline_core::interp::{DoubleInterp, QuatInterp};
+    use sightline_core::visuals::{HudMode, TakeKind};
     use sightline_core::{CameraKey, QEulerAngles, Tick};
 
     fn key(tick: i32, x: f64) -> CameraKey {
@@ -1188,6 +1546,60 @@ mod tests {
             collapsed: vec![3],
         });
         p
+    }
+
+    /// A number that was ever used stays that item's: not after a delete,
+    /// not after an undo, and the list keeps the new item's place.
+    #[test]
+    fn a_new_item_never_takes_an_old_number() {
+        let mut doc = Document {
+            paths: vec![CameraPath::new("A"), CameraPath::new("B")],
+            shots: sample().shots,
+            ..Document::default()
+        };
+        doc.tidy(None);
+        let mut h = History::default();
+        h.reset(&doc);
+        let settle = |h: &mut History, doc: &mut Document, anchor| {
+            // Every frame, also while a drag keeps it from being committed.
+            for _ in 0..3 {
+                doc.tidy(anchor);
+                assert!(h.number_new(doc));
+            }
+            h.commit(doc);
+        };
+        doc.paths.pop();
+        settle(&mut h, &mut doc, None);
+        doc.paths.push(CameraPath::new("C"));
+        settle(&mut h, &mut doc, Some(ListItem::Path(1)));
+        assert_eq!(doc.paths[1].id, 3);
+        let at = doc
+            .list
+            .iter()
+            .position(|r| *r == ListRow::Path(1))
+            .unwrap();
+        assert_eq!(doc.list[at + 1], ListRow::Path(3), "after the anchor");
+        assert_eq!(doc.list.len(), 3);
+        assert!(h.undo(&mut doc));
+        doc.shots.push(doc.shots[0].clone());
+        doc.place_after(Item::Shot(1), Item::Shot(0));
+        doc.paths.push(CameraPath::new("D"));
+        settle(&mut h, &mut doc, None);
+        assert_eq!((doc.paths[1].id, doc.shots[1].id), (4, 2));
+        // An undone delete brings the item back under its own number.
+        doc.paths.remove(0);
+        settle(&mut h, &mut doc, None);
+        assert!(h.undo(&mut doc));
+        settle(&mut h, &mut doc, None);
+        let ids: Vec<u32> = doc.paths.iter().map(|p| p.id).collect();
+        assert_eq!(ids, [1, 4]);
+        // Out of numbers: nothing is done, and nothing panics.
+        doc.paths[1].id = u32::MAX;
+        h.reset(&doc);
+        doc.paths.push(CameraPath::new("E"));
+        let was = doc.clone();
+        assert!(!h.number_new(&mut doc));
+        assert_eq!(doc, was);
     }
 
     #[test]
@@ -1389,6 +1801,60 @@ mod tests {
         assert!(ProjectFile::from_ron(&sample().to_ron().unwrap()).is_ok());
     }
 
+    /// Undo and the unsaved mark compare an impact shot's numbers too.
+    #[test]
+    fn an_impact_number_that_is_not_a_number_is_refused_on_load() {
+        use sightline_core::impact::{Framing, Impact, Side};
+        let with = |spoil: fn(&mut Framing, f64), v: f64| {
+            let mut camera = Framing {
+                side: Side::Left,
+                angle: 90.0,
+                distance: 100.0,
+                height: 24.0,
+                fov: 60.0,
+                before: 0.5,
+                after: 1.75,
+            };
+            spoil(&mut camera, v);
+            let mut f = sample();
+            let keys = f.paths[0].keys().to_vec();
+            let mut path = CameraPath::new("Bad");
+            let (kill, victim) = (164, 1);
+            path.set_impact(
+                Impact {
+                    kill,
+                    victim,
+                    camera,
+                },
+                &keys,
+            );
+            f.paths.push(path);
+            ProjectFile::from_ron(&f.to_ron().unwrap())
+        };
+        let good = with(|c, v| c.distance = v, 90.0).unwrap();
+        assert_eq!(
+            good.paths.last().unwrap().impact().unwrap().camera.distance,
+            90.0
+        );
+        let spoils: [fn(&mut Framing, f64); 6] = [
+            |c, v| c.angle = v,
+            |c, v| c.distance = v,
+            |c, v| c.height = v,
+            |c, v| c.fov = v,
+            |c, v| c.before = v,
+            |c, v| c.after = v,
+        ];
+        for spoil in spoils {
+            for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let msg = with(spoil, v).expect_err("refused").to_string();
+                assert!(
+                    msg.contains("\"Bad\"") && msg.contains("not a number"),
+                    "{msg}"
+                );
+            }
+        }
+    }
+
     /// Undo (`History::commit`), the unsaved mark and the path preview's
     /// samples compare the document with `==` every frame. NaN never equals
     /// itself, so one anywhere in a path, a shot or the render settings would
@@ -1396,7 +1862,7 @@ mod tests {
     /// where it is.
     #[test]
     fn a_visual_or_render_value_that_is_not_a_number_is_refused_on_load() {
-        use sightline_core::visuals::VisualSettings;
+        use sightline_core::visuals::{PresetCopy, VisualSettings};
         type Spoil = fn(&mut VisualSettings, f64);
         let spoils: [(&str, Spoil); 11] = [
             ("kill feed lifetime", |s, v| s.kill_feed.lifetime = Some(v)),
@@ -1426,8 +1892,8 @@ mod tests {
                 let mut s = VisualSettings::default();
                 spoil(&mut s, v);
                 let own = Some(Visuals {
-                    preset: None,
                     settings: s.clone(),
+                    ..Visuals::default()
                 });
                 let mut f = sample();
                 f.paths[0].visuals = own.clone();
@@ -1436,7 +1902,14 @@ mod tests {
                 f.shots[0].visuals = own;
                 refused(&f, "\"POV 1\"", what);
                 let mut f = sample();
-                f.render.visuals.settings = s;
+                f.render.visuals.settings = s.clone();
+                refused(&f, "render settings", what);
+                // What its preset was is compared too.
+                let mut f = sample();
+                f.render.visuals.from = Some(PresetCopy {
+                    settings: s,
+                    ..PresetCopy::default()
+                });
                 refused(&f, "render settings", what);
             }
         }
@@ -1450,6 +1923,53 @@ mod tests {
         f.paths[0].visuals = Some(Visuals::default());
         f.shots[0].visuals = Some(Visuals::default());
         assert!(ProjectFile::from_ron(&f.to_ron().unwrap()).is_ok());
+    }
+
+    #[test]
+    fn files_before_version_6_show_the_hud_on_every_kind() {
+        for version in 1..=5 {
+            for render in [
+                "",
+                "render: ()",
+                "render: (visuals: (settings: (hud: KillFeed, radar: Shown)))",
+                "render: (visuals: (preset: Some(\"Frag clip\"), settings: (hud: KillFeed)))",
+            ] {
+                let text = format!("(version: {version}, {render})");
+                let p = ProjectFile::from_ron(&text).unwrap();
+                let r = &p.render;
+                for kind in TakeKind::ALL {
+                    assert_eq!(*r.visuals_of(None, kind), r.visuals.settings, "{text}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_project_keeps_show_on_when_saved_and_opened() {
+        let mut doc = Document::new_project();
+        doc.render.visuals.settings.hud = HudMode::KillFeed;
+        let save = |doc: &Document| {
+            let mut f = ProjectFile::new(None, None, Vec::new());
+            f.render = doc.render.clone();
+            f.to_ron().unwrap()
+        };
+        let text = save(&doc);
+        assert!(text.contains("version: 6"), "{text}");
+        let back = Document::from_project(&ProjectFile::from_ron(&text).unwrap());
+        assert_eq!(back, doc);
+        let hud = |doc: &Document, kind| doc.render.visuals_of(None, kind).hud;
+        assert_eq!(hud(&back, TakeKind::Pov), HudMode::KillFeed);
+        assert_eq!(hud(&back, TakeKind::Follow), HudMode::Hidden);
+        assert_eq!(hud(&back, TakeKind::Path), HudMode::Hidden);
+        // An older project saved by this version still shows it everywhere.
+        let mut old = Document::from_project(&ProjectFile::from_ron("(version: 5)").unwrap());
+        old.render.visuals.settings.hud = HudMode::KillFeed;
+        let text = save(&old);
+        assert!(!text.contains("show_on"), "{text}");
+        let back = Document::from_project(&ProjectFile::from_ron(&text).unwrap());
+        for kind in TakeKind::ALL {
+            assert_eq!(hud(&back, kind), HudMode::KillFeed);
+        }
     }
 
     #[test]
@@ -1484,7 +2004,7 @@ mod tests {
     }
 
     #[test]
-    fn a_follow_shot_on_the_body_round_trips_in_version_5() {
+    fn a_follow_shot_on_the_body_round_trips() {
         let mut f = ProjectFile::new(None, None, Vec::new());
         let mut shot = PovShot::new("F", 7, Tick::new(0.0), Tick::new(640.0));
         shot.follow = Some(sightline_core::FollowCamera {
@@ -1493,7 +2013,6 @@ mod tests {
         });
         f.shots.push(shot);
         let text = f.to_ron().unwrap();
-        assert!(text.contains("version: 5"), "{text}");
         assert!(text.contains("body: Some(Back)"), "{text}");
         let p = ProjectFile::from_ron(&text).unwrap();
         assert_eq!(
@@ -1551,7 +2070,8 @@ mod tests {
 
     #[test]
     fn newer_version_is_refused() {
-        let err = ProjectFile::from_ron("(version: 6, paths: \"anything\")").unwrap_err();
+        let newer = format!("(version: {}, paths: \"anything\")", FORMAT_VERSION + 1);
+        let err = ProjectFile::from_ron(&newer).unwrap_err();
         assert!(format!("{err:#}").contains("newer"), "{err:#}");
         assert!(ProjectFile::from_ron("(demo: None)").is_err());
     }
@@ -1577,6 +2097,39 @@ mod tests {
         let err = p.write(&newer).unwrap_err();
         assert!(err.to_string().contains("newer Sightline"), "{err:#}");
         assert_eq!(std::fs::read_to_string(&newer).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A look and the copy of its preset name the same file, so a relative
+    /// one mustn't make an untouched look read as customised.
+    #[test]
+    fn a_preset_copys_lut_counts_from_the_projects_folder_too() {
+        use sightline_core::preset_link::Link;
+        let dir = TestDir::new("project-preset-lut");
+        let file = dir.join("shot.sightline");
+        let mut night = VisualPreset {
+            name: "Night".into(),
+            settings: VisualSettings::default(),
+            show_on: Default::default(),
+            id: None,
+        };
+        night.settings.grade.lut = Some("night.cube".into());
+        let mut p = sample();
+        p.render.visuals = Visuals::from_preset(&night);
+        p.paths[0].visuals = Some(Visuals::own_from_preset(&night));
+        p.shots[0].visuals = Some(Visuals::own_from_preset(&night));
+        p.write(&file).unwrap();
+        let doc = Document::from_project(&ProjectFile::read(&file).unwrap());
+        night.settings.grade.lut = Some(dir.join("night.cube"));
+        for (place, v) in doc.looks() {
+            let from = v.from.as_ref().unwrap();
+            assert_eq!(from.settings.grade.lut, night.settings.grade.lut);
+            assert_eq!(v.link(std::slice::from_ref(&night), place), Link::Same);
+        }
+        night.settings.no_flash = true;
+        for (place, v) in doc.looks() {
+            assert_eq!(v.link(std::slice::from_ref(&night), place), Link::Older);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1761,7 +2314,7 @@ mod tests {
         let text = f.to_ron().unwrap();
         let doc = Document::from_project(&ProjectFile::from_ron(&text).unwrap());
         assert_eq!(doc.ordered(), [S(1), S(0)]);
-        // Reverse it, save as version 5 and read it back: the order holds.
+        // Reverse it, save it and read it back: the order holds.
         let mut doc = doc;
         assert!(!doc.sort_by_time());
         assert!(doc.move_step(S(0), false));
@@ -1770,10 +2323,11 @@ mod tests {
         f.shots = doc.shots.clone();
         f.list = doc.list.clone();
         let back = ProjectFile::from_ron(&f.to_ron().unwrap()).unwrap();
-        assert_eq!(back.version, 5);
+        assert_eq!(back.version, FORMAT_VERSION);
         assert_eq!(Document::from_project(&back), doc);
         // A newer file is refused, never half-read.
-        let err = ProjectFile::from_ron("(version: 6)").unwrap_err();
+        let newer = format!("(version: {})", FORMAT_VERSION + 1);
+        let err = ProjectFile::from_ron(&newer).unwrap_err();
         assert!(err.to_string().contains("newer"), "{err}");
     }
 
@@ -1968,5 +2522,79 @@ mod tests {
         assert_eq!(doc, before);
         assert!(h.redo(&mut doc));
         assert_eq!(doc.ordered(), [P(1), P(0)]);
+    }
+
+    #[test]
+    fn an_add_on_undoes_and_redoes_only_its_own_steps() {
+        let mut doc = Document::default();
+        let mut h = History::default();
+        h.reset(&doc);
+        let (epoch, r) = (h.epoch(), h.revision());
+        let add = |doc: &mut Document, h: &mut History, by| {
+            doc.paths.push(CameraPath::new("p"));
+            doc.tidy(None);
+            assert!(!h.settled(doc));
+            assert!(h.commit_by(doc, by));
+        };
+        add(&mut doc, &mut h, By::User);
+        assert!(!h.undo_add_on(&mut doc), "the user's");
+        add(&mut doc, &mut h, By::AddOn);
+        add(&mut doc, &mut h, By::AddOn);
+        assert_eq!(h.revision(), r + 3);
+        assert!(h.undo_add_on(&mut doc) && h.undo_add_on(&mut doc));
+        assert!(!h.undo_add_on(&mut doc), "back at the user's change");
+        assert_eq!(doc.paths.len(), 1);
+        assert!(h.redo_add_on(&mut doc));
+        // The user undoes the add-on's change: it stays undone.
+        assert!(h.undo(&mut doc));
+        assert!(!h.can_redo_add_on(&doc) && !h.redo_add_on(&mut doc));
+        assert!(h.redo(&mut doc), "the user can");
+        assert_eq!(doc.paths.len(), 2);
+        // An edit of the user's on top, settled or not, blocks it.
+        assert!(h.undo(&mut doc));
+        add(&mut doc, &mut h, By::AddOn);
+        doc.paths[0].name = "mine".into();
+        assert!(!h.undo_add_on(&mut doc));
+        h.commit(&doc);
+        assert!(!h.undo_add_on(&mut doc));
+        assert_eq!(h.epoch(), epoch);
+        h.reset(&doc);
+        assert_eq!((h.epoch(), h.revision()), (epoch + 1, 0));
+    }
+
+    /// Whether an add-on's undo may run is decided on what it would leave.
+    #[test]
+    fn what_an_add_ons_undo_or_redo_leaves_is_known_before() {
+        let mut doc = Document::default();
+        let mut h = History::default();
+        h.reset(&doc);
+        assert_eq!(h.after_undo_add_on(&doc), None);
+        assert_eq!(h.after_redo_add_on(&doc), None);
+        doc.paths.push(CameraPath::new("p"));
+        doc.tidy(None);
+        assert!(h.commit_by(&doc, By::User));
+        assert_eq!(h.after_undo_add_on(&doc), None, "the user's");
+        let first = doc.clone();
+        doc.paths[0].name = "q".into();
+        doc.paths.push(CameraPath::new("new"));
+        assert!(doc.names.set(7, "Somebody"));
+        doc.tidy(None);
+        assert!(h.commit_by(&doc, By::AddOn));
+        let second = doc.clone();
+        let r = h.revision();
+
+        assert_eq!(h.after_undo_add_on(&doc).as_ref(), Some(&first));
+        assert_eq!((&doc, h.revision()), (&second, r), "nothing is done yet");
+        assert!(h.undo_add_on(&mut doc));
+        assert_eq!(doc, first);
+
+        assert_eq!(h.after_redo_add_on(&doc).as_ref(), Some(&second));
+        assert_eq!((&doc, h.revision()), (&first, r + 1));
+        assert!(h.redo_add_on(&mut doc));
+        assert_eq!(doc, second);
+
+        // Not over an edit of the user's that hasn't settled.
+        doc.paths[0].name = "mine".into();
+        assert_eq!(h.after_undo_add_on(&doc), None);
     }
 }

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use bevy::prelude::*;
+use sightline_demo::cache::Stamp;
 use sightline_demo::{LoadSource, Loaded, Timeline, default_cache_dir, load_or_parse};
 use sightline_hlae::patch::{PatchCheck, installed_game_patch};
 
@@ -54,6 +55,8 @@ pub enum DemoStatus {
     Ready {
         path: PathBuf,
         source: LoadSource,
+        /// The file the match is of, `None` when there is only the saved copy.
+        of: Option<Stamp>,
         seconds: f64,
         warning: Option<String>,
         /// The demo's patch against the installed game's. Warn only.
@@ -172,6 +175,7 @@ fn finish_loading(mut commands: Commands, mut status: ResMut<DemoStatus>) {
             DemoStatus::Ready {
                 path,
                 source: loaded.source,
+                of: loaded.of,
                 seconds,
                 warning: loaded.warning,
                 patch,

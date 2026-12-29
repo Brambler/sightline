@@ -1,0 +1,14 @@
+{
+  "format": "sightline-render-request",
+  "request": 1,
+  "task": {
+    "finish": {
+      "version": "001-example"
+    }
+  },
+  "folder": "C:\\Renders\\2026-12-24-example",
+  "look": {},
+  "quality": null,
+  "settings": {},
+  "paths": {}
+}

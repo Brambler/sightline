@@ -22,8 +22,14 @@
 //!   id in the same document and demo, and must still be the same kind
 //!   (path, POV or follow) and, for a shot, the same player ([`Target`]).
 //!   Once it isn't (deleted, or a new item that reused its id), it stays
-//!   gone until the next Play or Stop, and the status says to Play again.
+//!   gone until the next Play or Stop, and the bar says why ([`Gone`]).
 //!   Path and time edits need Play again.
+//! - **Play list** ([`list`]): shot after shot, each an ordinary Play, the
+//!   next one when CS2 says that the last has ended.
+//! - **What the user is told** ([`state`]): each Play keeps the item's
+//!   camera as it was at the click, and [`view`] compares it with the
+//!   project once a frame. The bar, the marks in the shot list and the
+//!   add-on channel all read the one [`Cs2View`] it leaves.
 //! - A render closes the preview first and relaunches (owner, 2026-12-06):
 //!   `record` calls [`PreviewHandle::close_and_wait`] before its snapshot.
 //! - Closing Sightline while CS2 is open sends Quit, and once CS2 has closed
@@ -46,29 +52,32 @@
 //!   depth of field on, with that Play's values (`<session>\reshade`). Later
 //!   Plays switch it on for the same values and off otherwise
 //!   (`mirv_reshade enabled`); one that wants other values, or depth of
-//!   field in a session without ReShade, plays without it and the status
-//!   asks for a relaunch ([`Preview::relaunch`], the Relaunch button; never
-//!   by itself).
+//!   field in a session without ReShade, plays without it and the bar
+//!   offers Restart CS2 ([`Want::Restart`]; never by itself), which plays
+//!   the same item in a new one. Everything that could refuse it is checked
+//!   before the open one is closed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::{
-    App, IntoScheduleConfigs, MessageWriter, Plugin, Res, ResMut, Resource, Startup, Update, info,
-    warn,
+    App, IntoScheduleConfigs, MessageWriter, Plugin, Query, Real, Res, ResMut, Resource, Startup,
+    Time, Update, Window, With, info, warn,
 };
+use bevy::window::PrimaryWindow;
 use sightline_core::visuals::DepthOfField;
-use sightline_core::{CameraPath, PovShot};
+use sightline_core::{CameraPath, PovShot, Tick, TickRate};
 use sightline_hlae::guard::{
-    RECORD, Recovery, Waited, clear_pending, default_pending_dir, own_pending, pending_stamp,
-    put_kept_back, recover_then_persist, touch_pending, wait_tick,
+    KeptSettings, RECORD, Recovery, Waited, clear_pending, default_pending_dir, note_convars_back,
+    own_pending, pending_stamp, put_kept_back, recover_then_persist, touch_pending, wait_tick,
 };
 use sightline_hlae::launch::{InstallPaths, Installs, cs2_pids, cs2_running, launch_with, quiet};
 use sightline_hlae::preview::{
-    Ack, LiveLook, Message, PreviewOptions, Session, live_path, live_shot, new_session_dir,
-    play_path, play_shot, remove_stale_sessions, sessions_root,
+    Ack, AtEnd, LiveLook, Message, Play, PreviewOptions, Session, live_path, live_shot,
+    new_session_dir, play_path, play_shot, remove_stale_sessions, sessions_root,
 };
 use sightline_hlae::update::{check_min_version, is_too_old};
 
@@ -78,6 +87,20 @@ use crate::files::AppCommand;
 use crate::menu::Toasts;
 use crate::project::Document;
 use crate::settings::UserSettingsFile;
+
+mod bar;
+mod list;
+#[cfg(test)]
+mod session_tests;
+mod state;
+
+pub use bar::panel;
+pub(crate) use list::InCs2;
+pub use list::Source;
+#[cfg(test)]
+pub use state::Mark;
+pub use state::{Blocked, Cs2View, Id, Stage};
+use state::{Camera, Facts, Gone, Left, Note, Shown, Versions, cs2_view, has_played, problem_text};
 
 /// A changed look is sent this long after it last changed.
 pub const LIVE_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -138,35 +161,17 @@ pub struct PreviewPlugin {
 
 impl Plugin for PreviewPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Preview>()
-            .add_systems(Update, (requests, live_look, status).chain());
+        app.init_resource::<Preview>().add_systems(
+            Update,
+            (list::clicks, requests, list::step, live_look, status, view).chain(),
+        );
         if !self.quiet {
             app.add_systems(Startup, recover_at_start);
         }
         if self.play_at_start {
             app.insert_resource(PlayAtStart(true))
-                .add_systems(Update, play_at_start.before(requests));
+                .add_systems(Update, play_at_start.before(list::clicks));
         }
-    }
-}
-
-/// Where the session is.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub enum Stage {
-    #[default]
-    Off,
-    /// Finding installs, snapshotting, starting CS2.
-    Starting,
-    /// CS2 is open (the script may still be loading: see `Session::ready`).
-    Open,
-    /// Quit was sent; waiting for CS2 to exit and the settings to go back.
-    Closing,
-    Failed(String),
-}
-
-impl Stage {
-    pub fn alive(&self) -> bool {
-        matches!(self, Stage::Starting | Stage::Open | Stage::Closing)
     }
 }
 
@@ -177,10 +182,8 @@ struct Shared {
     /// Quit was asked for.
     quit: AtomicBool,
     /// The last launch was refused because HLAE is older than
-    /// `update::MIN_VERSION`: the toolbar offers "Update HLAE".
+    /// `update::MIN_VERSION`: the bar offers "Update HLAE".
     hlae_too_old: AtomicBool,
-    /// Files put back after the last session, for a toast.
-    restored: Mutex<Option<Result<Vec<PathBuf>, String>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -192,8 +195,13 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 pub struct PreviewHandle(Arc<Shared>);
 
 impl PreviewHandle {
+    /// Closing from the click on: the session's thread notices a moment
+    /// later.
     pub fn stage(&self) -> Stage {
-        lock(&self.0.stage).clone()
+        match lock(&self.0.stage).clone() {
+            Stage::Open if self.0.quit.load(Ordering::SeqCst) => Stage::Closing,
+            stage => stage,
+        }
     }
 
     /// Ask CS2 to quit (the script puts its cvars back first). The flag is
@@ -245,11 +253,46 @@ impl PreviewHandle {
 pub enum Want {
     /// The selected POV shot, else the active path.
     PlaySelected,
+    /// This item, whatever is selected: Play again.
+    PlayShown(Which),
     Stop,
     Close,
-    /// Close CS2, then Play the selection in a new one (depth of field
-    /// changed, [`Preview::relaunch`]).
-    Relaunch,
+    /// Close CS2, then Play this item in a new one (its depth of field
+    /// changed).
+    Restart(Which),
+    /// These one after the other, from this one or from the start.
+    PlayList(Source, Option<Id>),
+    /// For the list that plays.
+    List(sightline_hlae::play_list::Click),
+}
+
+/// An item of the project that was open when it was picked. Another project
+/// reuses ids, and another demo is another match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Which {
+    pub id: Id,
+    /// `ProjectState::generation`.
+    pub doc: u64,
+    /// [`demo_id`].
+    pub demo: usize,
+}
+
+impl Which {
+    /// Why it can't be played any more, if it can't.
+    fn gone(&self, doc: &Document, generation: u64, demo: Option<&DemoTimeline>) -> Option<Gone> {
+        if self.doc != generation || demo.map(demo_id) != Some(self.demo) {
+            return Some(Gone::Reopened);
+        }
+        find(doc, self.id).is_none().then_some(Gone::Deleted)
+    }
+}
+
+/// Restart CS2 was clicked: what to play once CS2 has closed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Replay {
+    which: Which,
+    /// It went while CS2 was closing (latched: its id may be reused).
+    gone: Option<Gone>,
 }
 
 /// What kind of item is playing: the camera running in CS2 can show only
@@ -271,8 +314,8 @@ fn shot_kind(s: &PovShot) -> Kind {
 
 /// What is playing, to find it again for live updates: the item's id
 /// (project v5) in the document and demo it was played from, its kind and,
-/// for a shot, its player. Ids are reused (a new item takes the largest
-/// plus one), so the kind and the player must match too.
+/// for a shot, its player. A shot keeps its id when it becomes another kind
+/// or gets another player, so those must match too.
 #[derive(Clone, Debug, PartialEq)]
 struct Target {
     kind: Kind,
@@ -284,10 +327,26 @@ struct Target {
     doc: u64,
     /// The loaded timeline's address: another demo, another match.
     demo: usize,
+    /// What CS2 does at its end, when that isn't what Settings says: a
+    /// Look must carry the same as the Play did.
+    at_end: Option<AtEnd>,
+}
+
+impl Target {
+    fn which(&self) -> Which {
+        Which {
+            id: match self.kind {
+                Kind::Path => Id::Path(self.id),
+                Kind::Pov | Kind::Follow => Id::Shot(self.id),
+            },
+            doc: self.doc,
+            demo: self.demo,
+        }
+    }
 }
 
 /// The address `Target::demo` compares.
-fn demo_id(demo: &DemoTimeline) -> usize {
+pub(crate) fn demo_id(demo: &DemoTimeline) -> usize {
     Arc::as_ptr(&demo.0) as usize
 }
 
@@ -295,11 +354,20 @@ fn demo_id(demo: &DemoTimeline) -> usize {
 #[derive(Clone, Debug)]
 struct Next {
     n: u64,
-    /// A Play's target and look; `None` for a Stop.
-    play: Option<(Target, LiveLook)>,
+    /// `None` for a Stop.
+    play: Option<Sent>,
     /// Its target went while CS2 hadn't answered yet (latched like
     /// [`Preview::gone`], which it becomes once taken).
-    gone: bool,
+    gone: Option<Gone>,
+}
+
+/// A Play as it was sent.
+#[derive(Clone, Debug)]
+struct Sent {
+    target: Target,
+    look: LiveLook,
+    camera: Camera,
+    name: String,
 }
 
 /// What CS2's answers say about a Play or Stop: not answered yet, taken
@@ -328,7 +396,7 @@ fn taken(acks: &[Ack]) -> Taken {
 /// The messages whose files stay when pruning: the Play CS2 runs
 /// (`in_force`, for a Loop or seek back), every Play or Stop not settled
 /// yet (any may turn out to be the one CS2 runs) and the last one sent
-/// (`play_n`, whose answers the status line shows, a failure included).
+/// (`play_n`, whose answer may be that it couldn't be loaded).
 fn kept(in_force: Option<u64>, unsettled: &[Next], play_n: Option<u64>) -> Vec<u64> {
     let mut keep: Vec<u64> = in_force
         .into_iter()
@@ -340,15 +408,23 @@ fn kept(in_force: Option<u64>, unsettled: &[Next], play_n: Option<u64>) -> Vec<u
     keep
 }
 
+/// Add-ons [`Preview::note_blocked`] keeps apart; more than anybody installs.
+const MAX_BLOCKED: usize = 64;
+
 #[derive(Resource, Default)]
 pub struct Preview {
     handle: PreviewHandle,
     pub want: Option<Want>,
     /// What CS2 plays now (a Play it has taken), for live looks.
     target: Option<Target>,
-    /// The last message that wasn't a Look, and its name: the status line
-    /// follows it, failures included.
-    play_n: Option<(u64, String)>,
+    /// Its name and camera, as CS2 has them.
+    has: Option<(String, Camera)>,
+    /// CS2's answers to it.
+    acks: Vec<Ack>,
+    /// The script in CS2 has started.
+    ready: bool,
+    /// The last message that wasn't a Look.
+    play_n: Option<u64>,
     /// Plays and Stops sent and not settled yet, oldest first; one becomes
     /// `target` and `in_force` only once CS2 has taken it ([`Taken`]).
     unsettled: Vec<Next>,
@@ -356,23 +432,23 @@ pub struct Preview {
     in_force: Option<u64>,
     /// The last look sent.
     sent: Option<LiveLook>,
+    /// Its message, until CS2 has answered it; `None` for the Play's own.
+    look_n: Option<u64>,
+    /// CS2 couldn't load it, so it shows an older one.
+    look_failed: bool,
     /// A look not sent yet, and when it last changed (the debounce restarts
     /// with each change).
     pending_look: Option<(LiveLook, Instant)>,
     /// The playing item is no longer in the document, is another item now,
-    /// or the demo changed (it still plays in CS2 until Stop; the status
-    /// says to Play again). Stays set until the next Play or Stop.
-    gone: bool,
+    /// or the demo changed (it still plays in CS2 until Stop). Stays set
+    /// until the next Play or Stop.
+    gone: Option<Gone>,
     /// The newest message sent (Play, Stop or Look).
     newest: u64,
     /// Files of messages before this one were removed (`Session::prune`).
     pruned: u64,
-    /// The line the toolbar and the status chip show.
-    pub line: String,
-    /// The last answer that was a problem, toasted once.
-    said: Option<(u64, Ack)>,
-    /// A failure to open CS2 was toasted.
-    failed_said: bool,
+    /// The Play or Stop CS2 couldn't load, toasted once.
+    said: Option<u64>,
     /// Ask to exit again once CS2 has closed (`AppCommand::FinishExit`,
     /// which runs the exit checks again). Cleared when the session fails.
     pub exit_after: bool,
@@ -380,10 +456,24 @@ pub struct Preview {
     /// The depth of field this CS2 was launched with (ReShade loaded), if
     /// any.
     dof: Option<DepthOfField>,
-    /// What plays wants depth of field this CS2 can't show: Relaunch.
-    pub relaunch: bool,
-    /// Play the selection once CS2 has closed ([`Want::Relaunch`]).
-    replay: bool,
+    /// What plays wants depth of field this CS2 can't show.
+    restart: bool,
+    /// Play this once CS2 has closed ([`Want::Restart`]).
+    replay: Option<Replay>,
+    /// From Restart CS2 until the new CS2 is ready, or closes before that.
+    restarting: bool,
+    /// Why Restart CS2 left CS2 closed.
+    not_restarted: Option<String>,
+    /// The user closed the bar that says CS2 didn't open.
+    dismissed: bool,
+    versions: Versions,
+    /// Play list or Play queue in CS2.
+    list: Option<list::Listing>,
+    /// What add-ons were refused because of this CS2, one for each add-on.
+    blocked: Vec<Blocked>,
+    /// How long what × hides now ([`Cs2View::cross`]) has been in the bar.
+    cross_for: Duration,
+    view: Cs2View,
     /// Which of CS2's settings to use, still to be answered, the oldest
     /// first ([`settings_prompt`]).
     settings_questions: Vec<SettingsQuestion>,
@@ -403,6 +493,205 @@ impl Preview {
     /// Is CS2 (ours) open or opening or closing?
     pub fn alive(&self) -> bool {
         self.stage().alive()
+    }
+
+    /// An item as it is now is about to go to CS2, but hasn't yet:
+    /// one of the Play buttons or Restart was clicked, or CS2 is closing to
+    /// open again.
+    /// Every step from the click to [`Stage::Starting`] is covered, so
+    /// nobody else can change what CS2 opens.
+    pub fn replaying(&self) -> bool {
+        self.replay.is_some()
+            || matches!(
+                self.want,
+                Some(
+                    Want::Restart(_)
+                        | Want::PlayShown(_)
+                        | Want::PlaySelected
+                        | Want::PlayList(..)
+                        | Want::List(_)
+                )
+            )
+            || self.list.as_ref().is_some_and(list::Listing::is_due)
+    }
+
+    /// What the bar and the shot list show.
+    pub fn view(&self) -> &Cs2View {
+        &self.view
+    }
+
+    /// The same for the add-on channel; `None` when no CS2 of ours is there.
+    pub fn for_add_ons(&self) -> Option<sightline_remote::Cs2Info> {
+        use sightline_remote::{Cs2Edits, Cs2Info, Cs2Stage, Item};
+        let stage = self.stage();
+        // Close may be clicked while CS2 still starts: the stage stays
+        // `Starting` until it has.
+        let closing = match stage {
+            Stage::Closing => true,
+            Stage::Starting | Stage::Open => self.handle.0.quit.load(Ordering::SeqCst),
+            Stage::Off | Stage::Failed(_) => false,
+        };
+        let stage = match (stage, &self.view.left) {
+            // Between the two CS2s of a Restart none is open.
+            (_, Left::Restarting) => Cs2Stage::Restarting,
+            _ if closing => Cs2Stage::Closing,
+            (Stage::Closing, _) => Cs2Stage::Closing,
+            (Stage::Starting, _) => Cs2Stage::Starting,
+            (Stage::Open, _) if !self.ready => Cs2Stage::Starting,
+            (Stage::Open, _) => Cs2Stage::Open,
+            (Stage::Off | Stage::Failed(_), _) => return None,
+        };
+        let list = self.list.as_ref().is_some_and(list::Listing::running);
+        Some(Cs2Info {
+            stage,
+            shows: self.view.showing.map(|id| match id {
+                Id::Path(id) => Item::Path(id),
+                Id::Shot(id) => Item::Shot(id),
+            }),
+            older: self.view.older,
+            restart: self.view.restart,
+            list,
+            edits: if closing || list {
+                Cs2Edits::AllRefused
+            } else {
+                Cs2Edits::ShownRefused
+            },
+        })
+    }
+
+    /// What CS2 plays, for Play again and Restart. `None` once that item is
+    /// gone: another one may have its id.
+    pub fn shown(&self) -> Option<Which> {
+        let gone = matches!(self.gone, Some(Gone::Deleted | Gone::Reopened));
+        let target = self.target.as_ref().filter(|_| !gone);
+        target.map(Target::which)
+    }
+
+    /// An add-on's edit was refused because of CS2, `on` being the item it
+    /// shows if that is why. `add_on` is its install: only after a quiet minute
+    /// does trying again, whatever the reason, give it new time in the bar, and
+    /// × stays.
+    pub fn note_blocked(&mut self, add_on: &str, name: &str, what: String, on: Option<Id>) {
+        let mut b = match self.blocked.iter().position(|b| b.add_on == add_on) {
+            Some(i) => self.blocked.remove(i),
+            None if self.blocked.len() >= MAX_BLOCKED => return,
+            None => Blocked {
+                add_on: add_on.to_owned(),
+                who: crate::remote::text::the_add_on(name),
+                what: String::new(),
+                on: None,
+                seen: Duration::ZERO,
+                quiet: Duration::ZERO,
+                hidden: false,
+                over: false,
+            },
+        };
+        b.what = what;
+        b.on = on;
+        b.over = false;
+        if b.quiet >= state::BLOCKED_AGAIN {
+            b.seen = Duration::ZERO;
+        }
+        b.quiet = Duration::ZERO;
+        // The last one is the one that tried last.
+        self.blocked.push(b);
+    }
+
+    /// The blocked edit to show: one after the other while they have time
+    /// left, so no add-on can keep another one's from the user. Then the one
+    /// that tried last, but never so briefly that × can't be used.
+    fn blocked(&self) -> Option<&Blocked> {
+        let mut all = self.blocked.iter().filter(|b| !b.hidden && !b.over);
+        let has_time = |b: &&Blocked| b.seen < state::BLOCKED_FIRST;
+        let now = self.view.cross();
+        let now = all.clone().find(|b| Some(b.add_on.as_str()) == now);
+        now.filter(has_time)
+            .or_else(|| all.clone().find(has_time))
+            .or_else(|| now.filter(|_| self.cross_for < state::BLOCKED_LEAST))
+            .or_else(|| all.next_back())
+    }
+
+    /// Restart closed CS2, and the new one can't start after all. The bar puts
+    /// "Couldn't restart CS2:" before `why`, so a toast's own start goes.
+    fn restart_failed(&mut self, why: &str) {
+        self.restarting = false;
+        self.dismissed = false;
+        let why = why.strip_prefix("Play in CS2: ").unwrap_or(why);
+        self.not_restarted = Some(why.to_owned());
+    }
+
+    /// What CS2 plays, and what it may play once it has answered.
+    fn targets(&self) -> impl Iterator<Item = &Target> {
+        let plays = self.unsettled.iter().filter_map(|x| x.play.as_ref());
+        self.target.iter().chain(plays.map(|p| &p.target))
+    }
+
+    /// What an add-on's edit has to leave alone ([`OnAir::touched`]).
+    pub fn on_air<'a>(
+        &'a self,
+        generation: u64,
+        demo: Option<&'a DemoTimeline>,
+        options: &'a PreviewOptions,
+    ) -> OnAir<'a> {
+        let targets = if self.alive() {
+            self.targets().filter(|t| t.doc == generation).collect()
+        } else {
+            Vec::new()
+        };
+        OnAir {
+            targets,
+            generation,
+            demo,
+            options,
+        }
+    }
+
+    /// The notes about items CS2 no longer shows go. What the add-ons have had
+    /// of the bar stays counted, or another item would give them a new start.
+    fn end_old_refusals(&mut self, generation: u64) {
+        let ours = self.targets().filter(|t| t.doc == generation);
+        let shown: Vec<Id> = ours.map(|t| t.which().id).collect();
+        for b in &mut self.blocked {
+            b.over |= b.on.is_some_and(|id| !shown.contains(&id));
+        }
+    }
+
+    /// × on the bar: hides what is on screen, so what this add-on tries while
+    /// this CS2 is there, or that CS2 didn't open. Not what has only just come:
+    /// that click was meant for what was there before.
+    pub fn dismiss(&mut self) {
+        if self.cross_for < state::CROSS_AFTER {
+            return;
+        }
+        match self.view.cross() {
+            Some("") => self.dismissed = true,
+            Some(add_on) => {
+                if let Some(b) = self.blocked.iter_mut().find(|b| b.add_on == add_on) {
+                    b.hidden = true;
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// The last launch was refused because HLAE is too old.
+    pub fn hlae_too_old(&self) -> bool {
+        self.handle.0.hlae_too_old.load(Ordering::SeqCst)
+    }
+
+    /// Nothing plays, and nothing is on its way to CS2.
+    fn forget_play(&mut self) {
+        self.target = None;
+        self.has = None;
+        self.acks.clear();
+        self.unsettled.clear();
+        self.in_force = None;
+        self.sent = None;
+        self.look_n = None;
+        self.look_failed = false;
+        self.pending_look = None;
+        self.gone = None;
+        self.restart = false;
     }
 
     pub fn playing(&self) -> bool {
@@ -445,16 +734,52 @@ impl Preview {
         };
         self.in_force = Some(x.n);
         self.pending_look = None;
+        self.look_n = None;
+        self.look_failed = false;
+        self.acks.clear();
+        self.gone = x.gone;
         match x.play {
-            Some((target, live)) => {
-                self.target = Some(target);
-                self.sent = Some(live);
-                self.gone = x.gone;
+            Some(p) => {
+                self.target = Some(p.target);
+                self.has = Some((p.name, p.camera));
+                self.sent = Some(p.look);
             }
             None => {
                 self.target = None;
-                self.gone = false;
+                self.has = None;
+                self.gone = None;
             }
+        }
+    }
+
+    /// Note which version CS2 has, by its answers to the Play in force and
+    /// to the newest Look.
+    fn note_versions(&mut self, acks_of: impl Fn(u64) -> Vec<Ack>) {
+        let (Some(n), Some(target), Some((_, has))) = (self.in_force, &self.target, &mut self.has)
+        else {
+            return;
+        };
+        let before = has_played(&self.acks);
+        self.acks = acks_of(n);
+        let now = has_played(&self.acks);
+        let mut new = now && !before;
+        if let Some(look) = self.look_n {
+            let acks = acks_of(look);
+            if acks.contains(&Ack::LoadFailed) {
+                self.look_failed = true;
+            } else if acks.contains(&Ack::LookApplied)
+                && let Some(sent) = &self.sent
+            {
+                has.take_live(sent.fov, sent.follow);
+                new |= now;
+            }
+            if !acks.is_empty() {
+                self.look_n = None;
+            }
+        }
+        // Another item may have its id by now.
+        if new && self.gone.is_none() {
+            self.versions.played(target.which().id, has);
         }
     }
 }
@@ -465,6 +790,14 @@ static RECOVERING: AtomicBool = AtomicBool::new(false);
 
 pub fn recovering() -> bool {
     RECOVERING.load(Ordering::SeqCst)
+}
+
+impl Preview {
+    /// The player hasn't said yet which of CS2's settings they want: a start
+    /// now would take the wrong ones for theirs.
+    pub fn asks_about_settings(&self) -> bool {
+        !self.settings_questions.is_empty() || self.settings_worker.is_some()
+    }
 }
 
 /// What waiters and launches found, for a toast or the question
@@ -491,13 +824,32 @@ pub fn note_recovery(r: Option<Recovery>) {
     lock(&RECOVERY_NOTES).push(Recovered::Done(r));
 }
 
-/// How many waiters started by [`put_back_when_closed`] run.
+/// How many waiters for this Sightline's own copy run ([`start_waiter`]).
 static PUTTING_BACK: AtomicUsize = AtomicUsize::new(0);
 
-/// A CS2 this Sightline started is still open and its settings wait for it.
-/// A headless render doesn't quit before they are back.
+/// The settings of a CS2 this Sightline started aren't back yet: it is still
+/// open, or the first try failed. A headless render doesn't quit before they
+/// are back, or can't be put back for now ([`RECOVERY_TRIES`]).
 pub fn putting_back() -> bool {
     PUTTING_BACK.load(Ordering::SeqCst) > 0
+}
+
+/// How a waiter ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WaiterEnd {
+    PutBack,
+    /// Some files hold changes nobody can tell the origin of, so they were
+    /// left alone and the copy was kept ([`Recovery::kept_dir`]).
+    LeftAlone,
+    /// The copy was gone, or another Sightline's.
+    TakenOver,
+}
+
+/// How the last waiter for this Sightline's own copy ended.
+static WAITER_END: Mutex<Option<WaiterEnd>> = Mutex::new(None);
+
+pub fn waiter_end() -> Option<WaiterEnd> {
+    *lock(&WAITER_END)
 }
 
 /// Have this Sightline's copy of CS2's settings put back once no CS2 runs:
@@ -505,7 +857,48 @@ pub fn putting_back() -> bool {
 /// Nothing to do when there is none, or only another Sightline's. Nothing is
 /// ended here.
 pub fn put_back_when_closed() {
-    let dir = default_pending_dir();
+    start_waiter(default_pending_dir(), cs2_pids);
+}
+
+/// A session's CS2 has closed: put its settings back, drop the copy and let
+/// other Sightlines at it. If that fails (Steam's sync may hold a file just
+/// now), the waiter goes on trying and tells the player should it keep
+/// failing, so the error is only for the log and the render's report.
+/// `convars`: see [`SettingsGuard::restore`].
+pub fn settings_back(kept: KeptSettings, convars: bool) -> anyhow::Result<Vec<PathBuf>> {
+    settings_back_in(kept, convars, default_pending_dir(), cs2_pids)
+}
+
+fn settings_back_in(
+    kept: KeptSettings,
+    convars: bool,
+    pending: PathBuf,
+    cs2: fn() -> anyhow::Result<Vec<u32>>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    // For the waiter, or the next start. A setting the player changed in that
+    // CS2 stays, as it does when the first try works.
+    if !convars && let Err(e) = note_convars_back(&pending) {
+        warn!("could not note which of CS2's settings are back: {e:#}");
+    }
+    let restored = kept.restore(convars);
+    match &restored {
+        Ok(files) => {
+            for p in files {
+                info!("put back {}", p.display());
+            }
+            if let Err(e) = clear_pending(&pending) {
+                warn!("could not remove {}: {e:#}", pending.display());
+            }
+        }
+        Err(e) => warn!("could not put CS2's settings back yet: {e:#}"),
+    }
+    drop(kept);
+    // Nothing to do once the copy is gone.
+    start_waiter(pending, cs2);
+    restored
+}
+
+fn start_waiter(dir: PathBuf, cs2: fn() -> anyhow::Result<Vec<u32>>) {
     let Some(stamp) = own_pending(&dir) else {
         return;
     };
@@ -513,8 +906,20 @@ pub fn put_back_when_closed() {
     let spawned = std::thread::Builder::new()
         .name("sightline-guard-wait".into())
         .spawn(move || {
-            wait_and_put_back(&dir, Some(stamp), || {});
-            PUTTING_BACK.fetch_sub(1, Ordering::SeqCst);
+            // Once, whether it ends or only slows down.
+            let waited_for = AtomicBool::new(true);
+            let done = || {
+                if waited_for.swap(false, Ordering::SeqCst) {
+                    PUTTING_BACK.fetch_sub(1, Ordering::SeqCst);
+                }
+            };
+            let end = wait_and_put_back(&dir, Some(stamp), cs2, |look| {
+                if look == Look::Failing {
+                    done();
+                }
+            });
+            *lock(&WAITER_END) = Some(end);
+            done();
         });
     if spawned.is_err() {
         PUTTING_BACK.fetch_sub(1, Ordering::SeqCst);
@@ -542,7 +947,8 @@ const RECOVERY_POLL: Duration = Duration::from_secs(2);
 /// [`RECOVERY_POLL`]) keeps the record touched while its own CS2 runs, so
 /// what that CS2 writes as it quits is put back rather than kept as the
 /// user's, and stops without touching anything once the record is gone or
-/// is a later session's. Only its first look holds Plays, renders and
+/// is a later session's. A copy another open Sightline looks after is left
+/// to it. Only the first look holds Plays, renders and
 /// captures back (`recovering`); while it waits, a launch is refused anyway
 /// because a CS2 runs, and every launch's own recovery takes the same lock.
 /// The thread is never joined: exiting leaves the snapshot pending, as
@@ -557,7 +963,7 @@ fn recover_at_start() {
         .name("sightline-guard-recovery".into())
         .spawn(move || {
             let done = || RECOVERING.store(false, Ordering::SeqCst);
-            wait_and_put_back(&dir, None, done);
+            wait_and_put_back(&dir, None, cs2_pids, |_| done());
             done();
         });
     if spawned.is_err() {
@@ -565,52 +971,121 @@ fn recover_at_start() {
     }
 }
 
-/// How often in a row the waiter may fail before it leaves the copy for the
-/// next start: Steam's sync can hold a file just as CS2 quits.
+/// After this many failures in a row the waiter tells the player and looks
+/// only every [`RECOVERY_SLOW`]. Fewer pass by themselves: Steam's sync can
+/// hold a file just as CS2 quits.
 const RECOVERY_TRIES: u32 = 5;
 
-/// The waiter's loop: put the copy in `dir` back once no CS2 runs, and say
-/// what happened in [`RECOVERY_NOTES`]. `stamp`: the copy it is for, or the
-/// one that is there. `looked` runs after each look.
-fn wait_and_put_back(dir: &std::path::Path, stamp: Option<u64>, looked: impl Fn()) {
-    let failed = |e: anyhow::Error| {
-        warn!("could not put back CS2's settings from an earlier session: {e:#}");
-        lock(&RECOVERY_NOTES).push(Recovered::Failed(format!("{e:#}")));
+/// How often a waiter that keeps failing tries again. Well under
+/// `guard::RECOVER_SLACK_SECS`, so a CS2 still open stays noted once it can
+/// be again.
+const RECOVERY_SLOW: Duration = Duration::from_secs(30);
+
+/// How the waiter's last look went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    Fine,
+    /// [`RECOVERY_TRIES`] or more failed in a row.
+    Failing,
+}
+
+/// The waiter: put the copy in `dir` back once no CS2 runs, and say what
+/// happened in [`RECOVERY_NOTES`]. `stamp`: the copy it is for, or the one
+/// that is there. `looked` runs after each look.
+///
+/// **It never gives up while Sightline is open.** Nobody else would note a
+/// CS2 that still runs, or the player's own started later, so what is put
+/// back at the next start could be the wrong version.
+fn wait_and_put_back(
+    dir: &std::path::Path,
+    stamp: Option<u64>,
+    cs2: fn() -> anyhow::Result<Vec<u32>>,
+    looked: impl Fn(Look),
+) -> WaiterEnd {
+    let note = |r| match r {
+        Recovered::Done(r) => note_recovery(Some(r)),
+        r => lock(&RECOVERY_NOTES).push(r),
     };
-    let started = match stamp.map_or_else(|| pending_stamp(dir), |s| Ok(Some(s))) {
-        Ok(Some(s)) => s,
-        Ok(None) => return,
-        Err(e) => return failed(e),
-    };
-    let mut first = true;
+    wait_loop(dir, stamp, cs2, std::thread::sleep, looked, note)
+}
+
+/// [`wait_and_put_back`] with what it looks at, how it sleeps and where its
+/// notes go.
+fn wait_loop(
+    dir: &std::path::Path,
+    mut stamp: Option<u64>,
+    cs2: impl Fn() -> anyhow::Result<Vec<u32>>,
+    sleep: impl Fn(Duration),
+    looked: impl Fn(Look),
+    note: impl Fn(Recovered),
+) -> WaiterEnd {
+    let mut told_running = false;
+    let mut told_busy = false;
+    let mut told_cant = false;
+    let mut told_failed = false;
     let mut touch_failed = false;
     let mut errors = 0;
     loop {
-        let step = wait_tick(dir, started, cs2_pids());
-        looked();
+        let step = match stamp.map_or_else(|| pending_stamp(dir), |s| Ok(Some(s))) {
+            Ok(None) => return WaiterEnd::TakenOver,
+            Ok(Some(s)) => {
+                stamp = Some(s);
+                wait_tick(dir, s, &cs2)
+            }
+            Err(e) => Err(e),
+        };
         errors = if step.is_err() { errors + 1 } else { 0 };
+        let look = if errors >= RECOVERY_TRIES {
+            Look::Failing
+        } else {
+            Look::Fine
+        };
+        let mut waits = false;
         match step {
-            Ok(Waited::Stopped) => return,
-            // Goes on: the next tick tries again.
+            Ok(Waited::Stopped) => return WaiterEnd::TakenOver,
+            Ok(Waited::Recovered(r)) => {
+                let end = if r.kept_dir.is_some() {
+                    WaiterEnd::LeftAlone
+                } else {
+                    WaiterEnd::PutBack
+                };
+                note(Recovered::Done(r));
+                return end;
+            }
+            Ok(Waited::Busy) => {
+                if !std::mem::replace(&mut told_busy, true) {
+                    info!("another Sightline looks after CS2's settings");
+                }
+            }
+            // Goes on: the next look tries again.
             Ok(Waited::TouchFailed(why)) => {
                 if !std::mem::replace(&mut touch_failed, true) {
                     warn!("could not note that CS2 still runs: {why}");
                 }
-                if first {
-                    lock(&RECOVERY_NOTES).push(Recovered::Cs2Running);
+                waits = true;
+            }
+            Ok(Waited::Touched | Waited::Waiting) => waits = true,
+            Ok(Waited::CantTell) => {
+                if !std::mem::replace(&mut told_cant, true) {
+                    warn!("can't tell whether CS2 runs; its settings wait");
                 }
             }
-            Ok(Waited::Recovered(r)) => return note_recovery(Some(r)),
-            Ok(Waited::Touched | Waited::Waiting) if first => {
-                info!("an earlier session's CS2 settings wait until CS2 closes");
-                lock(&RECOVERY_NOTES).push(Recovered::Cs2Running);
+            Err(e) if look == Look::Failing && !std::mem::replace(&mut told_failed, true) => {
+                warn!("could not put back CS2's settings from an earlier session: {e:#}");
+                note(Recovered::Failed(format!("{e:#}")));
             }
-            Ok(Waited::Touched | Waited::Waiting) => {}
-            Err(e) if errors >= RECOVERY_TRIES => return failed(e),
             Err(_) => {}
         }
-        first = false;
-        std::thread::sleep(RECOVERY_POLL);
+        if waits && !std::mem::replace(&mut told_running, true) {
+            info!("an earlier session's CS2 settings wait until CS2 closes");
+            note(Recovered::Cs2Running);
+        }
+        looked(look);
+        sleep(if look == Look::Failing {
+            RECOVERY_SLOW
+        } else {
+            RECOVERY_POLL
+        });
     }
 }
 
@@ -664,7 +1139,7 @@ pub fn settings_prompt(ctx: &bevy_egui::egui::Context, preview: &mut Preview, to
         Some(true) => {
             let (dir, files) = (q.dir.clone(), q.files.clone());
             preview.settings_worker = Some(std::thread::spawn(move || {
-                put_kept_back(&dir, &files, &default_pending_dir(), cs2_running())
+                put_kept_back(&dir, &files, &default_pending_dir(), cs2_running)
             }));
         }
     }
@@ -741,10 +1216,92 @@ fn play_at_start(
     }
 }
 
-/// What a Play of the selection would be.
-enum Selected<'a> {
+/// An item to play.
+#[derive(Clone, Copy)]
+pub(crate) enum Selected<'a> {
     Path(&'a CameraPath),
     Shot(&'a PovShot),
+}
+
+impl<'a> Selected<'a> {
+    fn name(self) -> &'a str {
+        match self {
+            Selected::Path(p) => &p.name,
+            Selected::Shot(s) => &s.name,
+        }
+    }
+
+    fn camera(&self) -> Camera {
+        match self {
+            Selected::Path(p) => Camera::of_path(p),
+            Selected::Shot(s) => Camera::of_shot(s),
+        }
+    }
+
+    /// The depth of field it asks for; `None` when off.
+    fn dof(&self, doc: &Document) -> Option<DepthOfField> {
+        let render = &doc.render;
+        dof_of(&match self {
+            Selected::Path(p) => render
+                .visuals_of(p.visuals.as_ref(), sightline_core::visuals::TakeKind::Path)
+                .into_owned(),
+            Selected::Shot(s) => render
+                .visuals_of(s.visuals.as_ref(), s.take_kind())
+                .into_owned(),
+        })
+    }
+}
+
+fn find(doc: &Document, id: Id) -> Option<Selected<'_>> {
+    match id {
+        Id::Path(id) => (doc.paths.iter().find(|p| p.id == id)).map(Selected::Path),
+        Id::Shot(id) => (doc.shots.iter().find(|s| s.id == id)).map(Selected::Shot),
+    }
+}
+
+/// An item's name, for the user.
+pub fn name_of(doc: &Document, id: Id) -> Option<&str> {
+    find(doc, id).map(Selected::name)
+}
+
+/// What CS2 shows, or may show soon. An add-on's edit has to leave all of it
+/// alone: the app sends CS2 the look as the project changes ([`live_look`]), and
+/// the camera with the next click.
+pub struct OnAir<'a> {
+    targets: Vec<&'a Target>,
+    generation: u64,
+    demo: Option<&'a DemoTimeline>,
+    options: &'a PreviewOptions,
+}
+
+impl OnAir<'_> {
+    /// The item CS2 shows that differs between two states of the project: the
+    /// item itself, or the project's look or player names as they reach it.
+    pub fn touched(&self, before: &Document, after: &Document) -> Option<Id> {
+        let changed = |t: &&&Target| !self.same(t, before, after);
+        self.targets.iter().find(changed).map(|t| t.which().id)
+    }
+
+    fn same(&self, t: &Target, before: &Document, after: &Document) -> bool {
+        let id = t.which().id;
+        let (a, b) = (find(before, id), find(after, id));
+        let item = match (a, b) {
+            (Some(Selected::Path(a)), Some(Selected::Path(b))) => a == b,
+            (Some(Selected::Shot(a)), Some(Selected::Shot(b))) => a == b,
+            (None, None) => true,
+            _ => false,
+        };
+        let look = |doc| current_look(t, doc, self.generation, self.demo, self.options);
+        item && a.and_then(|x| x.dof(before)) == b.and_then(|x| x.dof(after))
+            && look(before) == look(after)
+    }
+}
+
+/// Every item's id and camera.
+fn cameras(doc: &Document) -> Vec<(Id, Camera)> {
+    let paths = (doc.paths.iter()).map(|p| (Id::Path(p.id), Camera::of_path(p)));
+    let shots = (doc.shots.iter()).map(|s| (Id::Shot(s.id), Camera::of_shot(s)));
+    paths.chain(shots).collect()
 }
 
 fn selected<'a>(doc: &'a Document, sel: &Selection) -> Option<Selected<'a>> {
@@ -760,17 +1317,14 @@ pub fn play_blocker(
     doc: &Document,
     sel: &Selection,
     rate: sightline_core::TickRate,
-    rendering: bool,
-    capturing: bool,
+    // Who has CS2.
+    others: Option<&'static str>,
 ) -> Option<&'static str> {
     if !demo_ready {
         return Some("Open a demo first");
     }
-    if rendering {
-        return Some("A render is running");
-    }
-    if capturing {
-        return Some("Capturing a body in CS2");
+    if others.is_some() {
+        return others;
     }
     match selected(doc, sel) {
         None => Some("Select a POV shot or add a camera path"),
@@ -784,260 +1338,345 @@ pub fn play_blocker(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn requests(
+#[cfg(test)]
+impl Preview {
+    /// As with a CS2 at `stage`; none is there.
+    pub(crate) fn at_for_tests(stage: Stage) -> Self {
+        let p = Self::default();
+        *lock(&p.handle.0.stage) = stage;
+        p
+    }
+
+    /// CS2 is open and plays this item.
+    pub(crate) fn playing_for_tests(id: Id) -> Self {
+        let (kind, id) = match id {
+            Id::Path(id) => (Kind::Path, id),
+            Id::Shot(id) => (Kind::Pov, id),
+        };
+        Self {
+            target: Some(Target {
+                kind,
+                id,
+                player: 0,
+                doc: 0,
+                demo: 1,
+                at_end: None,
+            }),
+            ready: true,
+            ..Self::at_for_tests(Stage::Open)
+        }
+    }
+}
+
+/// What sending a Play goes by, beside [`Preview`].
+#[derive(SystemParam)]
+pub(crate) struct Deck<'w> {
+    cfg: Res<'w, AppConfig>,
+    status: Res<'w, DemoStatus>,
+    demo: Option<Res<'w, DemoTimeline>>,
+    doc: Res<'w, Document>,
+    project: Res<'w, ProjectState>,
+    user: Res<'w, UserSettingsFile>,
+    rec: Res<'w, crate::record::Recorder>,
+    capture: Res<'w, crate::bodies::CaptureJob>,
+    reshade: Option<Res<'w, crate::reshade_setup::ReShadeSetup>>,
+}
+
+/// The demo a Play is about.
+struct DemoFacts<'a> {
+    file: &'a Path,
+    id: usize,
+    rate: TickRate,
+    range: (Tick, Tick),
+}
+
+const CLOSING: &str = "CS2 is closing; Play again once it has.";
+const NEEDS_RESHADE: &str = "Depth of field needs ReShade: install it in the HLAE window (Help > \
+                             Install or update HLAE).";
+
+impl Deck<'_> {
+    /// Nobody else has CS2, and there is a demo it can play. The error is
+    /// for the player, as everywhere here.
+    fn demo(&self) -> Result<DemoFacts<'_>, String> {
+        let users = crate::cs2::Users {
+            render: Some(&self.rec),
+            // It is the one that asks.
+            play: None,
+            capture: Some(&self.capture),
+        };
+        if let Some(why) = users.refusal() {
+            return Err(why);
+        }
+        let (DemoStatus::Ready { path, .. }, Some(demo)) = (&*self.status, &self.demo) else {
+            return Err("Open a demo first.".into());
+        };
+        if let Some(why) = self.status.recording_refusal() {
+            return Err(why.into());
+        }
+        let Some(range) = demo.0.tick_range() else {
+            return Err("The demo has no ticks to play.".into());
+        };
+        Ok(DemoFacts {
+            file: path,
+            id: demo_id(demo),
+            rate: demo.0.tick_rate(),
+            range,
+        })
+    }
+
+    /// Still being checked counts as there: the session refuses a missing
+    /// one.
+    fn has_reshade(&self) -> bool {
+        !self
+            .reshade
+            .as_ref()
+            .is_some_and(|r| matches!(r.status(), crate::reshade_setup::Status::Missing(_)))
+    }
+
+    /// The Play of an item, a path's keys in `campath`, and its look.
+    fn build(
+        &self,
+        item: Selected,
+        demo: &DemoFacts,
+        campath: String,
+    ) -> anyhow::Result<(Play, LiveLook)> {
+        let (render, names) = (&self.doc.render, &self.doc.names);
+        let options = &self.user.settings.preview;
+        let (rate, range) = (demo.rate, demo.range);
+        Ok(match item {
+            Selected::Path(p) => (
+                play_path(p, campath, rate, demo.file, range, render, options, names)?,
+                live_path(p, render, options, names),
+            ),
+            Selected::Shot(s) => (
+                play_shot(s, rate, demo.file, range, render, options, names)?,
+                live_shot(s, render, options, names),
+            ),
+        })
+    }
+
+    /// Would a new CS2 play it? Everything that can be known beforehand.
+    fn check(&self, item: Selected) -> Result<(), String> {
+        let demo = self.demo()?;
+        if item.dof(&self.doc).is_some() && !self.has_reshade() {
+            return Err(NEEDS_RESHADE.into());
+        }
+        self.build(item, &demo, String::new())
+            .map(drop)
+            .map_err(|e| format!("Play in CS2: {e:#}"))
+    }
+
+    /// Send a Play of `item`, opening CS2 if it isn't. `change` may alter
+    /// the message just before it goes; what CS2 does at the item's end is
+    /// `at_end` instead, because its Looks carry that too. The message's
+    /// number, or why nothing was sent.
+    pub(crate) fn play(
+        &self,
+        preview: &mut Preview,
+        item: Selected,
+        at_end: Option<AtEnd>,
+        change: impl FnOnce(&mut Play),
+    ) -> Result<u64, String> {
+        let demo = self.demo()?;
+        let stage = preview.stage();
+        if stage == Stage::Closing {
+            return Err(CLOSING.into());
+        }
+        // A new session if none is open. The Play is built and checked before
+        // CS2 is started, so a Play that can't be sent never launches it.
+        let fresh = !stage.alive();
+        // Depth of field: a new CS2 loads ReShade with this Play's values; an
+        // open one shows them only if it was launched with the same.
+        let wanted = item.dof(&self.doc);
+        if fresh && wanted.is_some() && !self.has_reshade() {
+            return Err(NEEDS_RESHADE.into());
+        }
+        let handle = preview.handle.clone();
+        let dir = new_session_dir(&sessions_root());
+        let mut new_session = None;
+        let mut guard = lock(&handle.0.session);
+        let session = if fresh {
+            match Session::create(&dir) {
+                Ok(s) => new_session.insert(s),
+                Err(e) => return Err(format!("Play in CS2: {e:#}")),
+            }
+        } else {
+            // Nothing goes after Quit (see `PreviewHandle::send`); the lock is
+            // held, so the flag can't change under us.
+            match guard.as_mut() {
+                Some(s) if !handle.0.quit.load(Ordering::SeqCst) => s,
+                _ => return Err(CLOSING.into()),
+            }
+        };
+        let session_dof = if fresh { wanted } else { preview.dof };
+        let built = match item {
+            Selected::Path(p) => session.write_campath(p, demo.rate),
+            Selected::Shot(_) => Ok(String::new()),
+        }
+        .and_then(|campath| self.build(item, &demo, campath));
+        let sent = built.and_then(|(mut play, mut look)| {
+            reshade_look(&mut play.look, session_dof, wanted);
+            reshade_look(&mut look.look, session_dof, wanted);
+            play.at_end = at_end.unwrap_or(play.at_end);
+            look.at_end = at_end.unwrap_or(look.at_end);
+            let name = play.name.clone();
+            change(&mut play);
+            let n = session.send(&Message::Play(Box::new(play)))?;
+            Ok((n, look, name))
+        });
+        let (n, look, name) = match sent {
+            Ok(sent) => sent,
+            Err(e) => {
+                drop(guard);
+                if fresh {
+                    // The folder was made for this launch only, a moment ago.
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+                return Err(format!("Play in CS2: {e:#}"));
+            }
+        };
+        if let Some(s) = new_session {
+            *guard = Some(s.clone());
+            drop(guard);
+            // Message numbers start again at 1 in a new session.
+            preview.forget_play();
+            preview.pruned = 0;
+            preview.said = None;
+            preview.ready = false;
+            preview.dof = wanted;
+            preview.not_restarted = None;
+            preview.dismissed = false;
+            preview.blocked.clear();
+            preview.versions.clear();
+            handle.0.quit.store(false, Ordering::SeqCst);
+            handle.0.hlae_too_old.store(false, Ordering::SeqCst);
+            *lock(&handle.0.stage) = Stage::Starting;
+            let installs = self.cfg.0.installs.clone();
+            let opts = self.user.settings.preview.clone();
+            let thread = handle.clone();
+            let spawned = std::thread::Builder::new()
+                .name("sightline-preview".into())
+                .spawn(move || run_session(&thread, &installs, s, &opts, wanted));
+            if let Err(e) = spawned {
+                *lock(&handle.0.session) = None;
+                *lock(&handle.0.stage) = Stage::Off;
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(format!("Play in CS2: could not start its thread: {e}"));
+            }
+        } else {
+            drop(guard);
+        }
+        preview.play_n = Some(n);
+        preview.newest = n;
+        // It becomes the target once CS2 has taken it (`Preview::settle`);
+        // until then CS2 plays the one before.
+        let (kind, id, player) = match item {
+            Selected::Path(p) => (Kind::Path, p.id, 0),
+            Selected::Shot(s) => (shot_kind(s), s.id, s.player),
+        };
+        preview.unsettled.push(Next {
+            n,
+            play: Some(Sent {
+                target: Target {
+                    kind,
+                    id,
+                    player,
+                    doc: self.project.generation,
+                    demo: demo.id,
+                    at_end,
+                },
+                look,
+                camera: item.camera(),
+                name,
+            }),
+            gone: None,
+        });
+        Ok(n)
+    }
+}
+
+/// What plays stays until CS2 has taken the Stop ([`Preview::settle`]).
+fn send_stop(preview: &mut Preview) -> Result<(), String> {
+    match preview.handle.send(&Message::Stop) {
+        Some(Ok(n)) => {
+            preview.play_n = Some(n);
+            preview.newest = n;
+            preview.unsettled.push(Next {
+                n,
+                play: None,
+                gone: None,
+            });
+            Ok(())
+        }
+        Some(Err(e)) => Err(format!("Play in CS2: couldn't send Stop: {e:#}")),
+        None => Ok(()),
+    }
+}
+
+/// Do what was clicked.
+pub(crate) fn requests(
     mut preview: ResMut<Preview>,
-    cfg: Res<AppConfig>,
-    status: Res<DemoStatus>,
-    demo: Option<Res<DemoTimeline>>,
-    doc: Res<Document>,
+    deck: Deck,
     sel: Res<Selection>,
-    project: Res<ProjectState>,
-    user: Res<UserSettingsFile>,
-    rec: Res<crate::record::Recorder>,
-    capture: Res<crate::bodies::CaptureJob>,
     mut toasts: ResMut<Toasts>,
-    reshade: Option<Res<crate::reshade_setup::ReShadeSetup>>,
 ) {
-    // Still being checked counts as ready: the session refuses a missing one.
-    let reshade_ready =
-        !reshade.is_some_and(|r| matches!(r.status(), crate::reshade_setup::Status::Missing(_)));
     let Some(want) = preview.want.take() else {
         return;
     };
-    let handle = preview.handle.clone();
-    match want {
-        Want::Relaunch => {
-            preview.handle.close();
-            preview.replay = true;
-            return;
+    let preview = &mut *preview;
+    let item =
+        |which: Which| match which.gone(&deck.doc, deck.project.generation, deck.demo.as_deref()) {
+            Some(why) => Err(went(why).to_owned()),
+            None => find(&deck.doc, which.id).ok_or_else(|| went(Gone::Deleted).to_owned()),
+        };
+    let done = match want {
+        Want::Restart(which) => {
+            // Nothing is closed for an item the new CS2 couldn't play.
+            item(which).and_then(|i| deck.check(i)).map(|()| {
+                preview.handle.close();
+                preview.replay = Some(Replay { which, gone: None });
+                preview.restarting = true;
+            })
         }
         Want::Close => {
             preview.handle.close();
-            preview.target = None;
-            preview.unsettled.clear();
-            preview.gone = false;
-            return;
+            preview.forget_play();
+            preview.replay = None;
+            preview.restarting = false;
+            Ok(())
         }
-        // What plays stays until CS2 has taken the Stop (`Preview::settle`).
-        Want::Stop => {
-            match handle.send(&Message::Stop) {
-                Some(Ok(n)) => {
-                    preview.play_n = Some((n, String::new()));
-                    preview.newest = n;
-                    preview.unsettled.push(Next {
-                        n,
-                        play: None,
-                        gone: false,
-                    });
-                }
-                Some(Err(e)) => {
-                    toasts.push(format!("Play in CS2: couldn't send Stop: {e:#}"), true)
-                }
-                None => {}
-            }
-            return;
-        }
-        Want::PlaySelected => {}
-    }
-    let refuse = |toasts: &mut Toasts, why: String| toasts.push(why, true);
-    if rec.busy() {
-        return refuse(
-            &mut toasts,
-            "A render is running; Play in CS2 after it.".into(),
-        );
-    }
-    if capture.running() {
-        return refuse(
-            &mut toasts,
-            "A body capture is running in CS2; Play in CS2 after it.".into(),
-        );
-    }
-    if recovering() {
-        return refuse(
-            &mut toasts,
-            "Sightline is putting back CS2's settings from an earlier session; \
-             try again in a moment."
-                .into(),
-        );
-    }
-    let (
-        DemoStatus::Ready {
-            path: demo_file, ..
-        },
-        Some(demo),
-    ) = (&*status, demo)
-    else {
-        return refuse(&mut toasts, "Open a demo first.".into());
-    };
-    if let Some(why) = status.recording_refusal() {
-        return refuse(&mut toasts, why.into());
-    }
-    let rate = demo.0.tick_rate();
-    let Some(range) = demo.0.tick_range() else {
-        return refuse(&mut toasts, "The demo has no ticks to play.".into());
-    };
-    let options = user.settings.preview.clone();
-    let stage = preview.stage();
-    if stage == Stage::Closing {
-        return refuse(
-            &mut toasts,
-            "CS2 is closing; Play again once it has.".into(),
-        );
-    }
-    let Some(target) = selected(&doc, &sel) else {
-        return refuse(
-            &mut toasts,
-            "Select a POV shot or add a camera path.".into(),
-        );
-    };
-    // A new session if none is open. The Play is built and checked before
-    // CS2 is started, so a Play that can't be sent never launches it.
-    let fresh = !stage.alive();
-    let dir = new_session_dir(&sessions_root());
-    let mut new_session = None;
-    let mut guard = lock(&handle.0.session);
-    let session = if fresh {
-        match Session::create(&dir) {
-            Ok(s) => new_session.insert(s),
-            Err(e) => return refuse(&mut toasts, format!("Play in CS2: {e:#}")),
-        }
-    } else {
-        // Nothing goes after Quit (see `PreviewHandle::send`); the lock is
-        // held, so the flag can't change under us.
-        if handle.0.quit.load(Ordering::SeqCst) {
-            return refuse(
-                &mut toasts,
-                "CS2 is closing; Play again once it has.".into(),
-            );
-        }
-        match guard.as_mut() {
-            Some(s) => s,
-            None => return,
-        }
-    };
-    let render = &doc.render;
-    // Depth of field: a new CS2 loads ReShade with this Play's values; an
-    // open one shows them only if it was launched with the same.
-    let wanted = match target {
-        Selected::Path(p) => dof_of(render.visuals_of(p.visuals.as_ref())),
-        Selected::Shot(s) => dof_of(render.visuals_of(s.visuals.as_ref())),
-    };
-    if fresh && wanted.is_some() && !reshade_ready {
-        drop(guard);
-        // The folder was made for this launch only, a moment ago.
-        drop(new_session);
-        let _ = std::fs::remove_dir_all(&dir);
-        return refuse(
-            &mut toasts,
-            "Depth of field needs ReShade: install it in the HLAE window (Help > Install or \
-             update HLAE)."
-                .into(),
-        );
-    }
-    let session_dof = if fresh { wanted } else { preview.dof };
-    let built = match target {
-        Selected::Path(p) => session.write_campath(p, rate).and_then(|campath| {
-            play_path(
-                p, campath, rate, demo_file, range, render, &options, &doc.names,
-            )
-            .map(|play| {
-                (
-                    play,
-                    (Kind::Path, p.id, 0),
-                    live_path(p, render, &options, &doc.names),
-                )
-            })
-        }),
-        Selected::Shot(s) => play_shot(s, rate, demo_file, range, render, &options, &doc.names)
-            .map(|play| {
-                (
-                    play,
-                    (shot_kind(s), s.id, s.player),
-                    live_shot(s, render, &options, &doc.names),
-                )
-            }),
-    };
-    let (mut play, (kind, id, player), mut live) = match built {
-        Ok(b) => b,
-        Err(e) => {
-            drop(guard);
-            if fresh {
-                let _ = std::fs::remove_dir_all(&dir);
-            }
-            return refuse(&mut toasts, format!("Play in CS2: {e:#}"));
-        }
-    };
-    reshade_look(&mut play.look, session_dof, wanted);
-    reshade_look(&mut live.look, session_dof, wanted);
-    if !fresh && wanted.is_some() && wanted != session_dof {
-        toasts.push(
-            "This CS2 can't change depth of field: Relaunch to see it.",
-            false,
-        );
-    }
-    let name = play.name.clone();
-    let sent = session.send(&Message::Play(Box::new(play)));
-    if let Some(s) = new_session {
-        if sent.is_err() {
-            drop(guard);
-            let _ = std::fs::remove_dir_all(&dir);
-        } else {
-            *guard = Some(s.clone());
-            drop(guard);
-            preview.pruned = 0;
-            preview.in_force = None;
-            preview.failed_said = false;
-            // Message numbers start again at 1 in a new session.
-            preview.said = None;
-            preview.target = None;
-            preview.sent = None;
-            preview.pending_look = None;
-            preview.gone = false;
-            preview.unsettled.clear();
-            preview.dof = wanted;
-            preview.relaunch = false;
-            let shared = &preview.handle.0;
-            shared.quit.store(false, Ordering::SeqCst);
-            shared.hlae_too_old.store(false, Ordering::SeqCst);
-            *lock(&shared.stage) = Stage::Starting;
-            let handle = preview.handle.clone();
-            let installs = cfg.0.installs.clone();
-            let opts = options.clone();
-            let spawned = std::thread::Builder::new()
-                .name("sightline-preview".into())
-                .spawn(move || run_session(&handle, &installs, s, &opts, wanted));
-            if let Err(e) = spawned {
-                *lock(&preview.handle.0.session) = None;
-                *lock(&preview.handle.0.stage) =
-                    Stage::Failed(format!("could not start the preview thread: {e}"));
-                let _ = std::fs::remove_dir_all(&dir);
-                return;
-            }
-        }
-    } else {
-        drop(guard);
-    }
-    match sent {
-        Ok(n) => {
-            preview.play_n = Some((n, name));
-            preview.newest = n;
-            // It becomes the target once CS2 has taken it (`Preview::settle`);
-            // until then CS2 plays the one before.
-            let target = Target {
-                kind,
-                id,
-                player,
-                doc: project.generation,
-                demo: demo_id(&demo),
+        Want::Stop => send_stop(preview),
+        // `list::clicks` has taken them.
+        Want::PlayList(..) | Want::List(_) => Ok(()),
+        Want::PlaySelected | Want::PlayShown(_) => {
+            let item = match want {
+                Want::PlayShown(which) => item(which),
+                _ => selected(&deck.doc, &sel)
+                    .ok_or_else(|| "Select a POV shot or add a camera path.".into()),
             };
-            preview.unsettled.push(Next {
-                n,
-                play: Some((target, live)),
-                gone: false,
-            });
+            // Why there is no demo or CS2 isn't free comes first.
+            deck.demo()
+                .and(item)
+                .and_then(|i| deck.play(preview, i, None, |_| ()))
+                .map(drop)
         }
-        Err(e) => refuse(&mut toasts, format!("Play in CS2: {e:#}")),
+    };
+    let Err(why) = done else {
+        // A list's own clicks don't get here (`list::clicks`): something else
+        // plays now, or CS2 closes.
+        if let Some(text) = preview.list.take().and_then(|mut l| l.leave()) {
+            toasts.push(text, true);
+        }
+        return;
+    };
+    if preview.restarting && preview.replay.is_none() && !preview.alive() {
+        preview.restart_failed(&why);
+    } else if matches!(want, Want::Restart(_)) {
+        // CS2 stays open and goes on with what it plays, a list too.
+        let why = why.strip_prefix("Play in CS2: ").unwrap_or(&why);
+        toasts.push(format!("Couldn't restart CS2: {why}"), true);
+    } else {
+        toasts.push(why, true);
     }
 }
 
@@ -1059,58 +1698,41 @@ fn reshade_look(
     }
 }
 
-/// The depth of field the playing target asks for now (`None` when off or
-/// gone).
-fn target_dof(target: &Target, doc: &Document) -> Option<DepthOfField> {
-    let render = &doc.render;
-    match target.kind {
-        Kind::Path => doc
-            .paths
-            .iter()
-            .find(|p| p.id == target.id)
-            .and_then(|p| dof_of(render.visuals_of(p.visuals.as_ref()))),
-        _ => doc
-            .shots
-            .iter()
-            .find(|s| s.id == target.id)
-            .and_then(|s| dof_of(render.visuals_of(s.visuals.as_ref()))),
-    }
-}
-
-/// The look the playing target has now, if it is still in the same
-/// document and demo and is still the same kind of item (and player).
+/// The look the playing target has now, or why CS2 can't follow it any more:
+/// it isn't in the same document and demo, or is another kind of item now
+/// (or another player's).
 fn current_look(
     target: &Target,
     doc: &Document,
     generation: u64,
     demo: Option<&DemoTimeline>,
     options: &PreviewOptions,
-) -> Option<LiveLook> {
-    if target.id == 0 || target.doc != generation || demo.map(demo_id) != Some(target.demo) {
-        return None;
+) -> Result<LiveLook, Gone> {
+    let which = target.which();
+    if let Some(why) = which.gone(doc, generation, demo) {
+        return Err(why);
     }
     let render = &doc.render;
-    if target.kind == Kind::Path {
-        let p = doc.paths.iter().find(|p| p.id == target.id)?;
-        Some(live_path(p, render, options, &doc.names))
-    } else {
-        let s = doc.shots.iter().find(|s| s.id == target.id)?;
-        if shot_kind(s) != target.kind || s.player != target.player {
-            return None;
+    let mut look = match find(doc, which.id).filter(|_| target.id != 0) {
+        Some(Selected::Path(p)) => live_path(p, render, options, &doc.names),
+        Some(Selected::Shot(s)) if shot_kind(s) == target.kind && s.player == target.player => {
+            live_shot(s, render, options, &doc.names)
         }
-        Some(live_shot(s, render, options, &doc.names))
-    }
+        Some(Selected::Shot(_)) => return Err(Gone::Retyped),
+        None => return Err(Gone::Deleted),
+    };
+    look.at_end = target.at_end.unwrap_or(look.at_end);
+    Ok(look)
 }
 
-/// The look to keep in step with: `now`, until the first time it is `None`
+/// The look to keep in step with: `now`, until the first time there is none
 /// (the target went). From then on `None`, even if an item with its id
 /// comes back, until the next Play or Stop clears `gone`.
-fn latched(gone: &mut bool, now: Option<LiveLook>) -> Option<LiveLook> {
-    if *gone {
-        return None;
+fn latched(gone: &mut Option<Gone>, now: Result<LiveLook, Gone>) -> Option<LiveLook> {
+    if gone.is_none() {
+        *gone = now.as_ref().err().copied();
     }
-    *gone = now.is_none();
-    now
+    now.ok().filter(|_| gone.is_none())
 }
 
 /// What to do with the look now: send it, wait, or nothing.
@@ -1145,34 +1767,30 @@ fn live_look(
     // start), and send no look until they are settled.
     let options = &user.settings.preview;
     let preview = &mut *preview;
+    let now = |t: &Target| current_look(t, &doc, project.generation, demo.as_deref(), options);
     for x in &mut preview.unsettled {
-        if let Some((t, _)) = &x.play
-            && !x.gone
-        {
-            x.gone = current_look(t, &doc, project.generation, demo.as_deref(), options).is_none();
+        if let Some(p) = &x.play {
+            latched(&mut x.gone, now(&p.target));
         }
     }
+    if let Some(r) = &mut preview.replay
+        && r.gone.is_none()
+    {
+        r.gone = r.which.gone(&doc, project.generation, demo.as_deref());
+    }
     let Some(target) = preview.target.clone() else {
-        preview.relaunch = false;
+        preview.restart = false;
         return;
     };
-    let wanted = target_dof(&target, &doc);
-    preview.relaunch = wanted.is_some() && wanted != preview.dof;
+    let wanted = find(&doc, target.which().id).and_then(|i| i.dof(&doc));
+    preview.restart = wanted.is_some() && wanted != preview.dof;
     let session_dof = preview.dof;
-    let found = current_look(
-        &target,
-        &doc,
-        project.generation,
-        demo.as_deref(),
-        &user.settings.preview,
-    )
-    .map(|mut l| {
+    let found = now(&target).map(|mut l| {
         reshade_look(&mut l.look, session_dof, wanted);
         l
     });
     let Some(now) = latched(&mut preview.gone, found) else {
-        // Still playing in CS2 (Stop stays available); the status says to
-        // Play again.
+        // Still playing in CS2 (Stop stays available); the bar says so.
         preview.pending_look = None;
         return;
     };
@@ -1201,9 +1819,21 @@ fn live_look(
         }
         LookStep::Send => {}
     }
+    // The script loads only the newest message, so one more now could make
+    // it skip one it hasn't seen (another Look, or a message to a list).
+    let seen = lock(&preview.handle.0.session)
+        .as_ref()
+        .is_some_and(|s| !s.acks(preview.newest).is_empty());
+    if !seen {
+        // Looked at again after another debounce, not every frame.
+        preview.pending_look = Some((now, Instant::now()));
+        return;
+    }
     match preview.handle.send(&Message::Look(Box::new(now.clone()))) {
         Some(Ok(n)) => {
             preview.sent = Some(now);
+            preview.look_n = Some(n);
+            preview.look_failed = false;
             preview.pending_look = None;
             preview.newest = n;
         }
@@ -1218,7 +1848,7 @@ enum AfterClose {
     Nothing,
     /// CS2 has closed: ask to exit again, through the usual checks.
     Exit,
-    /// CS2 never opened: stay open (the failure is toasted).
+    /// CS2 never opened: stay open (the bar says why).
     Cancel,
 }
 
@@ -1230,9 +1860,9 @@ fn after_close(stage: &Stage, exit_after: bool) -> AfterClose {
     }
 }
 
-/// The status line, toasts for problems, the guard's outcome, and exiting
-/// once CS2 has closed.
-fn status(
+/// CS2's answers, a toast for a message it couldn't load, the guard's
+/// outcome, and exiting or playing again once CS2 has closed.
+pub(crate) fn status(
     mut preview: ResMut<Preview>,
     mut toasts: ResMut<Toasts>,
     mut commands: MessageWriter<AppCommand>,
@@ -1244,7 +1874,8 @@ fn status(
         return;
     }
     preview.last_poll = Some(Instant::now());
-    // From any launch: a render, Play in CS2, Test look or a body capture.
+    // From any launch: a render, Play in CS2, Test look, a body
+    // capture or a recording for an add-on.
     for n in sightline_hlae::console_port::take_notices() {
         if n.warn {
             warn!("{}", n.text);
@@ -1259,7 +1890,11 @@ fn status(
             Recovered::Done(r) => r,
             Recovered::Failed(e) => {
                 toasts.push(
-                    format!("Couldn't put back CS2's settings from an earlier session: {e}"),
+                    format!(
+                        "CS2's settings from before aren't back yet: {}. Sightline keeps trying \
+                         while it is open, and at its next start.",
+                        crate::log_file::redact_accounts(&e)
+                    ),
                     true,
                 );
                 Recovery::default()
@@ -1287,30 +1922,24 @@ fn status(
             });
         }
     }
-    if let Some(r) = lock(&preview.handle.0.restored).take() {
-        match r {
-            Ok(files) if !files.is_empty() => {
-                info!(
-                    "put back {} CS2 settings file(s) after the preview",
-                    files.len()
-                )
-            }
-            Ok(_) => {}
-            Err(e) => toasts.push(format!("Couldn't put CS2's settings back: {e}"), true),
-        }
-    }
     let stage = preview.stage();
     if !stage.alive() {
-        preview.target = None;
-        preview.unsettled.clear();
-        preview.in_force = None;
-        preview.pending_look = None;
-        preview.gone = false;
-        preview.relaunch = false;
-        // Relaunch: CS2 has closed and its settings are back.
+        preview.forget_play();
+        preview.ready = false;
+        preview.blocked.clear();
+        // Restart: CS2 has closed and its settings are back.
         // Not while Sightline is closing: that would start CS2 again.
-        if std::mem::take(&mut preview.replay) && stage == Stage::Off && !preview.exit_after {
-            preview.want = Some(Want::PlaySelected);
+        if let Some(r) = preview.replay.take()
+            && stage == Stage::Off
+            && !preview.exit_after
+        {
+            match r.gone {
+                None => preview.want = Some(Want::PlayShown(r.which)),
+                Some(why) => preview.not_restarted = Some(went(why).to_owned()),
+            }
+        }
+        if preview.want.is_none() {
+            preview.restarting = false;
         }
     }
     match after_close(&stage, preview.exit_after) {
@@ -1328,15 +1957,14 @@ fn status(
             );
         }
     }
-    let ready = lock(&preview.handle.0.session)
-        .as_ref()
-        .is_some_and(Session::ready);
-    let play_n = preview.play_n.as_ref().map(|(n, _)| *n);
+    let play_n = preview.play_n;
     let handle = preview.handle.clone();
     let session = lock(&handle.0.session);
+    preview.ready = session.as_ref().is_some_and(Session::ready);
     let acks_of = |n| session.as_ref().map_or_else(Vec::new, |s| s.acks(n));
-    let acks = play_n.map_or_else(Vec::new, acks_of);
+    let failed = play_n.filter(|n| acks_of(*n).contains(&Ack::LoadFailed));
     preview.settle(acks_of);
+    preview.note_versions(acks_of);
     // Once the newest message has an answer CS2 has listed every earlier
     // one: their files can go, but those of the Play CS2 runs and of the
     // last Play or Stop sent ([`kept`]).
@@ -1345,82 +1973,109 @@ fn status(
         && preview.pruned < newest
         && !s.acks(newest).is_empty()
     {
-        s.prune(newest, &kept(preview.in_force, &preview.unsettled, play_n));
+        let mut keep = kept(preview.in_force, &preview.unsettled, play_n);
+        // The list still looks for its answer.
+        keep.extend(preview.list.as_ref().and_then(list::Listing::waiting_hold));
+        s.prune(newest, &keep);
         preview.pruned = newest;
     }
     drop(session);
-    let name = preview
-        .play_n
-        .as_ref()
-        .map(|(_, n)| n.clone())
-        .unwrap_or_default();
-    preview.line = if preview.gone && preview.unsettled.is_empty() && stage == Stage::Open {
-        "Play again to preview this shot".to_owned()
-    } else if preview.relaunch && stage == Stage::Open {
-        "Depth of field changed: Relaunch CS2 to see it".to_owned()
-    } else {
-        status_line(&stage, ready, &acks, &name)
-    };
-    if let (Some((n, _)), Some(bad)) = (
-        preview.play_n.clone(),
-        acks.iter().copied().filter(|a| a.is_problem()).max(),
-    ) && preview.said != Some((n, bad))
+    // The one problem the bar has no place for: what played before goes on.
+    if failed.is_some() && failed != preview.said {
+        preview.said = failed;
+        toasts.push(
+            format!("Play in CS2: {}", problem_text(Ack::LoadFailed)),
+            true,
+        );
+    }
+}
+
+/// Why Restart CS2 had nothing to play.
+fn went(why: Gone) -> &'static str {
+    match why {
+        Gone::Reopened => "another project or demo was opened.",
+        Gone::Deleted | Gone::Retyped => "the item was deleted.",
+    }
+}
+
+/// Work out what the bar, the marks and the add-on channel show
+/// ([`Preview::view`]).
+pub(crate) fn view(
+    mut preview: ResMut<Preview>,
+    doc: Res<Document>,
+    project: Res<ProjectState>,
+    demo: Option<Res<DemoTimeline>>,
+    time: Res<Time<Real>>,
+    window: Query<&Window, With<PrimaryWindow>>,
+) {
+    let p = &mut *preview;
+    let stage = p.stage();
+    let up = matches!(stage, Stage::Starting | Stage::Open);
+    // While the old CS2 closes for the restart, `replay` is still there.
+    let new_closes = stage == Stage::Closing && p.replay.is_none();
+    if matches!(stage, Stage::Failed(_)) || (stage == Stage::Open && p.ready) || new_closes {
+        p.restarting = false;
+    }
+    let items = if up { cameras(&doc) } else { Vec::new() };
+    if up && let Some(demo) = &demo {
+        p.versions
+            .follow((project.generation, demo_id(demo)), &items);
+    }
+    p.end_old_refusals(project.generation);
+    if let Some(add_on) = p.view.note.as_ref().and_then(Note::refused)
+        && let Some(b) = p.blocked.iter_mut().find(|b| b.add_on == add_on)
+        && window.single().is_ok_and(|w| w.focused)
     {
-        preview.said = Some((n, bad));
-        toasts.push(format!("Play in CS2: {}", problem_text(bad)), true);
+        b.seen += time.delta();
     }
-    match &stage {
-        Stage::Failed(why) if !preview.failed_said => {
-            preview.failed_said = true;
-            toasts.push(format!("Play in CS2: {why}"), true);
-        }
-        Stage::Starting => preview.failed_said = false,
-        _ => {}
+    for b in &mut p.blocked {
+        b.quiet += time.delta();
     }
-}
-
-fn problem_text(a: Ack) -> &'static str {
-    match a {
-        Ack::LoadFailed => "CS2 couldn't read the message.",
-        Ack::NoPlayer => "that player isn't in the demo here.",
-        Ack::PlayerSlow => "the spectator hasn't reached the player yet.",
-        Ack::CampathFailed => "HLAE couldn't load the camera path.",
-        Ack::DemoTimeout => "the demo didn't load within 2 minutes.",
-        Ack::SeekTimeout => "the demo didn't reach the shot.",
-        Ack::DemoGone => "the demo stopped playing.",
-        Ack::BodyLost => "the body was lost in CS2; the camera holds its last view.",
-        _ => "something went wrong.",
-    }
-}
-
-/// One line for the toolbar's tooltip and the status chip.
-pub fn status_line(stage: &Stage, ready: bool, acks: &[Ack], name: &str) -> String {
-    match stage {
-        Stage::Off => return String::new(),
-        Stage::Failed(why) => return format!("Couldn't open CS2: {why}"),
-        Stage::Closing => return "Closing CS2…".into(),
-        Stage::Starting => return "Starting CS2…".into(),
-        Stage::Open if !ready => return "CS2 is starting…".into(),
-        Stage::Open => {}
-    }
-    let has = |a| acks.contains(&a);
-    if let Some(bad) = acks.iter().copied().filter(|a| a.is_problem()).max() {
-        return format!("{name}: {}", problem_text(bad));
-    }
-    if has(Ack::Stopped) {
-        "Stopped".into()
-    } else if has(Ack::Ended) {
-        format!("{name}: ended")
-    } else if has(Ack::Playing) || has(Ack::Looped) {
-        format!("Playing {name}")
-    } else if has(Ack::Seeking) {
-        format!("Going to {name}…")
-    } else if has(Ack::LoadingDemo) {
-        "Loading the demo in CS2…".into()
-    } else if acks.is_empty() && name.is_empty() {
-        "CS2 is open".into()
+    let view = cs2_view(&p.facts(&stage, &doc, &items));
+    if view.cross() == p.view.cross() {
+        p.cross_for += time.delta();
     } else {
-        format!("Sending {name}…")
+        p.cross_for = Duration::ZERO;
+    }
+    p.view = view;
+}
+
+impl Preview {
+    fn facts<'a>(
+        &'a self,
+        stage: &'a Stage,
+        doc: &'a Document,
+        items: &'a [(Id, Camera)],
+    ) -> Facts<'a> {
+        let shown = (self.target.as_ref().zip(self.has.as_ref())).map(|(t, (name, has))| {
+            let id = t.which().id;
+            // Renamed since: as the shot list has it now.
+            let now = find(doc, id).filter(|_| self.gone.is_none());
+            Shown {
+                id,
+                name: now.map_or(name, Selected::name),
+                acks: &self.acks,
+                has,
+                gone: self.gone,
+                look_failed: self.look_failed,
+                restart: self.restart,
+            }
+        });
+        Facts {
+            stage,
+            ready: self.ready,
+            restarting: self.restarting,
+            not_restarted: self.not_restarted.as_deref(),
+            dismissed: self.dismissed,
+            next: (self.unsettled.last())
+                .and_then(|x| x.play.as_ref())
+                .map(|p| p.name.as_str()),
+            shown,
+            list: self.list.as_ref().map(|l| &l.line),
+            items,
+            versions: &self.versions,
+            blocked: self.blocked(),
+        }
     }
 }
 
@@ -1475,6 +2130,7 @@ fn run_session(
         info!("Play in CS2: removed {stale} old session folder(s)");
     }
     if let Err(e) = launch_with(&installs, &cmd, reshade.as_ref(), &pending) {
+        drop(guard);
         put_back_when_closed();
         return fail(format!("{e:#}"));
     }
@@ -1543,19 +2199,16 @@ fn run_session(
     *lock(&shared.stage) = Stage::Closing;
     // CS2 writes its settings files as it quits; it is gone now. Every file
     // goes back: nothing a preview changed should stay.
-    let restored = guard.restore(true);
-    match &restored {
-        Ok(files) => {
-            for p in files {
-                info!("put back {}", p.display());
-            }
-            if let Err(e) = clear_pending(&pending) {
-                warn!("could not remove {}: {e:#}", pending.display());
-            }
-        }
-        Err(e) => warn!("could not put CS2's settings back: {e:#}"),
+    // Before `Off`: the next launch, here or in another Sightline, may come.
+    // A failure is the waiter's from here on, notice included.
+    if let Ok(files) = settings_back(guard, true)
+        && !files.is_empty()
+    {
+        info!(
+            "put back {} CS2 settings file(s) after the preview",
+            files.len()
+        );
     }
-    *lock(&shared.restored) = Some(restored.map_err(|e| format!("{e:#}")));
     *lock(&shared.session) = None;
     // Before `Off`, so a new Play can't race the removal.
     if let Err(e) = std::fs::remove_dir_all(&dir) {
@@ -1581,61 +2234,18 @@ fn reshade_session(
     }
 }
 
-/// The toolbar's Play in CS2 button, with Stop and Close CS2 beside it while
-/// CS2 is open.
+/// The toolbar's Play in CS2 button.
 pub fn toolbar_buttons(ui: &mut bevy_egui::egui::Ui, preview: &mut Preview, blocker: Option<&str>) {
-    use crate::theme;
     use bevy_egui::egui;
     let button =
-        |text: &str| egui::Button::new(text).min_size(egui::vec2(0.0, theme::BUTTON_HEIGHT));
-    let stage = preview.stage();
-    if stage.alive() {
-        if ui
-            .add_enabled(stage == Stage::Open, button("Close CS2"))
-            .on_hover_text("Close the preview CS2; its settings are put back")
-            .clicked()
-        {
-            preview.want = Some(Want::Close);
-        }
-        if ui
-            .add_enabled(preview.playing(), button("Stop"))
-            .on_hover_text("Pause the demo in CS2 and undo the look")
-            .clicked()
-        {
-            preview.want = Some(Want::Stop);
-        }
-        if preview.relaunch
-            && stage == Stage::Open
-            && ui
-                .add(button("Relaunch"))
-                .on_hover_text(
-                    "Depth of field is set when CS2 starts: close this CS2 (its settings are \
-                     put back) and play the selection in a new one",
-                )
-                .clicked()
-        {
-            preview.want = Some(Want::Relaunch);
-        }
-    }
-    let label = if preview.playing() {
-        "Play again in CS2"
-    } else {
-        "Play in CS2"
-    };
-    let tip = if preview.line.is_empty() {
-        "Show the selected POV shot, or the active path, in CS2 with its look. \
-         CS2 stays open: Play again at any time."
-            .to_string()
-    } else {
-        preview.line.clone()
-    };
-    if matches!(stage, Stage::Failed(_)) && preview.handle.0.hlae_too_old.load(Ordering::SeqCst) {
-        crate::hlae_setup::update_button(ui);
-    }
-    let enabled = blocker.is_none() && stage != Stage::Closing;
+        egui::Button::new("Play in CS2").min_size(egui::vec2(0.0, crate::theme::BUTTON_HEIGHT));
+    let enabled = blocker.is_none() && preview.stage() != Stage::Closing;
     if ui
-        .add_enabled(enabled, button(label))
-        .on_hover_text(tip)
+        .add_enabled(enabled, button)
+        .on_hover_text(
+            "Show the selected POV shot, or the active path, in CS2 with its look. \
+             CS2 stays open: Play again at any time.",
+        )
         .on_disabled_hover_text(blocker.unwrap_or("CS2 is closing"))
         .clicked()
     {
@@ -1731,6 +2341,26 @@ pub fn settings_page(ui: &mut bevy_egui::egui::Ui, o: &mut PreviewOptions) -> bo
 #[cfg(test)]
 mod tests {
     #[test]
+    fn replaying_covers_every_step_of_a_relaunch() {
+        let mut p = Preview::default();
+        assert!(!p.replaying());
+        let which = target(1).which();
+        p.want = Some(Want::Restart(which)); // the click
+        assert!(p.replaying());
+        let replay = Replay { which, gone: None };
+        (p.want, p.replay) = (None, Some(replay)); // CS2 is closing
+        assert!(p.replaying());
+        (p.want, p.replay) = (Some(Want::PlayShown(which)), None); // it has closed
+        assert!(p.replaying());
+        p.want = Some(Want::PlaySelected);
+        assert!(p.replaying());
+        for want in [Want::Stop, Want::Close] {
+            p.want = Some(want);
+            assert!(!p.replaying());
+        }
+    }
+
+    #[test]
     fn reshade_is_switched_only_in_a_cs2_that_has_it() {
         use super::{DepthOfField, dof_of, reshade_look};
         use sightline_core::visuals::VisualSettings;
@@ -1778,46 +2408,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_status_line_follows_the_answers() {
-        assert_eq!(status_line(&Stage::Off, false, &[], ""), "");
-        assert_eq!(
-            status_line(&Stage::Starting, false, &[], "A"),
-            "Starting CS2…"
-        );
-        assert_eq!(
-            status_line(&Stage::Open, false, &[], "A"),
-            "CS2 is starting…"
-        );
-        assert_eq!(status_line(&Stage::Open, true, &[], ""), "CS2 is open");
-        assert_eq!(
-            status_line(&Stage::Open, true, &[Ack::Received], "A"),
-            "Sending A…"
-        );
-        assert_eq!(
-            status_line(&Stage::Open, true, &[Ack::Received, Ack::LoadingDemo], "A"),
-            "Loading the demo in CS2…"
-        );
-        assert_eq!(
-            status_line(
-                &Stage::Open,
-                true,
-                &[Ack::Received, Ack::Seeking, Ack::Playing],
-                "A"
-            ),
-            "Playing A"
-        );
-        assert_eq!(
-            status_line(&Stage::Open, true, &[Ack::Playing, Ack::Ended], "A"),
-            "A: ended"
-        );
-        assert_eq!(
-            status_line(&Stage::Open, true, &[Ack::Playing, Ack::NoPlayer], "A"),
-            "A: that player isn't in the demo here."
-        );
-        assert_eq!(status_line(&Stage::Closing, true, &[], "A"), "Closing CS2…");
-    }
-
-    #[test]
     fn an_exit_waits_for_cs2_and_is_dropped_if_it_never_opened() {
         assert_eq!(after_close(&Stage::Open, true), AfterClose::Nothing);
         assert_eq!(after_close(&Stage::Closing, true), AfterClose::Nothing);
@@ -1858,25 +2448,41 @@ mod tests {
             player: 76_561_198_000_000_001,
             doc: 3,
             demo: demo_id(&tl),
+            at_end: None,
         };
-        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_some());
+        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_ok());
         // Reordered or renamed: still found.
         doc.shots[0].name = "renamed".into();
         doc.shots.insert(0, new(8));
-        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_some());
+        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_ok());
         // Another project, another demo, or deleted: gone.
-        assert!(current_look(&t, &doc, 4, Some(&tl), &o).is_none());
-        assert!(current_look(&t, &doc, 3, Some(&other), &o).is_none());
+        assert_eq!(
+            current_look(&t, &doc, 4, Some(&tl), &o).err(),
+            Some(Gone::Reopened)
+        );
+        assert_eq!(
+            current_look(&t, &doc, 3, Some(&other), &o).err(),
+            Some(Gone::Reopened)
+        );
         // Made a follow shot, or another player's: not what CS2 shows.
         doc.shots[1].follow = Some(sightline_core::FollowCamera::default());
-        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_none());
+        assert_eq!(
+            current_look(&t, &doc, 3, Some(&tl), &o).err(),
+            Some(Gone::Retyped)
+        );
         doc.shots[1].follow = None;
         doc.shots[1].player += 1;
-        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_none());
+        assert_eq!(
+            current_look(&t, &doc, 3, Some(&tl), &o).err(),
+            Some(Gone::Retyped)
+        );
         doc.shots[1].player -= 1;
-        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_some());
+        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_ok());
         doc.shots.retain(|s| s.id != 7);
-        assert!(current_look(&t, &doc, 3, Some(&tl), &o).is_none());
+        assert_eq!(
+            current_look(&t, &doc, 3, Some(&tl), &o).err(),
+            Some(Gone::Deleted)
+        );
     }
 
     fn target(id: u32) -> Target {
@@ -1886,6 +2492,7 @@ mod tests {
             player: 0,
             doc: 0,
             demo: 1,
+            at_end: None,
         }
     }
 
@@ -1898,8 +2505,13 @@ mod tests {
         );
         Next {
             n,
-            play: Some((target(n as u32), look)),
-            gone: false,
+            play: Some(Sent {
+                target: target(n as u32),
+                look,
+                camera: Camera::of_path(&CameraPath::new("p")),
+                name: "p".into(),
+            }),
+            gone: None,
         }
     }
 
@@ -1907,7 +2519,7 @@ mod tests {
         Next {
             n,
             play: None,
-            gone: false,
+            gone: None,
         }
     }
 
@@ -1951,10 +2563,10 @@ mod tests {
         assert_eq!(p.in_force, Some(1));
         // A Play whose target went before CS2 answered stays gone once taken.
         let mut gone = play(4);
-        gone.gone = true;
+        gone.gone = Some(Gone::Deleted);
         p.unsettled.push(gone);
         p.settle(answers(&[(4, &[Ack::Received])]));
-        assert!(p.gone && p.in_force == Some(4));
+        assert_eq!((p.gone, p.in_force), (Some(Gone::Deleted), Some(4)));
         assert_eq!(taken(&[Ack::Received, Ack::LoadFailed]), Taken::No);
     }
 
@@ -1972,7 +2584,7 @@ mod tests {
         // CS2 couldn't load it: Play 1 is still in force.
         p.settle(answers(&[(2, &[Ack::LoadFailed])]));
         assert_eq!((p.in_force, shown(&p)), (Some(1), Some(1)));
-        assert!(p.playing() && p.unsettled.is_empty() && !p.gone);
+        assert!(p.playing() && p.unsettled.is_empty() && p.gone.is_none());
         // Skipped the same.
         p.unsettled.push(stop(3));
         p.settle(answers(&[(3, &[Ack::Skipped])]));
@@ -2059,18 +2671,19 @@ mod tests {
             player: shot.player,
             doc: 0,
             demo: demo_id(&tl),
+            at_end: None,
         };
-        let mut gone = false;
+        let mut gone = None;
         let look = |doc: &Document| current_look(&t, doc, 0, Some(&tl), &o);
         assert!(latched(&mut gone, look(&doc)).is_some());
         // Deleted, then a new shot of the same player takes the free id 1.
         doc.shots.clear();
-        assert!(latched(&mut gone, look(&doc)).is_none() && gone);
+        assert!(latched(&mut gone, look(&doc)).is_none() && gone == Some(Gone::Deleted));
         doc.shots.push(shot);
-        assert!(look(&doc).is_some(), "the new shot matches the old one");
+        assert!(look(&doc).is_ok(), "the new shot matches the old one");
         assert!(latched(&mut gone, look(&doc)).is_none(), "but stays gone");
         // The next Play (or Stop) clears it.
-        gone = false;
+        gone = None;
         assert!(latched(&mut gone, look(&doc)).is_some());
     }
 
@@ -2153,5 +2766,125 @@ mod tests {
         assert_eq!(answer(Some("As they are now")), Some(false));
         // A click beside it is no answer: it stays.
         assert_eq!(answer(None), None);
+    }
+
+    /// Five failures: the player is told once, and it goes on, slower, until
+    /// the settings are back.
+    #[test]
+    fn a_waiter_that_keeps_failing_slows_down_and_still_puts_the_settings_back() {
+        use super::{Look, RECOVERY_POLL, RECOVERY_SLOW, Recovered, wait_loop};
+        use sightline_hlae::guard::{SettingsGuard, VIDEO};
+        use std::cell::RefCell;
+        let root = crate::test_dir::TestDir::new("preview-waiter");
+        let steam = root.join("steam");
+        let cfg = steam.join("userdata/1/730/local/cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let video = cfg.join(VIDEO);
+        std::fs::write(&video, "user video").unwrap();
+        let pending = root.join("guard");
+        SettingsGuard::snapshot(&steam)
+            .unwrap()
+            .persist(&pending, "render", None)
+            .unwrap();
+        // A folder in the file's place: neither read nor written over.
+        std::fs::remove_file(&video).unwrap();
+        std::fs::create_dir(&video).unwrap();
+
+        let slept = RefCell::new(Vec::new());
+        let looks = RefCell::new(Vec::new());
+        let notes = RefCell::new(Vec::new());
+        wait_loop(
+            &pending,
+            None,
+            || Ok(Vec::new()),
+            |d| {
+                slept.borrow_mut().push(d);
+                assert!(slept.borrow().len() < 8, "never put back");
+                if slept.borrow().len() == 7 {
+                    std::fs::remove_dir(&video).unwrap();
+                    std::fs::write(&video, "cs2 video").unwrap();
+                }
+            },
+            |l| looks.borrow_mut().push(l),
+            |n| notes.borrow_mut().push(n),
+        );
+        assert_eq!(slept.borrow()[..4], [RECOVERY_POLL; 4]);
+        assert_eq!(slept.borrow()[4..], [RECOVERY_SLOW; 3]);
+        assert_eq!(looks.borrow()[..4], [Look::Fine; 4]);
+        assert_eq!(looks.borrow()[4..], [Look::Failing; 3]);
+        let notes = notes.into_inner();
+        let [Recovered::Failed(why), Recovered::Done(r)] = &notes[..] else {
+            panic!("{} notes", notes.len())
+        };
+        assert!(why.contains(VIDEO), "{why}");
+        assert_eq!(r.restored, vec![video.clone()]);
+        assert_eq!(std::fs::read_to_string(&video).unwrap(), "user video");
+        assert!(!pending.exists());
+    }
+
+    /// Steam's sync holds a file just as CS2 has closed: the first try fails,
+    /// and the settings still come back while Sightline is open.
+    #[cfg(windows)]
+    #[test]
+    fn a_first_try_that_fails_after_a_session_is_not_the_last() {
+        use super::settings_back_in;
+        use sightline_hlae::guard::{VIDEO, recover_and_persist_if_closed};
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::time::{Duration, Instant};
+        let root = crate::test_dir::TestDir::new("preview-first-try");
+        let steam = root.join("steam");
+        let cfg = steam.join("userdata/1/730/local/cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let video = cfg.join(VIDEO);
+        std::fs::write(&video, "user video").unwrap();
+        let pending = root.join("guard");
+        let kept =
+            recover_and_persist_if_closed(&pending, &steam, "render", || false, |_| ()).unwrap();
+        std::fs::write(&video, "cs2 video").unwrap();
+        // Shared for reading only, so it can't be replaced.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&video)
+            .unwrap();
+        assert!(settings_back_in(kept, true, pending.clone(), || Ok(Vec::new())).is_err());
+        assert!(pending.join(super::RECORD).is_file(), "the copy stays");
+        drop(held);
+        let began = Instant::now();
+        while pending.exists() && began.elapsed() < Duration::from_secs(20) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&video).unwrap(), "user video");
+        assert!(!pending.exists());
+    }
+
+    /// Two ways a waiter ends that a headless render must tell apart.
+    #[test]
+    fn a_waiter_says_whether_the_files_are_back_or_were_left_alone() {
+        use super::{WaiterEnd, wait_loop};
+        use sightline_hlae::guard::{SettingsGuard, VIDEO, note_other_cs2, pending_stamp};
+        let root = crate::test_dir::TestDir::new("preview-waiter-end");
+        let steam = root.join("steam");
+        let cfg = steam.join("userdata/1/730/local/cfg");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let video = cfg.join(VIDEO);
+        let pending = root.join("guard");
+        for (other_cs2, end, text) in [
+            (false, WaiterEnd::PutBack, "user video"),
+            (true, WaiterEnd::LeftAlone, "cs2 video"),
+        ] {
+            std::fs::write(&video, "user video").unwrap();
+            let guard = SettingsGuard::snapshot(&steam).unwrap();
+            guard.persist(&pending, "render", None).unwrap();
+            if other_cs2 {
+                note_other_cs2(&pending).unwrap();
+            }
+            std::fs::write(&video, "cs2 video").unwrap();
+            let stamp = pending_stamp(&pending).unwrap();
+            let run = || wait_loop(&pending, stamp, || Ok(Vec::new()), |_| (), |_| (), |_| ());
+            assert_eq!(run(), end);
+            assert_eq!(std::fs::read_to_string(&video).unwrap(), text);
+            assert_eq!(run(), WaiterEnd::TakenOver, "nothing left to do");
+        }
     }
 }

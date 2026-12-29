@@ -1,0 +1,1 @@
+{ "label": "Sunset", "about": "Red stripes. Brings its own frame.", "order": 3, "with": { "frame": "thick" }, "settings": { "picture": { "grey": 0.8, "colour": [1.0, 0.3, 0.1], "pattern": "stripes" } } }

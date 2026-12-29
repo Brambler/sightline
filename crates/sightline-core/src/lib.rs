@@ -7,6 +7,8 @@
 //! - [`interp`]: HLAE's linear, cubic, sLinear and sCubic channels, ported.
 //! - [`path`]: camera keys and paths evaluated like HLAE's `CamPath` + hook.
 //! - [`pov`]: POV shots (a player's eyes between two ticks).
+//! - [`impact`]: victim impact shots: where the camera goes and what
+//!   the picture shows of a captured body.
 //! - [`crosshair`]: CS2 crosshair share codes and the crosshair Sightline draws.
 //! - [`grade`]: the colour grade FFmpeg puts on a take after recording.
 //! - [`visuals`]: what a render shows besides the scene (HUD, kill feed, ...).
@@ -17,10 +19,12 @@ pub mod bvh;
 pub mod coords;
 pub mod crosshair;
 pub mod grade;
+pub mod impact;
 pub mod interp;
 pub mod names;
 pub mod path;
 pub mod pov;
+pub mod preset_link;
 pub mod quat;
 pub mod time;
 pub mod visuals;

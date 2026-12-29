@@ -459,8 +459,13 @@ pub fn run_capture(
         bail!("CS2 didn't close after the capture; close it, and Sightline puts its settings back");
     }
     let restored = dir.join("restored.campath.xml").is_file();
+    if restored {
+        // For whoever tries again, should this fail.
+        let _ = crate::guard::note_convars_back(pending);
+    }
     guard.restore(!restored)?;
     clear_pending(pending)?;
+    drop(guard);
     match ended {
         Watch::TimedOut => bail!(
             "the capture didn't finish within {} minutes; CS2 was closed and its settings put back",

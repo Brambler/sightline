@@ -56,6 +56,7 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use sightline_core::names::PlayerNames;
 use sightline_core::time::{Tick, TickRate};
+use sightline_core::visuals::TakeKind;
 use sightline_core::{CameraPath, FollowCamera, PovShot};
 
 use crate::Cs2CommandLine;
@@ -160,6 +161,13 @@ pub struct Play {
     /// look.
     #[serde(default)]
     pub names: BTreeMap<String, String>,
+    /// Come up paused at the shot's start (a list stepped while paused).
+    #[serde(default)]
+    pub paused: bool,
+    /// Leave another demo playing in CS2 alone and answer
+    /// [`Ack::OtherDemo`], instead of loading this one over it.
+    #[serde(default)]
+    pub keep_other_demo: bool,
 }
 
 /// A changed look for what is playing (live tweaking).
@@ -183,6 +191,11 @@ pub struct LiveLook {
 pub enum Message {
     Play(Box<Play>),
     Look(Box<LiveLook>),
+    /// Pause the shot in force or let it go on. While its seek or pre-roll
+    /// runs, a pause waits for the shot's start.
+    Hold {
+        paused: bool,
+    },
     /// Undo the look, put the cvars back and pause.
     Stop,
     /// As Stop, then quit CS2.
@@ -234,10 +247,16 @@ pub enum Ack {
     /// A follow shot staying on the body lost it (its pawn removed, or the
     /// attachment gone); the camera holds its last view.
     BodyLost,
+    /// Another demo is playing in CS2 (loaded there by hand).
+    OtherDemo,
+    /// To a Hold, or a Play sent paused: the demo stands still.
+    Paused,
+    /// To a Hold: the demo goes on.
+    Resumed,
 }
 
 impl Ack {
-    pub const ALL: [Ack; 22] = [
+    pub const ALL: [Ack; 25] = [
         Ack::Skipped,
         Ack::LoadFailed,
         Ack::Received,
@@ -260,6 +279,9 @@ impl Ack {
         Ack::Quitting,
         Ack::Replaced,
         Ack::BodyLost,
+        Ack::OtherDemo,
+        Ack::Paused,
+        Ack::Resumed,
     ];
 
     /// The word in the file name (the script's spelling).
@@ -287,6 +309,9 @@ impl Ack {
             Ack::Quitting => "quitting",
             Ack::Replaced => "replaced",
             Ack::BodyLost => "bodylost",
+            Ack::OtherDemo => "otherdemo",
+            Ack::Paused => "paused",
+            Ack::Resumed => "resumed",
         }
     }
 
@@ -306,6 +331,7 @@ impl Ack {
                 | Ack::SeekTimeout
                 | Ack::DemoGone
                 | Ack::BodyLost
+                | Ack::OtherDemo
         )
     }
 }
@@ -318,6 +344,8 @@ struct ResidentConfig {
     demo_timeout_ms: u32,
     seek_timeout_ms: u32,
     pov_slow_ms: u32,
+    pause_again_ms: u32,
+    beat_ms: u32,
     follow_fov: f64,
     max_pitch: f64,
     hidden_panels: [&'static str; 2],
@@ -436,7 +464,7 @@ impl Session {
         match &mut msg {
             Message::Play(p) => crate::script::keep_safe_names(&mut p.names),
             Message::Look(l) => crate::script::keep_safe_names(&mut l.names),
-            Message::Stop | Message::Quit => {}
+            Message::Hold { .. } | Message::Stop | Message::Quit => {}
         }
         let json = serde_json::json!({ "n": n, "msg": msg }).to_string();
         write_atomic(
@@ -460,6 +488,13 @@ impl Session {
     /// Has the script started?
     pub fn ready(&self) -> bool {
         self.dir.join("ready.campath.xml").is_file()
+    }
+
+    /// When the script last gave a sign of life: it writes `beat` over about
+    /// every [`BEAT_MS`](crate::play_list::BEAT_MS).
+    pub fn beat(&self) -> Option<std::time::SystemTime> {
+        let beat = fs::metadata(self.dir.join("beat.campath.xml")).ok()?;
+        beat.modified().ok()
     }
 
     /// Did the script put its cvars back before quitting?
@@ -563,10 +598,15 @@ pub fn play_path(
         start_tick: start.0,
         end_tick: end.0,
         camera: Camera::Path { campath },
-        look: look(settings.visuals_of(path.visuals.as_ref()), None),
+        look: look(
+            &settings.visuals_of(path.visuals.as_ref(), TakeKind::Path),
+            None,
+        ),
         extra: extra_cvars(options),
         at_end: options.at_end,
         names: crate::script::script_names(names),
+        paused: false,
+        keep_other_demo: false,
     })
 }
 
@@ -613,6 +653,8 @@ pub fn play_shot(
         extra: live.extra,
         at_end: live.at_end,
         names: live.names,
+        paused: false,
+        keep_other_demo: false,
     })
 }
 
@@ -624,7 +666,10 @@ pub fn live_path(
     names: &PlayerNames,
 ) -> LiveLook {
     LiveLook {
-        look: look(settings.visuals_of(path.visuals.as_ref()), None),
+        look: look(
+            &settings.visuals_of(path.visuals.as_ref(), TakeKind::Path),
+            None,
+        ),
         fov: None,
         follow: None,
         extra: extra_cvars(options),
@@ -642,7 +687,7 @@ pub fn live_shot(
 ) -> LiveLook {
     LiveLook {
         look: look_for(
-            settings.visuals_of(shot.visuals.as_ref()),
+            &settings.visuals_of(shot.visuals.as_ref(), shot.take_kind()),
             Some(shot.player),
             !shot.is_follow(),
         ),
@@ -697,6 +742,8 @@ pub fn resident_script(dir: &Path) -> String {
         demo_timeout_ms: DEMO_TIMEOUT_MS,
         seek_timeout_ms: SEEK_TIMEOUT_MS,
         pov_slow_ms: POV_SLOW_MS,
+        pause_again_ms: crate::play_list::PAUSE_AGAIN_MS,
+        beat_ms: crate::play_list::BEAT_MS,
         follow_fov: FOLLOW_FOV,
         max_pitch: sightline_core::pov::MAX_PITCH,
         hidden_panels: HIDDEN_PANELS,
@@ -736,7 +783,15 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 	var bodyDead = false;
 	var bodyLost = false, bodySaid = false;
 	var bodyAt = null;
-	var lastPoll = 0, lastTick = null;
+	var lastPoll = 0, lastTick = null, lastBeat = 0;
+	// Pausing (Hold): wanted, the message to answer (0 once answered), when
+	// demo_pause was last sent, and the tick and time the demo stood at.
+	var hold = false, holdFor = 0, pauseSent = 0, stoodTick = null, stoodAt = 0;
+	// A Stop while the demo loads: pause it once it has.
+	var pauseLoaded = null;
+	// The tick last seen while seeking, whether it shows where the seek came
+	// out, and whether the seek was sent a second time.
+	var seekTick, seekShows = true, seekAgain = false;
 
 	function now() { return Date.now(); }
 	function log(m) { mirv.message('[sightline preview] ' + m + '\n'); }
@@ -959,9 +1014,18 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 			ack(m.n, 'lookapplied');
 			return;
 		}
+		if (msg.type === 'hold') {
+			if (!cur) { ack(m.n, 'nothingplaying'); return; }
+			if (state === 'ended') { ack(m.n, msg.paused ? 'paused' : 'nothingplaying'); return; }
+			hold = msg.paused; holdFor = m.n; pauseSent = 0;
+			return;
+		}
 		if (cur) ack(cur.n, 'replaced');
+		if (msg.type !== 'stop') pauseLoaded = null;
+		else if (state === 'loading') pauseLoaded = { demo: cur.demo, since: now() };
 		unLook();
 		cur = null;
+		hold = false; holdFor = 0;
 		if (msg.type === 'stop' || msg.type === 'quit') {
 			restoreCvars();
 			unSeekLook();
@@ -975,6 +1039,8 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 		}
 		cur = msg;
 		cur.n = m.n;
+		if (cur.keep_other_demo && otherDemo()) { leave(); return; }
+		hold = !!cur.paused; holdFor = hold ? m.n : 0; pauseSent = 0;
 		log('play ' + m.n + ': ' + cur.name);
 		if (!mirv.isPlayingDemo() || !demoIs(cur.demo)) {
 			mirv.exec('playdemo "' + cur.demo + '"');
@@ -985,8 +1051,35 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 		seek();
 	}
 
+	// Is a demo playing that isn't the shot's? Only when HLAE names it.
+	function otherDemo() {
+		if (!mirv.isPlayingDemo()) return false;
+		var got = null;
+		try { got = mirv.getDemoFilePath(); } catch (e) {}
+		return !!got && !demoIs(cur.demo);
+	}
+	// Someone loaded another demo: it is theirs, so everything is put back
+	// and it plays on.
+	function leave() {
+		ack(cur.n, 'otherdemo');
+		unLook();
+		restoreCvars();
+		unSeekLook();
+		cur = null; hold = false; holdFor = 0;
+		go('idle');
+	}
+
 	function seek() {
 		seekLook(cur.look);
+		// From a little past the goal (inside the window `step` takes for
+		// it), the old place would look like the goal if CS2 still showed
+		// it: so the tick must go back first. Measured, it does at once
+		// (§27.13). Not within the first quarter of the run-up: at a low
+		// frame rate the first tick after the jump is past the old place
+		// again, and there is time left before the start.
+		seekTick = mirv.getDemoTick(); seekAgain = false;
+		var near = Math.max(4, (cur.start_tick - cur.seek_tick) / 4);
+		seekShows = seekTick === undefined || seekTick <= cur.seek_tick + near || seekTick > cur.seek_tick + 64;
 		mirv.exec('demo_gototick ' + cur.seek_tick);
 		ack(cur.n, 'seeking');
 		go('seek');
@@ -1025,9 +1118,38 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 		go('running');
 	}
 
+	// Holds the running shot at its start or later. True while held: the shot
+	// doesn't end then, even if the demo ran past its end before it stood.
+	function held_back() {
+		var t = mirv.getDemoTick(), paused = mirv.isDemoPaused();
+		if (!hold) {
+			if (paused) mirv.exec('demo_resume');
+			else if (holdFor) { ack(holdFor, 'resumed'); holdFor = 0; }
+			stoodTick = null;
+			return false;
+		}
+		if (t < cur.start_tick) { if (paused) mirv.exec('demo_resume'); return false; }
+		if (!paused && now() - pauseSent >= cfg.pause_again_ms) { pauseSent = now(); mirv.exec('demo_pause'); }
+		if (paused && t === stoodTick) {
+			// The limits for finding the player stand still too.
+			since += now() - stoodAt;
+			if (holdFor) { ack(holdFor, 'paused'); holdFor = 0; }
+		}
+		stoodTick = paused ? t : null; stoodAt = now();
+		return true;
+	}
+
 	function step() {
 		var w = now() - since;
 		frames++;
+		if (pauseLoaded) {
+			if (now() - pauseLoaded.since > cfg.demo_timeout_ms) pauseLoaded = null;
+			else if (mirv.isPlayingDemo() && mirv.getDemoTick() !== undefined && demoIs(pauseLoaded.demo)) {
+				pauseLoaded = null;
+				if (!mirv.isDemoPaused()) mirv.exec('demo_pause');
+			}
+		}
+		if ((state === 'running' || state === 'ended') && frames % 16 === 0 && otherDemo()) { leave(); return; }
 		if (state === 'loading') {
 			if (!mirv.isPlayingDemo() || mirv.getDemoTick() === undefined || !demoIs(cur.demo)) {
 				if (w > cfg.demo_timeout_ms) { ack(cur.n, 'demotimeout'); cur = null; go('idle'); }
@@ -1043,7 +1165,17 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 		if (state === 'seek') {
 			if (mirv.isDemoPaused()) mirv.exec('demo_resume');
 			var t = mirv.isPlayingDemo() ? mirv.getDemoTick() : undefined;
-			if (frames >= 10 && t !== undefined && t >= cur.seek_tick - 2 && t <= cur.seek_tick + 64) { arm(); return; }
+			if (t !== undefined) { if (t < seekTick) seekShows = true; seekTick = t; }
+			// It may have gone back between two frames, unseen. By now the
+			// demo has played on, so a second time it shows.
+			if (!seekShows && !seekAgain && w > cfg.seek_timeout_ms / 2) {
+				seekAgain = true;
+				mirv.exec('demo_gototick ' + cur.seek_tick);
+			}
+			if (seekShows && frames >= 10 && t !== undefined && t >= cur.seek_tick - 2 && t <= cur.seek_tick + 64) {
+				if (otherDemo()) leave(); else arm();
+				return;
+			}
 			if (w > cfg.seek_timeout_ms) { ack(cur.n, 'seektimeout'); unLook(); cur = null; go('idle'); }
 			return;
 		}
@@ -1053,7 +1185,8 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 				if (lastTick !== null && lastTick >= cur.end_tick - 2) { ack(cur.n, 'ended'); go('ended'); return; }
 				ack(cur.n, 'demogone'); unLook(); cur = null; go('idle'); return;
 			}
-			if (mirv.isDemoPaused()) mirv.exec('demo_resume');
+			var holding = held_back();
+			w = now() - since;
 			lastTick = mirv.getDemoTick();
 			var c = cur.camera;
 			if (c.kind !== 'path' && povIdx < 0) {
@@ -1078,13 +1211,18 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 				try { mode = observer().mode; } catch (e) {}
 				if (mode !== 4) mirv.exec('spec_mode 4');
 			}
-			if (mirv.getDemoTick() > cur.end_tick) {
+			if (!holding && mirv.getDemoTick() > cur.end_tick) {
+				if (otherDemo()) { leave(); return; }
+				// Shots too short for the limit above.
+				if (c.kind !== 'path' && povIdx < 0 && !noSaid) { noSaid = true; ack(cur.n, 'noplayer'); }
 				if (cur.at_end === 'Loop') {
 					ack(cur.n, 'looped');
 					unLook();
 					seek();
 					return;
 				}
+				// Continued with the demo already past the end.
+				if (holdFor) { ack(holdFor, 'resumed'); holdFor = 0; }
 				mirv.exec('demo_pause');
 				ack(cur.n, 'ended');
 				go('ended');
@@ -1102,9 +1240,12 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 
 	function frame() {
 		var t = now();
-		if (t - lastPoll >= cfg.poll_ms) { lastPoll = t; poll(); }
+		// Counted from the end of the listing: one that takes longer than
+		// poll_ms would otherwise come back every frame (§27.13).
+		if (t - lastPoll >= cfg.poll_ms) { poll(); lastPoll = now(); }
 		if (pending) { var m = pending; pending = null; slowSaid = false; noSaid = false; handle(m); }
 		step();
+		if (t - lastBeat >= cfg.beat_ms) { lastBeat = t; mark('beat'); }
 	}
 
 	function wrap(d) { return ((d + 180) % 360 + 360) % 360 - 180; }
@@ -1202,6 +1343,16 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 		return held;
 	}
 
+	// Keeps a running path on demo time, as the render script does until it
+	// records. HLAE evaluates the campath at curtime - offset before it calls
+	// this script's view callback (AfxHookSource2/main.cpp L676-748), so an
+	// offset set here counts from the next frame.
+	function syncPath(e) {
+		if (state !== 'running' || !cur || cur.camera.kind !== 'path') return;
+		var dt = mirv.getDemoTime();
+		if (dt !== undefined) cp.offset = e.curTime - dt;
+	}
+
 	var stageRan = false, failed = 0;
 	function tick() {
 		try { frame(); } catch (err) { if (failed++ < 5) log('error: ' + err); }
@@ -1218,7 +1369,7 @@ const RESIDENT_TEMPLATE: &str = r#"// Generated by Sightline: Play in CS2 (resea
 	ev.cViewRenderSetupView.on(ID, function (e) {
 		if (!stageRan) tick();
 		stageRan = false;
-		try { return followView(); } catch (err) { if (failed++ < 5) log('error: ' + err); }
+		try { syncPath(e); return followView(); } catch (err) { if (failed++ < 5) log('error: ' + err); }
 		return undefined;
 	});
 	log('loaded');
@@ -1518,6 +1669,151 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The generated script run in Node against `preview_test.js`, a stand-in
+    /// for HLAE: `what` is `paths`, `players` or `list`. `None` without Node.
+    fn in_node(js: &str, what: &str, name: &str) -> Option<std::process::Output> {
+        let dir = crate::test_dir::TestDir::new(name);
+        let rate = TickRate::new(64.0).unwrap();
+        let demo = (Tick(0.0), Tick(100_000.0));
+        let file = Path::new("C:\\d.dem");
+        let render = RenderSettings::default();
+        let names = PlayerNames::default();
+        let opts = |at_end| PreviewOptions {
+            at_end,
+            ..PreviewOptions::default()
+        };
+        let mut plays = std::collections::BTreeMap::new();
+        let mut later = CameraPath::new("Later");
+        let mut still = CameraPath::new("Still");
+        for i in 0..4 {
+            let key = |tick: i32, x: f64| {
+                let rot = QEulerAngles::new(0.0, 90.0, 0.0);
+                CameraKey::from_euler(Tick::from_int(tick), [x, 0.0, 64.0], rot, 90.0)
+            };
+            later.insert(key(9000 + 50 * i, 500.0 + 10.0 * i as f64));
+            still.insert(key(3000 + 64 * i, 77.0));
+        }
+        let mut s = Session::create(&dir.join("s")).unwrap();
+        for (key, path, end) in [
+            ("path", path(), AtEnd::Pause),
+            ("loop", path(), AtEnd::Loop),
+            ("later", later, AtEnd::Pause),
+            ("still", still, AtEnd::Pause),
+        ] {
+            let campath = s.write_campath(&path, rate).unwrap();
+            // Each needs a file of its own; `send` counts the number up.
+            s.send(&Message::Stop).unwrap();
+            let play = play_path(
+                &path,
+                campath,
+                rate,
+                file,
+                demo,
+                &render,
+                &opts(end),
+                &names,
+            );
+            plays.insert(key, Message::Play(Box::new(play.unwrap())));
+        }
+        let mut shot = PovShot::new("P", 76_561_197_960_265_733, Tick(5000.0), Tick(5200.0));
+        for key in ["pov", "follow"] {
+            let play = play_shot(
+                &shot,
+                rate,
+                file,
+                demo,
+                &render,
+                &opts(AtEnd::Pause),
+                &names,
+            );
+            plays.insert(key, Message::Play(Box::new(play.unwrap())));
+            shot.follow = Some(FollowCamera::default());
+        }
+        for (name, text) in [
+            ("resident.js", js),
+            ("preview_test.js", include_str!("preview_test.js")),
+            ("plays.json", &serde_json::to_string(&plays).unwrap()),
+        ] {
+            fs::write(dir.join(name), text).unwrap();
+        }
+        let run = std::process::Command::new("node")
+            .arg(dir.join("preview_test.js"))
+            .arg(dir.join("resident.js"))
+            .arg(dir.join("plays.json"))
+            .arg(what)
+            .output();
+        if run.is_err() {
+            eprintln!("node not found; the script wasn't run");
+        }
+        run.ok()
+    }
+
+    const SYNC: &str = "try { syncPath(e); return followView(); }";
+
+    /// The script as it was before it re-synced.
+    fn without_sync(js: &str) -> String {
+        assert_eq!(
+            js.matches(SYNC).count(),
+            1,
+            "called once, in the view callback"
+        );
+        js.replace(SYNC, "try { return followView(); }")
+    }
+
+    #[test]
+    fn a_running_path_is_kept_on_demo_time() {
+        let js = resident_script(Path::new("C:\\s"));
+        let view = &js[js.find("ev.cViewRenderSetupView.on(").unwrap()..];
+        assert!(view.contains(SYNC));
+        assert!(js.contains("if (dt !== undefined) cp.offset = e.curTime - dt;"));
+        // First Play, Play again, Loop, another path and a static one, with
+        // clocks that are still off when the seek lands.
+        let Some(o) = in_node(&js, "paths", "preview-sync") else {
+            return;
+        };
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        // The same run catches a script that sets the offset only once.
+        let o = in_node(&without_sync(&js), "paths", "preview-no-sync").unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(
+            !o.status.success() && err.contains("off demo time"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn pov_and_follow_never_touch_the_campath() {
+        let js = resident_script(Path::new("C:\\s"));
+        let Some(now) = in_node(&js, "players", "preview-players") else {
+            return;
+        };
+        let err = String::from_utf8_lossy(&now.stderr);
+        assert!(now.status.success(), "{err}");
+        // Every command, answer and camera as without the re-sync.
+        let before = in_node(&without_sync(&js), "players", "preview-players-before").unwrap();
+        assert!(now.stdout.len() > 1000, "{}", now.stdout.len());
+        assert_eq!(now.stdout, before.stdout);
+    }
+
+    #[test]
+    fn a_shot_can_be_held_and_another_demo_is_left_alone() {
+        let js = resident_script(Path::new("C:\\s"));
+        let Some(o) = in_node(&js, "list", "preview-list") else {
+            return;
+        };
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    }
+
+    #[test]
+    fn a_play_without_the_list_fields_reads_as_before() {
+        let old = r#"{"type":"play","name":"A","demo":"d","seek_tick":1,"start_tick":2,"end_tick":3,
+            "camera":{"kind":"path","campath":"c"},"look":[],"extra":[],"at_end":"Pause"}"#;
+        let Ok(Message::Play(p)) = serde_json::from_str(old) else {
+            panic!("not read");
+        };
+        assert!(!p.paused && !p.keep_other_demo);
+    }
+
     #[test]
     fn every_ack_word_is_one_the_script_writes() {
         for a in Ack::ALL {
@@ -1603,6 +1899,40 @@ mod tests {
         .unwrap();
         let json = serde_json::to_string(&Message::Play(Box::new(play))).unwrap();
         assert!(json.contains(r#""body":"Back""#), "{json}");
+    }
+
+    #[test]
+    fn show_on_decides_what_each_kind_plays_with() {
+        use sightline_core::visuals::{Visuals, built_in_presets};
+        let frag = &built_in_presets()[1];
+        let mut s = RenderSettings::new_project();
+        s.visuals = Visuals::from_preset(frag);
+        let (o, names) = (PreviewOptions::default(), PlayerNames::default());
+        let deaths = |l: &ShotLook| l.commands.iter().any(|c| c.starts_with("mirv_deathmsg"));
+        let eyes = PovShot::new("P", 76_561_197_960_265_733, Tick(1000.0), Tick(1640.0));
+        let behind = PovShot {
+            follow: Some(FollowCamera::default()),
+            ..eyes.clone()
+        };
+        let mut own = path();
+        own.visuals = Some(Visuals::own_from_preset(frag));
+        assert!(deaths(&live_shot(&eyes, &s, &o, &names).look));
+        assert!(!deaths(&live_shot(&behind, &s, &o, &names).look));
+        assert!(!deaths(&live_path(&path(), &s, &o, &names).look));
+        assert!(deaths(&live_path(&own, &s, &o, &names).look));
+        // The Play itself has the look its live look has.
+        let play = play_path(
+            &path(),
+            String::new(),
+            TickRate::new(64.0).unwrap(),
+            Path::new("C:\\d.dem"),
+            (Tick(0.0), Tick(100_000.0)),
+            &s,
+            &o,
+            &names,
+        )
+        .unwrap();
+        assert_eq!(play.look, live_path(&path(), &s, &o, &names).look);
     }
 
     #[test]

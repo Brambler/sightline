@@ -1306,13 +1306,19 @@ fn separate_subjects(
     view: Res<crate::camera::PathView>,
     preview: Res<crate::key_preview::KeyPreview>,
     angles: Res<crate::ui::angles::Angles>,
+    remote: Option<Res<crate::remote::RemoteHide>>,
     models: Query<(Entity, &PlayerModel)>,
     bodies: Query<(Entity, &PlayerBody)>,
     children: Query<&Children>,
     meshes: Query<Option<&bevy::camera::visibility::RenderLayers>, With<Mesh3d>>,
 ) {
     use bevy::camera::visibility::RenderLayers;
-    let subjects = [view.inside_player(), preview.eyes, angles.eyes];
+    let subjects = [
+        view.inside_player(),
+        preview.eyes,
+        angles.eyes,
+        remote.and_then(|r| r.0),
+    ];
     let mut set = |entity, player| {
         let Ok(layers) = meshes.get(entity) else {
             return;

@@ -10,10 +10,13 @@
 //! A [`VisualPreset`] never holds a player: "highlight the POV player" and
 //! "only their kills" are resolved from the shot when it renders.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 
 use crate::crosshair::Crosshair;
 use crate::grade::ColourGrade;
+use crate::preset_link::Place;
 
 /// What of CS2's HUD is recorded.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,7 +82,7 @@ impl Radar {
     }
 }
 
-/// The kill feed in a POV shot (`mirv_deathmsg`, research §22.13).
+/// The kill feed (`mirv_deathmsg`, research §22.13).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KillFeed {
@@ -89,6 +92,10 @@ pub struct KillFeed {
     /// Block every notice the POV player isn't the killer of
     /// (`filter add attackerMatch=!x<SteamID64> block=1`). POV shots only.
     pub only_pov_kills: bool,
+    /// Leave out who assisted: no assister's name, "+" or flash-assist icon
+    /// (`filter add assisterId=-1 assistedflash=0`). Every shot that shows
+    /// the kill feed. Checked in CS2 on 2026-12-29 (research §22.13).
+    pub hide_assists: bool,
     /// Seconds a notice stays (`mirv_deathmsg lifetime`); `None` = CS2's.
     pub lifetime: Option<f64>,
 }
@@ -98,6 +105,7 @@ impl Default for KillFeed {
         Self {
             highlight_pov: true,
             only_pov_kills: false,
+            hide_assists: false,
             lifetime: None,
         }
     }
@@ -391,13 +399,13 @@ impl Default for VisualSettings {
 impl VisualSettings {
     /// The settings that are on whose effect hasn't been checked in CS2
     /// yet (research §22.13), for the render checklist. The HUD modes,
-    /// radar, kill feed options, viewmodel, sky swap and tint, fog,
+    /// radar, other kill feed options, viewmodel, sky swap and tint, fog,
     /// exposure and replaced names were checked on 2026-12-02, no flash
     /// and no post-processing on 2026-12-03 at real flashbangs; clouds off
     /// had no cloud layer to act on (research §23.9); depth of field in
     /// renders, Play in CS2, follow shots and switched on mid-batch on
-    /// 2026-12-21 (research §33.13). `pov`: the shot is a POV shot; the
-    /// crosshair options act only then.
+    /// 2026-12-21 (research §33.13); hidden assists on 2026-12-29. `pov`:
+    /// the shot is a POV shot; the crosshair options act only then.
     pub fn untested(&self, pov: bool) -> Vec<&'static str> {
         let mut out = Vec::new();
         if !self.sky_clouds {
@@ -428,12 +436,101 @@ impl VisualSettings {
         }
     }
 
+    /// Whether a `kind` shot with these settings shows anything of the HUD:
+    /// the HUD itself, a radar shown without it, or a drawn crosshair.
+    pub fn shows_hud(&self, kind: TakeKind) -> bool {
+        self.hud != HudMode::Hidden
+            || self.radar == Radar::Shown
+            || self.drawn_crosshair(kind == TakeKind::Pov).is_some()
+    }
+
     /// The crosshair Sightline draws after recording, if any.
     pub fn drawn_crosshair(&self, pov: bool) -> Option<&Crosshair> {
         match &self.crosshair {
             CrosshairChoice::Drawn(c) if pov => Some(c),
             _ => None,
         }
+    }
+}
+
+/// The kinds of shot the project's "Show on" tells apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TakeKind {
+    /// Through the player's eyes.
+    Pov,
+    /// A camera that follows the player.
+    Follow,
+    /// A camera path.
+    Path,
+}
+
+impl TakeKind {
+    pub const ALL: [Self; 3] = [Self::Pov, Self::Follow, Self::Path];
+
+    /// As "Show on" lists it.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pov => "POV shots",
+            Self::Follow => "Follow shots",
+            Self::Path => "Camera paths",
+        }
+    }
+}
+
+/// Which kinds of shot show the HUD of the project's look (project version
+/// 6). A kind that is off gets [`Visuals::resolve`]'s look without a HUD.
+///
+/// The default is **all on**, because that is what a file without the
+/// field means: a project or a preset from before it showed the HUD
+/// everywhere, and must go on doing so. What a new project starts with is
+/// [`ShowOn::NEW_PROJECT`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShowOn {
+    pub pov: bool,
+    pub follow: bool,
+    pub paths: bool,
+}
+
+impl Default for ShowOn {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl ShowOn {
+    pub const ALL: Self = Self {
+        pov: true,
+        follow: true,
+        paths: true,
+    };
+
+    /// POV shots only: new projects and the built-in presets but "Game
+    /// HUD".
+    pub const NEW_PROJECT: Self = Self {
+        pov: true,
+        follow: false,
+        paths: false,
+    };
+
+    pub fn on(self, kind: TakeKind) -> bool {
+        match kind {
+            TakeKind::Pov => self.pov,
+            TakeKind::Follow => self.follow,
+            TakeKind::Path => self.paths,
+        }
+    }
+
+    pub fn on_mut(&mut self, kind: TakeKind) -> &mut bool {
+        match kind {
+            TakeKind::Pov => &mut self.pov,
+            TakeKind::Follow => &mut self.follow,
+            TakeKind::Path => &mut self.paths,
+        }
+    }
+
+    fn is_all(&self) -> bool {
+        *self == Self::ALL
     }
 }
 
@@ -444,29 +541,170 @@ impl VisualSettings {
 pub struct Visuals {
     pub preset: Option<String>,
     pub settings: VisualSettings,
+    /// The project's look only: a path's or shot's own look ignores it.
+    #[serde(skip_serializing_if = "ShowOn::is_all")]
+    pub show_on: ShowOn,
+    /// The preset as it was when this copy was taken (project version 6),
+    /// which tells a customised copy from one whose preset was saved over
+    /// since ([`crate::preset_link`]). `None` in older files, and without a
+    /// preset. Never rendered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<PresetCopy>,
 }
 
 impl Visuals {
+    /// What a new project starts with. Not `default()`, which is what a
+    /// file that leaves something out means ([`ShowOn`]).
+    pub fn new_project() -> Self {
+        Self {
+            show_on: ShowOn::NEW_PROJECT,
+            ..Self::default()
+        }
+    }
+
+    /// The project's look set to a preset.
     pub fn from_preset(p: &VisualPreset) -> Self {
         Self {
             preset: Some(p.name.clone()),
             settings: p.settings.clone(),
+            show_on: p.show_on,
+            from: Some(PresetCopy::of(p)),
         }
     }
 
-    /// The preset's name, with "(changed)" when the settings no longer
-    /// match `presets`' copy of it. Settings from no preset that match one
-    /// get its name; others are "Custom".
+    /// A path's or shot's own look set to a preset, without its "Show on".
+    pub fn own_from_preset(p: &VisualPreset) -> Self {
+        Self {
+            show_on: ShowOn::default(),
+            ..Self::from_preset(p)
+        }
+    }
+
+    /// The project's look copied as a `kind` shot's own: what the shot
+    /// shows now, so taking the copy changes nothing. Without the HUD the
+    /// preset has, it is no copy of the preset.
+    pub fn own_copy(&self, kind: TakeKind) -> Self {
+        let settings = self.resolve(None, kind).into_owned();
+        let whole = settings == self.settings;
+        Self {
+            preset: self.preset.clone().filter(|_| whole),
+            settings,
+            show_on: ShowOn::default(),
+            from: self.from.clone().filter(|_| whole),
+        }
+    }
+
+    /// The look a `kind` shot gets when this is the project's: `own`, the
+    /// shot's own look, if it has one, else the project's, without its HUD,
+    /// radar and crosshair when "Show on" is off for that kind. **Every
+    /// use of the project's look goes through here** (recording, Play in
+    /// CS2, Test look, the HUD mock-up, the checklist, pictures for
+    /// add-ons), so they can't disagree.
+    pub fn resolve<'a>(
+        &'a self,
+        own: Option<&'a Visuals>,
+        kind: TakeKind,
+    ) -> Cow<'a, VisualSettings> {
+        if let Some(own) = own {
+            return Cow::Borrowed(&own.settings);
+        }
+        if !self.hides_hud(kind) {
+            return Cow::Borrowed(&self.settings);
+        }
+        Cow::Owned(VisualSettings {
+            hud: HudMode::Hidden,
+            radar: Radar::Hidden,
+            crosshair: CrosshairChoice::Own,
+            ..self.settings.clone()
+        })
+    }
+
+    /// Whether "Show on" takes something off the screen of a `kind` shot:
+    /// the kind is off, and the look has something to hide there.
+    pub fn hides_hud(&self, kind: TakeKind) -> bool {
+        !self.show_on.on(kind) && self.settings.shows_hud(kind)
+    }
+
+    /// Whether this project look is `p`: the same settings, and the same
+    /// "Show on" wherever that makes a difference.
+    pub fn is_preset(&self, p: &VisualPreset) -> bool {
+        self.is_look(&p.settings, p.show_on)
+    }
+
+    pub(crate) fn is_look(&self, settings: &VisualSettings, show_on: ShowOn) -> bool {
+        self.settings == *settings
+            && TakeKind::ALL
+                .iter()
+                .all(|&k| self.show_on.on(k) == show_on.on(k) || !self.settings.shows_hud(k))
+    }
+
+    /// A path's or shot's own look by its preset's name, and how it stands
+    /// against `presets`' copy of it ([`crate::preset_link::Link`]).
+    /// Settings from no preset that match one get its name; others are
+    /// "Custom".
     pub fn label(&self, presets: &[VisualPreset]) -> String {
+        self.name_by(presets, Place::Own)
+    }
+
+    /// [`label`](Self::label) for the project's look, where "Show on"
+    /// counts too ([`is_preset`](Self::is_preset)).
+    pub fn project_label(&self, presets: &[VisualPreset]) -> String {
+        self.name_by(presets, Place::Project)
+    }
+
+    /// What the inspector of a `kind` shot without its own look says it
+    /// uses: "Project's (Frag clip), HUD off for camera paths".
+    pub fn project_line(&self, presets: &[VisualPreset], kind: TakeKind) -> String {
+        let mut line = format!("Project's ({})", self.project_label(presets));
+        if self.hides_hud(kind) {
+            line += match kind {
+                TakeKind::Pov => ", HUD off for POV shots",
+                TakeKind::Follow => ", HUD off for follow shots",
+                TakeKind::Path => ", HUD off for camera paths",
+            };
+        }
+        line
+    }
+
+    fn name_by(&self, presets: &[VisualPreset], place: Place) -> String {
         match &self.preset {
             None => presets
                 .iter()
-                .find(|p| p.settings == self.settings)
+                .find(|p| self.equals(p, place))
                 .map_or_else(|| "Custom".into(), |p| p.name.clone()),
-            Some(name) => match presets.iter().find(|p| &p.name == name) {
-                Some(p) if p.settings == self.settings => name.clone(),
-                _ => format!("{name} (changed)"),
+            Some(name) => match self.link(presets, place).words() {
+                Some(words) => format!("{name} ({words})"),
+                None => name.clone(),
             },
+        }
+    }
+}
+
+/// What the id of a preset from before ids starts with.
+pub const OLD_PRESET_ID: &str = "old-";
+
+/// A preset as it was when a look was copied from it.
+///
+/// The whole settings, not a checksum or a version number: a setting a
+/// later Sightline adds gets the same default here and in the copy, so an
+/// untouched copy stays untouched.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetCopy {
+    /// [`VisualPreset::id`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub settings: VisualSettings,
+    #[serde(skip_serializing_if = "ShowOn::is_all")]
+    pub show_on: ShowOn,
+}
+
+impl PresetCopy {
+    pub fn of(p: &VisualPreset) -> Self {
+        Self {
+            id: p.id.clone(),
+            settings: p.settings.clone(),
+            show_on: p.show_on,
         }
     }
 }
@@ -476,6 +714,15 @@ impl Visuals {
 pub struct VisualPreset {
     pub name: String,
     pub settings: VisualSettings,
+    /// Missing in presets saved before it: all on, as they showed then.
+    #[serde(default, skip_serializing_if = "ShowOn::is_all")]
+    pub show_on: ShowOn,
+    /// Tells it from another preset with the same name. Given to a preset
+    /// when it is first saved and kept when it is saved over. One from
+    /// before ids gets one from what it holds when the settings are read
+    /// ([`OLD_PRESET_ID`]); the built-in ones have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 /// The presets every install has. Users' own presets can't take these
@@ -487,6 +734,7 @@ pub fn built_in_presets() -> Vec<VisualPreset> {
         kill_feed: KillFeed {
             highlight_pov: true,
             only_pov_kills: true,
+            hide_assists: true,
             lifetime: None,
         },
         ..VisualSettings::default()
@@ -499,15 +747,66 @@ pub fn built_in_presets() -> Vec<VisualPreset> {
         VisualPreset {
             name: "Clean".into(),
             settings: clean,
+            show_on: ShowOn::NEW_PROJECT,
+            id: None,
         },
         VisualPreset {
             name: "Frag clip".into(),
             settings: frag,
+            show_on: ShowOn::NEW_PROJECT,
+            id: None,
         },
         VisualPreset {
             name: "Game HUD".into(),
             settings: game,
+            show_on: ShowOn::ALL,
+            id: None,
         },
+    ]
+}
+
+impl VisualPreset {
+    /// Whether it is Sightline's own; the user can't save over those.
+    pub fn is_built_in(&self) -> bool {
+        built_in_presets()
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&self.name))
+    }
+}
+
+/// The built-in presets as Sightline 0.1.2 to 0.1.9 had them, all without
+/// "Show on": a copy equal to one of these, and not to today's, is an
+/// untouched copy of an older version. **Add the old one here when a
+/// built-in preset, or a default it relies on, changes.**
+pub fn former_built_in_presets() -> Vec<VisualPreset> {
+    let preset = |name: &str, settings| VisualPreset {
+        name: name.into(),
+        settings,
+        show_on: ShowOn::ALL,
+        id: None,
+    };
+    vec![
+        preset("Clean", VisualSettings::default()),
+        preset(
+            "Frag clip",
+            VisualSettings {
+                hud: HudMode::CrosshairKillFeed,
+                kill_feed: KillFeed {
+                    highlight_pov: true,
+                    only_pov_kills: true,
+                    lifetime: None,
+                    hide_assists: false,
+                },
+                ..VisualSettings::default()
+            },
+        ),
+        preset(
+            "Game HUD",
+            VisualSettings {
+                hud: HudMode::Game,
+                ..VisualSettings::default()
+            },
+        ),
     ]
 }
 
@@ -630,16 +929,257 @@ mod tests {
     }
 
     #[test]
+    fn hide_assists_is_off_unless_chosen() {
+        assert!(!KillFeed::default().hide_assists);
+        // On in the built-in Frag clip only.
+        for p in built_in_presets() {
+            let on = p.name == "Frag clip";
+            assert_eq!(p.settings.kill_feed.hide_assists, on, "{}", p.name);
+        }
+        // A project or preset from before the choice, even one made from
+        // Frag clip, stays off and otherwise keeps what it had.
+        let old: VisualPreset = serde_json::from_str(
+            r#"{"name":"Mine","settings":{"hud":"CrosshairKillFeed","kill_feed":
+            {"highlight_pov":true,"only_pov_kills":true,"lifetime":2.0}}}"#,
+        )
+        .unwrap();
+        let k = &old.settings.kill_feed;
+        assert!(!k.hide_assists);
+        assert!(k.highlight_pov && k.only_pov_kills);
+        assert_eq!(k.lifetime, Some(2.0));
+        // Chosen, it's saved and read back.
+        let mut v = old.settings;
+        v.kill_feed.hide_assists = true;
+        let back: VisualSettings =
+            serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
+        assert_eq!(back, v);
+    }
+
+    #[test]
+    fn hidden_assists_were_checked_in_cs2() {
+        let mut v = VisualSettings::default();
+        for hud in HudMode::ALL {
+            v.hud = hud;
+            for pov in [true, false] {
+                v.kill_feed.hide_assists = false;
+                let off = v.untested(pov);
+                v.kill_feed.hide_assists = true;
+                assert_eq!(v.untested(pov), off, "{hud:?} {pov}");
+            }
+        }
+    }
+
+    #[test]
     fn label_names_the_preset_and_notes_changes() {
         let presets = built_in_presets();
         let mut v = Visuals::from_preset(&presets[1]);
         assert_eq!(v.label(&presets), "Frag clip");
         v.settings.no_flash = true;
-        assert_eq!(v.label(&presets), "Frag clip (changed)");
+        assert_eq!(v.label(&presets), "Frag clip (customised)");
         assert_eq!(Visuals::default().label(&presets), "Clean");
         let mut odd = Visuals::default();
         odd.settings.sky = Sky::Off;
         assert_eq!(odd.label(&presets), "Custom");
+    }
+
+    fn frag_clip() -> Visuals {
+        Visuals::from_preset(&built_in_presets()[1])
+    }
+
+    /// Everything "Show on" may take away, on; and the rest changed, to
+    /// see that it stays.
+    fn busy() -> VisualSettings {
+        VisualSettings {
+            hud: HudMode::CrosshairKillFeed,
+            radar: Radar::Shown,
+            crosshair: CrosshairChoice::Drawn(Crosshair::default()),
+            sky: Sky::Off,
+            no_fog: true,
+            exposure: Exposure::Fixed(2.0),
+            grade: ColourGrade {
+                saturation: 0.5,
+                ..ColourGrade::default()
+            },
+            dof: DepthOfField {
+                on: true,
+                ..DepthOfField::default()
+            },
+            ..VisualSettings::default()
+        }
+    }
+
+    #[test]
+    fn a_kind_that_is_off_loses_the_hud_and_nothing_else() {
+        for kind in TakeKind::ALL {
+            let mut project = Visuals {
+                settings: busy(),
+                ..Visuals::default()
+            };
+            assert_eq!(*project.resolve(None, kind), busy(), "all on: {kind:?}");
+            *project.show_on.on_mut(kind) = false;
+            for other in TakeKind::ALL {
+                assert_eq!(project.hides_hud(other), other == kind);
+            }
+            let v = project.resolve(None, kind);
+            assert!(!v.shows_hud(kind), "{kind:?}");
+            assert_eq!((v.hud, v.radar), (HudMode::Hidden, Radar::Hidden));
+            assert!(v.drawn_crosshair(true).is_none());
+            assert!(v.untested(true).is_empty());
+            let back = VisualSettings {
+                hud: busy().hud,
+                radar: busy().radar,
+                crosshair: busy().crosshair,
+                ..v.into_owned()
+            };
+            assert_eq!(back, busy(), "the rest of the look stays");
+        }
+    }
+
+    #[test]
+    fn the_frag_clip_shows_on_pov_shots_only() {
+        let project = frag_clip();
+        assert_eq!(*project.resolve(None, TakeKind::Pov), project.settings);
+        for kind in [TakeKind::Follow, TakeKind::Path] {
+            assert_eq!(project.resolve(None, kind).hud, HudMode::Hidden);
+        }
+        let game = Visuals::from_preset(&built_in_presets()[2]);
+        for kind in TakeKind::ALL {
+            assert_eq!(game.resolve(None, kind).hud, HudMode::Game);
+        }
+    }
+
+    #[test]
+    fn a_shots_own_look_ignores_show_on() {
+        // The project's switches don't reach it, nor do any it carries.
+        let nothing = ShowOn {
+            pov: false,
+            follow: false,
+            paths: false,
+        };
+        let mut project = frag_clip();
+        project.show_on = nothing;
+        let mut own = frag_clip();
+        own.show_on = nothing;
+        for kind in TakeKind::ALL {
+            assert_eq!(*project.resolve(Some(&own), kind), own.settings);
+        }
+        let own = Visuals::own_from_preset(&built_in_presets()[1]);
+        assert_eq!(own.show_on, ShowOn::ALL);
+        assert_eq!(own.label(&built_in_presets()), "Frag clip");
+    }
+
+    #[test]
+    fn a_copy_of_the_projects_look_shows_what_the_shot_showed() {
+        let project = frag_clip();
+        for kind in TakeKind::ALL {
+            let own = project.own_copy(kind);
+            assert_eq!(own.show_on, ShowOn::ALL);
+            assert_eq!(
+                project.resolve(Some(&own), kind),
+                project.resolve(None, kind)
+            );
+        }
+        assert_eq!(
+            project.own_copy(TakeKind::Pov).label(&built_in_presets()),
+            "Frag clip"
+        );
+        let hidden = project.own_copy(TakeKind::Path);
+        assert_eq!((&hidden.preset, &hidden.from), (&None, &None));
+    }
+
+    #[test]
+    fn nothing_to_hide_changes_nothing() {
+        // Clean has no HUD: no switch matters, for the look or its name.
+        let mut v = Visuals::new_project();
+        for kind in TakeKind::ALL {
+            assert!(!v.hides_hud(kind));
+            assert_eq!(*v.resolve(None, kind), v.settings);
+            assert_eq!(
+                v.project_line(&built_in_presets(), kind),
+                "Project's (Clean)"
+            );
+        }
+        v.show_on = ShowOn::ALL;
+        assert_eq!(v.project_label(&built_in_presets()), "Clean");
+        // A drawn crosshair shows in POV shots even with the HUD off.
+        v.settings.crosshair = CrosshairChoice::Drawn(Crosshair::default());
+        v.show_on = ShowOn {
+            pov: false,
+            follow: false,
+            paths: false,
+        };
+        assert!(v.hides_hud(TakeKind::Pov));
+        assert!(!v.hides_hud(TakeKind::Follow) && !v.hides_hud(TakeKind::Path));
+        assert!(
+            v.resolve(None, TakeKind::Pov)
+                .drawn_crosshair(true)
+                .is_none()
+        );
+        // And so does a radar that is always shown.
+        v.settings = VisualSettings {
+            radar: Radar::Shown,
+            ..VisualSettings::default()
+        };
+        assert_eq!(v.resolve(None, TakeKind::Path).radar, Radar::Hidden);
+    }
+
+    #[test]
+    fn the_inspector_says_when_the_hud_is_off() {
+        let presets = built_in_presets();
+        let v = frag_clip();
+        assert_eq!(
+            v.project_line(&presets, TakeKind::Pov),
+            "Project's (Frag clip)"
+        );
+        assert_eq!(
+            v.project_line(&presets, TakeKind::Path),
+            "Project's (Frag clip), HUD off for camera paths"
+        );
+        assert_eq!(
+            v.project_line(&presets, TakeKind::Follow),
+            "Project's (Frag clip), HUD off for follow shots"
+        );
+    }
+
+    #[test]
+    fn older_files_show_the_hud_on_every_kind() {
+        // Missing altogether, missing beside `settings`, and in part.
+        let old: Visuals = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.show_on, ShowOn::ALL);
+        let old: Visuals = serde_json::from_str(
+            r#"{"preset":"Frag clip","settings":{"hud":"CrosshairKillFeed","kill_feed":
+                {"highlight_pov":true,"only_pov_kills":true,"lifetime":null}}}"#,
+        )
+        .unwrap();
+        for kind in TakeKind::ALL {
+            assert_eq!(old.resolve(None, kind).hud, HudMode::CrosshairKillFeed);
+        }
+        // It isn't today's Frag clip, which hides it on two kinds.
+        assert_eq!(
+            old.project_label(&built_in_presets()),
+            "Frag clip (older version)"
+        );
+        let part: ShowOn = serde_json::from_str(r#"{"paths":false}"#).unwrap();
+        assert!(part.pov && part.follow && !part.paths);
+        let saved: VisualPreset =
+            serde_json::from_str(r#"{"name":"Mine","settings":{"hud":"KillFeed"}}"#).unwrap();
+        assert_eq!(saved.show_on, ShowOn::ALL);
+    }
+
+    #[test]
+    fn show_on_is_saved_and_all_on_is_left_out() {
+        let new = Visuals::new_project();
+        assert_eq!(new.show_on, ShowOn::NEW_PROJECT);
+        let text = serde_json::to_string(&new).unwrap();
+        assert!(text.contains(r#""show_on":{"pov":true,"follow":false,"paths":false}"#));
+        assert_eq!(serde_json::from_str::<Visuals>(&text).unwrap(), new);
+        let text = serde_json::to_string(&Visuals::default()).unwrap();
+        assert!(!text.contains("show_on"));
+        let mut p = built_in_presets().remove(1);
+        let text = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<VisualPreset>(&text).unwrap(), p);
+        p.show_on = ShowOn::ALL;
+        assert!(!serde_json::to_string(&p).unwrap().contains("show_on"));
     }
 
     #[test]

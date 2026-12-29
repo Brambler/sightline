@@ -5,6 +5,9 @@ members = [
     "crates/sightline-demo",
     "crates/sightline-hlae",
     "crates/sightline-source2",
+    "crates/sightline-addons",
+    "crates/sightline-addon-examples",
+    "crates/sightline-remote",
     "crates/sightline-app",
     "spikes/demo-spike",
 ]
@@ -13,6 +16,9 @@ default-members = [
     "crates/sightline-demo",
     "crates/sightline-hlae",
     "crates/sightline-source2",
+    "crates/sightline-addons",
+    "crates/sightline-addon-examples",
+    "crates/sightline-remote",
     "crates/sightline-app",
     "spikes/demo-spike",
 ]
@@ -29,6 +35,8 @@ sightline-core = { path = "crates/sightline-core" }
 sightline-demo = { path = "crates/sightline-demo" }
 sightline-hlae = { path = "crates/sightline-hlae" }
 sightline-source2 = { path = "crates/sightline-source2" }
+sightline-addons = { path = "crates/sightline-addons" }
+sightline-remote = { path = "crates/sightline-remote" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

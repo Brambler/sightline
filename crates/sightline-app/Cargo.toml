@@ -1,6 +1,6 @@
 [package]
 name = "sightline-app"
-version = "0.1.10"
+version = "0.2.0"
 description = "Sightline desktop app (Bevy + bevy_egui)."
 edition.workspace = true
 rust-version.workspace = true
@@ -16,8 +16,14 @@ sightline-core.workspace = true
 sightline-demo.workspace = true
 sightline-hlae.workspace = true
 sightline-source2.workspace = true
+sightline-addons.workspace = true
+sightline-remote.workspace = true
 anyhow.workspace = true
 serde.workspace = true
+# The add-on channel (research §28): JSON lines, the token, SHA-256 of the
+# program that connects. Both already in the workspace.
+serde_json.workspace = true
+ring.workspace = true
 ron.workspace = true
 bevy.workspace = true
 bevy_egui = { workspace = true, features = ["render", "default_fonts", "manage_clipboard"] }
@@ -38,6 +44,10 @@ winit = { version = "0.30.13", default-features = false }
 # no console window opens behind the app. Console output (--help, --render's
 # report) is then not shown; `cargo run` builds keep the console.
 windowed = []
+# For people who make add-ons, never for a release: every kind of add-on
+# (sharing too), and the list from a file (`addons_catalog`)
+# instead of the published one. `addons::ALL_ADDONS`.
+all-addons = []
 
 # The workspace's, but `deny` in place of `forbid`: `folder.rs` has one call
 # into Windows.
@@ -46,6 +56,10 @@ unsafe_code = "deny"
 
 [lints.clippy]
 dbg_macro = "warn"
+
+[dev-dependencies]
+serde_json.workspace = true
+ring.workspace = true
 
 [build-dependencies]
 embed-resource = "3.0.12"

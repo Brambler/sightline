@@ -2,8 +2,10 @@
 //! (`Document::list`, project version 5), not sorted by time. The batch
 //! records in the same list order (`record::render_order`). Overlapping
 //! takes remain independently selectable, even with identical in-points.
-use super::*;
+use sightline_hlae::play_list::Click;
 
+use super::*;
+use crate::preview::{Cs2View, Id, InCs2, Source, Want};
 pub(crate) use crate::project::Item;
 use crate::project::{ListRow, Row, Slot};
 
@@ -159,12 +161,35 @@ impl Review {
 }
 
 #[derive(Resource, Default)]
-pub(super) struct Sequence {
+pub(crate) struct Sequence {
     review: Option<Review>,
     queue: bool,
+    /// A click for the list in CS2, until `preview` has taken it.
+    pub(crate) ask: Option<Want>,
+    /// What `preview` says about it.
+    pub(crate) cs2: InCs2,
 }
 
 impl Sequence {
+    /// Play list or Play queue is running.
+    pub(crate) fn playing(&self) -> bool {
+        self.review.is_some()
+    }
+
+    /// The list the buttons are about now.
+    fn source(&self) -> Source {
+        if self.queue && self.cs2.queue_too {
+            Source::Queue
+        } else {
+            Source::List
+        }
+    }
+
+    /// With CS2 open the button plays there.
+    fn in_cs2(&self) -> bool {
+        self.cs2.open && (!self.queue || self.cs2.queue_too)
+    }
+
     fn stop(&mut self, playback: &mut Playback) {
         if self.review.take().is_some() {
             playback.playing = false;
@@ -179,8 +204,45 @@ impl Sequence {
     }
 }
 
+/// The same button while CS2 is open: the list plays there.
+fn cs2_button(ui: &mut egui::Ui, ed: &mut Editor) {
+    let playing = ed.sequence.cs2.playing;
+    let source = ed.sequence.source();
+    let (label, tip) = match (playing, source) {
+        (Some((at, of)), _) => (
+            format!("Playing in CS2 · {at}/{of}"),
+            "Stop the list in CS2",
+        ),
+        (None, Source::List) => (
+            "Play list in CS2".into(),
+            "Play every shot in CS2, one after the other, from the first",
+        ),
+        (None, Source::Queue) => (
+            "Play queue in CS2".into(),
+            "Play the ticked shots in CS2, one after the other, from the first",
+        ),
+    };
+    let button = egui::Button::new(label).selected(playing.is_some());
+    let on = playing.is_some() || ed.project.trial.is_none();
+    if ui
+        .add_enabled(on, button)
+        .on_hover_text(tip)
+        .on_disabled_hover_text("Assign the preview or keep the original first.")
+        .clicked()
+    {
+        ed.sequence.ask = Some(match playing {
+            Some(_) => Want::List(Click::Stop),
+            None => Want::PlayList(source, None),
+        });
+    }
+}
+
 pub(super) fn button(ui: &mut egui::Ui, tl: &Timeline, playback: &mut Playback, ed: &mut Editor) {
     let queue = ed.sequence.queue;
+    if ed.sequence.review.is_none() && (ed.sequence.cs2.playing.is_some() || ed.sequence.in_cs2()) {
+        cs2_button(ui, ed);
+        return;
+    }
     let label = if let Some(r) = &ed.sequence.review {
         format!("Pause · {}/{}", r.at + 1, r.takes.len())
     } else if queue {
@@ -643,11 +705,25 @@ enum FolderAct {
     Dropped,
 }
 
+/// ▶ in place of the number: CS2 shows this one.
+fn playing_mark(paint: &egui::Painter, c: egui::Pos2) {
+    paint.add(egui::Shape::convex_polygon(
+        vec![
+            c + vec2(-3.5, -5.0),
+            c + vec2(5.0, 0.0),
+            c + vec2(-3.5, 5.0),
+        ],
+        theme::OK,
+        Stroke::NONE,
+    ));
+}
+
 pub(super) fn show(
     ui: &mut egui::Ui,
     tl: Option<&Timeline>,
     playback: &mut Playback,
     bindings: &Bindings,
+    cs2: &Cs2View,
     ed: &mut Editor,
 ) {
     let rows = ed.doc.rows();
@@ -724,6 +800,7 @@ pub(super) fn show(
     let mut dragging: Option<Dragged> = ui.data(|d| d.get_temp(drag_id));
     let mut pick = None;
     let mut duplicate = None;
+    let mut play_from = None;
     let mut step = None;
     let mut into = None;
     let mut dropped = false;
@@ -836,6 +913,10 @@ pub(super) fn show(
                 )
             }
         };
+        let id = match item {
+            Item::Path(i) => Id::Path(ed.doc.paths[i].id),
+            Item::Shot(i) => Id::Shot(ed.doc.shots[i].id),
+        };
         let time = range
             .map(|(a, _)| shot_time(tl, rate, a))
             .unwrap_or_default();
@@ -874,18 +955,23 @@ pub(super) fn show(
                 if active { accent } else { muted },
             );
         } else {
-            paint.text(
-                rect.min + vec2(18.0, 16.0),
-                egui::Align2::CENTER_CENTER,
-                format!("{n:02}"),
-                egui::FontId::monospace(12.0),
-                if active { accent } else { muted },
-            );
+            if cs2.showing == Some(id) {
+                playing_mark(paint, rect.min + vec2(18.0, 16.0));
+            } else {
+                paint.text(
+                    rect.min + vec2(18.0, 16.0),
+                    egui::Align2::CENTER_CENTER,
+                    format!("{n:02}"),
+                    egui::FontId::monospace(12.0),
+                    if active { accent } else { muted },
+                );
+            }
             paint.circle_filled(rect.min + vec2(18.0, 36.0), 3.0, colour);
         }
-        for (y, label, value, color) in [
-            (16.0, name.as_str(), time, ui.visuals().text_color()),
-            (36.0, camera.as_str(), duration, muted),
+        let mark = cs2.marks.get(&id);
+        for (y, label, value, color, mark) in [
+            (16.0, name.as_str(), time, ui.visuals().text_color(), mark),
+            (36.0, camera.as_str(), duration, muted, None),
         ] {
             let right = paint.text(
                 rect.right_top() + vec2(-7.0, y),
@@ -894,10 +980,15 @@ pub(super) fn show(
                 egui::FontId::monospace(11.0),
                 muted,
             );
+            let mut end = right.left();
+            if mark.is_some() {
+                end -= 8.0;
+                paint.circle_filled(egui::pos2(end, rect.top() + y), 3.0, theme::WARN);
+                end -= 3.0;
+            }
             let mut job = runs(ui, &[(label, color)]);
-            job.wrap = egui::text::TextWrapping::truncate_at_width(
-                (right.left() - rect.left() - 38.0).max(1.0),
-            );
+            job.wrap =
+                egui::text::TextWrapping::truncate_at_width((end - rect.left() - 38.0).max(1.0));
             let text = paint.layout_job(job);
             paint.galley(
                 rect.min + vec2(32.0, y - text.size().y * 0.5),
@@ -909,7 +1000,8 @@ pub(super) fn show(
             || "No keys".into(),
             |(a, b)| format!("Ticks {}–{}", a.round(), b.round()),
         );
-        let response = response.on_hover_text(format!("{name}\n{camera}\n{tips}"));
+        let mark = mark.map_or(String::new(), |m| format!("\n{}", m.tip()));
+        let response = response.on_hover_text(format!("{name}\n{camera}\n{tips}{mark}"));
         if response.clicked() {
             pick = Some(item);
         }
@@ -942,6 +1034,19 @@ pub(super) fn show(
                         }
                     }
                 });
+            }
+            ui.separator();
+            if ui
+                .add_enabled(
+                    ed.project.trial.is_none(),
+                    egui::Button::new("Play from here in CS2"),
+                )
+                .on_hover_text("Play this shot and the ones after it in CS2; opens CS2 if it isn't")
+                .on_disabled_hover_text("Assign the preview or keep the original first.")
+                .clicked()
+            {
+                play_from = Some(item);
+                ui.close();
             }
             if let Item::Path(i) = item {
                 ui.separator();
@@ -1033,6 +1138,13 @@ pub(super) fn show(
     }
     if let Some((item, down)) = step {
         ed.doc.move_step(item, down);
+    }
+    if let Some(item) = play_from {
+        let id = match item {
+            Item::Path(i) => Id::Path(ed.doc.paths[i].id),
+            Item::Shot(i) => Id::Shot(ed.doc.shots[i].id),
+        };
+        ed.sequence.ask = Some(Want::PlayList(ed.sequence.source(), Some(id)));
     }
     if let Some(i) = duplicate {
         editor::duplicate_path(&mut ed.doc, &mut ed.sel, i);
@@ -1142,7 +1254,7 @@ mod tests {
     fn review_stops_on_workspace_switch_and_does_not_stop_free_playback() {
         let mut s = Sequence {
             review: Some(review(Path(1), 14.)),
-            queue: false,
+            ..default()
         };
         let mut playback = Playback {
             playing: true,
@@ -1299,5 +1411,122 @@ mod tests {
         doc.shots.clear();
         doc.paths.truncate(1);
         assert_eq!(neighbours(&doc, &sel), None);
+    }
+
+    /// The amber dots and green triangles the list draws, by height, and the
+    /// numbers in front of the rows.
+    #[derive(Default)]
+    struct Drawn {
+        dots: Vec<egui::Pos2>,
+        triangles: Vec<egui::Pos2>,
+        texts: Vec<(String, Rect)>,
+    }
+
+    impl Drawn {
+        fn add(&mut self, s: &egui::Shape) {
+            match s {
+                egui::Shape::Circle(c) if c.fill == theme::WARN => self.dots.push(c.center),
+                egui::Shape::Path(p) if p.fill == theme::OK && p.points.len() == 3 => {
+                    self.triangles.push(p.points[0]);
+                }
+                egui::Shape::Text(t) => {
+                    let place = t.galley.rect.translate(t.pos.to_vec2());
+                    self.texts.push((t.galley.text().to_owned(), place));
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| self.add(s)),
+                _ => {}
+            }
+        }
+
+        fn row(&self, name: &str) -> Rect {
+            let found = self.texts.iter().find(|(t, _)| t == name);
+            found.unwrap_or_else(|| panic!("no row {name:?}")).1
+        }
+    }
+
+    /// Two paths and a shot in a list this wide.
+    fn drawn(width: f32, cs2: &Cs2View) -> Drawn {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut doc = Document::default();
+        for name in ["Smoke flank", "Long"] {
+            let mut path = CameraPath::new(name);
+            for t in [10, 90] {
+                let at = Tick::from_int(t);
+                path.insert(CameraKey::from_euler(at, [0.; 3], Default::default(), 90.0));
+            }
+            doc.paths.push(path);
+        }
+        let (a, b) = (Tick::from_int(100), Tick::from_int(200));
+        doc.shots.push(PovShot::new("Entry", 1, a, b));
+        doc.tidy(None);
+        let mut world = World::new();
+        world.insert_resource(doc);
+        world.insert_resource(crate::key_preview::KeyPreview::for_tests());
+        world.insert_resource(crate::wall_check::WallCheck::new(true));
+        world.init_resource::<History>();
+        world.init_resource::<Selection>();
+        world.init_resource::<ProjectState>();
+        world.init_resource::<PathView>();
+        world.init_resource::<PathPreview>();
+        world.init_resource::<crate::editor::CurveHover>();
+        world.init_resource::<angles::Angles>();
+        world.init_resource::<Sequence>();
+        world.init_resource::<crate::editor::Clipboard>();
+        world.init_resource::<crate::impact::Impacts>();
+        let cs2 = cs2.clone();
+        let list = move |mut ed: Editor| {
+            let ctx = egui::Context::default();
+            let mut drawn = Drawn::default();
+            // The first passes only measure.
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 400.0))),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    let (mut playback, keys) = (Playback::default(), Bindings::default());
+                    show(ui, None, &mut playback, &keys, &cs2, &mut ed);
+                });
+                out.textures_delta.clear();
+                drawn = Drawn::default();
+                out.shapes.iter().for_each(|s| drawn.add(&s.shape));
+            }
+            drawn
+        };
+        world.run_system_once(list).unwrap()
+    }
+
+    #[test]
+    fn rows_show_what_cs2_plays_and_what_it_does_not_have() {
+        use crate::preview::Mark;
+        let none = drawn(300.0, &Cs2View::default());
+        assert!(none.dots.is_empty() && none.triangles.is_empty());
+
+        let mut cs2 = Cs2View {
+            showing: Some(Id::Path(1)),
+            ..Cs2View::default()
+        };
+        cs2.marks.insert(Id::Path(2), Mark::Changed);
+        cs2.marks.insert(Id::Shot(1), Mark::New);
+        for width in [300.0, 200.0] {
+            let seen = drawn(width, &cs2);
+            let level = |a: f32, b: f32| (a - b).abs() < 8.0;
+            let [playing] = seen.triangles[..] else {
+                panic!("{:?}", seen.triangles);
+            };
+            assert!(level(playing.y, seen.row("Smoke flank").center().y));
+            assert_eq!(seen.dots.len(), 2);
+            for (dot, name) in seen.dots.iter().zip(["Long", "Entry"]) {
+                let name = seen.row(name);
+                assert!(level(dot.y, name.center().y));
+                // Beside the name, never on it, and inside the row.
+                assert!(name.right() < dot.x - 3.0 && dot.x < width);
+            }
+        }
+
+        // The one that plays can be marked too.
+        cs2.marks.insert(Id::Path(1), Mark::Changed);
+        let seen = drawn(300.0, &cs2);
+        assert_eq!((seen.dots.len(), seen.triangles.len()), (3, 1));
     }
 }

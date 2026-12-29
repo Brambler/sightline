@@ -1,5 +1,5 @@
 //! The Settings window (Phase 5): File > Settings, Ctrl+, or the start
-//! screen. Four pages, all saved to the user's settings file
+//! screen. Its pages, all but Add-ons (`addons`) saved to the user's settings file
 //! (`settings::UserSettingsFile`, `%APPDATA%\Sightline\settings.ron`):
 //!
 //! - Paths: HLAE, Steam, cs2.exe, Source2Viewer-CLI, map folder and render
@@ -65,6 +65,7 @@ fn settings_window(
     keys: Res<ButtonInput<KeyCode>>,
     cfg: Res<AppConfig>,
     mut commands: bevy::prelude::MessageWriter<AppCommand>,
+    mut addons: ResMut<crate::addons::AddonPage>,
 ) -> bevy::prelude::Result {
     if !windows.settings {
         state.search.clear();
@@ -185,6 +186,11 @@ fn settings_window(
                     "Play in CS2",
                     crate::preview::settings_match(&query),
                 ),
+                (
+                    SettingsPage::Addons,
+                    "Add-ons",
+                    crate::addons::settings_match(&query),
+                ),
             ];
             let Some(&(first, _, _)) = pages.iter().find(|entry| entry.2) else {
                 ui.weak("No settings match. Try a key, path or preset name.");
@@ -236,6 +242,7 @@ fn settings_window(
                                 save |=
                                     crate::preview::settings_page(ui, &mut user.settings.preview)
                             }
+                            SettingsPage::Addons => crate::addons::page(ui, &mut addons),
                         });
                 });
             });

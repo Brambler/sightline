@@ -63,7 +63,7 @@ pub const HULL_RADIUS: f64 = 16.0;
 const VIEW_ARROW: f64 = 48.0;
 /// Approximate on-screen sizes for grenade effects (visual only).
 const GRENADE_RADIUS: f64 = 6.0;
-const SMOKE_RADIUS: f64 = 144.0;
+pub(crate) use sightline_demo::impact::SMOKE_RADIUS;
 const FIRE_RADIUS: f64 = 120.0;
 /// Ring drawn where a grenade's flight ended.
 const LANDING_RADIUS: f64 = 12.0;
@@ -356,7 +356,10 @@ pub(crate) fn update_players(
     assets: Res<Assets3d>,
     view: Res<PathView>,
     preview: Option<Res<crate::key_preview::KeyPreview>>,
-    angles: Option<Res<crate::ui::angles::Angles>>,
+    (angles, remote): (
+        Option<Res<crate::ui::angles::Angles>>,
+        Option<Res<crate::remote::RemoteHide>>,
+    ),
     mut poses: Local<Vec<PlayerPose>>,
     mut bodies: Query<(
         &PlayerBody,
@@ -382,7 +385,10 @@ pub(crate) fn update_players(
             mat.0 = want;
         }
         // The shared aim arrow starts exactly in the lens of an eyes camera.
-        if Some(body.0) == hidden || angles.as_ref().is_some_and(|a| a.eyes == Some(body.0)) {
+        if Some(body.0) == hidden
+            || angles.as_ref().is_some_and(|a| a.eyes == Some(body.0))
+            || remote.as_ref().is_some_and(|r| r.0 == Some(body.0))
+        {
             continue;
         }
         let eye = pose.eye();

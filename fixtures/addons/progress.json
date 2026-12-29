@@ -1,0 +1,11 @@
+{
+  "status": "working",
+  "step": "Rendering",
+  "message": "",
+  "run": "run-1798106400250-4242-0",
+  "done": 2,
+  "total": 4,
+  "seconds_left": 3.5,
+  "latest": "versions/001-example/frames/00002.png",
+  "version": "001-example"
+}

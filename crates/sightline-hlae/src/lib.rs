@@ -16,6 +16,8 @@
 //! - [`output`]: output formats (HLAE presets), frame files, size
 //!   estimates and free space (Phase 6).
 //! - [`patch`]: the installed game's patch against a demo's (warn only).
+//! - [`play_list`]: playing a list of shots one after the other in CS2: what
+//!   to send next.
 //! - [`preview`]: Play in CS2, a CS2 that stays open and shows shots
 //!   without recording (research §27).
 //! - [`pgp`]: the OpenPGP subset that checks HLAE_Setup.exe's detached
@@ -41,6 +43,7 @@ pub mod look_test;
 pub mod output;
 pub mod patch;
 pub mod pgp;
+pub mod play_list;
 pub mod preview;
 pub mod render;
 pub mod reshade;

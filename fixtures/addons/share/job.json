@@ -1,0 +1,32 @@
+{
+  "format": "sightline-render-job",
+  "version": 2,
+  "blender": "5.3.1",
+  "engine": "cycles",
+  "way": "cuda",
+  "scene": "inputs/versions/001/scene.blend",
+  "frames_id": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+  "frames": [
+    2,
+    1,
+    3,
+    4
+  ],
+  "fps": 30,
+  "size": [
+    960,
+    540
+  ],
+  "inputs": [
+    {
+      "path": "inputs/versions/001/scene.blend",
+      "size": 1234,
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    },
+    {
+      "path": "inputs/base/textures/wall-01.png",
+      "size": 567,
+      "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    }
+  ]
+}

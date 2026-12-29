@@ -22,7 +22,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::time::Tick;
-use crate::visuals::Visuals;
+use crate::visuals::{TakeKind, Visuals};
 
 /// SteamID64 of account id 0 (individual, public universe): account id =
 /// SteamID64 - this (research §22.1, Valve's SteamID page).
@@ -99,6 +99,15 @@ impl PovShot {
     /// A follow shot (the camera hangs off the player) rather than their eyes.
     pub fn is_follow(&self) -> bool {
         self.follow.is_some()
+    }
+
+    /// Which of the project's "Show on" kinds this shot is.
+    pub fn take_kind(&self) -> TakeKind {
+        if self.is_follow() {
+            TakeKind::Follow
+        } else {
+            TakeKind::Pov
+        }
     }
 
     /// CS2's account id for the player (`spec_lock_to_accountid`), if the

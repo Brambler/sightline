@@ -339,7 +339,7 @@ fn start_screen(
         return Ok(());
     }
     // Don't stack a second modal over Save changes while switching projects.
-    if guard.prompt.is_some() {
+    if guard.asks() {
         return Ok(());
     }
     let mut demos = library.demos.unwrap_or(user.settings.recent.is_empty());

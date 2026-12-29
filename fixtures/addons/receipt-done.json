@@ -1,0 +1,31 @@
+{
+  "format": "sightline-render-receipt",
+  "version": 2,
+  "status": "done",
+  "producer": {
+    "id": "example-renderer",
+    "version": "0.1.0"
+  },
+  "frames": {
+    "done": 4,
+    "of": 4
+  },
+  "picture": "frames/00004.png",
+  "name": "Dark",
+  "by": "",
+  "note": "",
+  "look": {
+    "tint": {
+      "id": "dark",
+      "label": "Dark"
+    },
+    "frame": {
+      "id": "none",
+      "label": "None"
+    }
+  },
+  "actions": [
+    "note",
+    "save"
+  ]
+}

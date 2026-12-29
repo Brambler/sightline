@@ -32,6 +32,7 @@
 //! ```
 
 use sightline_core::names::PlayerNames;
+use std::borrow::{Borrow, Cow};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,8 +45,8 @@ use sightline_core::quat::Quaternion;
 use sightline_core::time::{Tick, TickRate};
 pub use sightline_core::visuals::HudMode;
 use sightline_core::visuals::{
-    DEFAULT_FIXED_EXPOSURE, DepthOfField, EXPOSURE_RANGE, Exposure, Hand, Radar, Sky,
-    VisualSettings, Visuals, sky_material_ok,
+    DEFAULT_FIXED_EXPOSURE, DepthOfField, EXPOSURE_RANGE, Exposure, Hand, Radar, ShowOn, Sky,
+    TakeKind, VisualSettings, Visuals, sky_material_ok,
 };
 
 use crate::Cs2CommandLine;
@@ -310,6 +311,16 @@ pub fn look_for(v: &VisualSettings, pov: Option<u64>, eyes: bool) -> ShotLook {
                 "mirv_deathmsg filter clear",
             );
         }
+        // No condition, so it applies to every kill. CS2 shows a user id
+        // of -1 as "no assister". Never an `x` SteamID here:
+        // HLAE turns one it can't find into 0, which can be a real player.
+        // Checked in CS2 on 2026-12-29 (research §22.13).
+        if v.kill_feed.hide_assists {
+            cmd(
+                "mirv_deathmsg filter add assisterId=-1 assistedflash=0".into(),
+                "mirv_deathmsg filter clear",
+            );
+        }
         if let Some(t) = v.kill_feed.lifetime.filter(|t| t.is_finite() && *t > 0.0) {
             cmd(
                 format!("mirv_deathmsg lifetime {t}"),
@@ -446,6 +457,8 @@ impl From<RenderSettingsRaw> for RenderSettings {
     fn from(r: RenderSettingsRaw) -> Self {
         let visuals = r.visuals.0.unwrap_or_else(|| Visuals {
             preset: None,
+            from: None,
+            show_on: ShowOn::default(),
             settings: VisualSettings {
                 hud: r.hud,
                 hide_xray: r.hide_xray,
@@ -535,10 +548,24 @@ impl RenderSettings {
         self.width as f32 / self.height.max(1) as f32
     }
 
-    /// The visual settings a shot renders with: its own, else these
-    /// settings'.
-    pub fn visuals_of<'a>(&'a self, own: Option<&'a Visuals>) -> &'a VisualSettings {
-        &own.unwrap_or(&self.visuals).settings
+    /// The visual settings a `kind` shot renders with: its own, else these
+    /// settings', without a HUD where "Show on" is off
+    /// ([`Visuals::resolve`]).
+    pub fn visuals_of<'a>(
+        &'a self,
+        own: Option<&'a Visuals>,
+        kind: TakeKind,
+    ) -> Cow<'a, VisualSettings> {
+        self.visuals.resolve(own, kind)
+    }
+
+    /// What a new project starts with. Not `default()`, which stands for
+    /// what an older file leaves out ([`Visuals::new_project`]).
+    pub fn new_project() -> Self {
+        Self {
+            visuals: Visuals::new_project(),
+            ..Self::default()
+        }
     }
 }
 
@@ -653,10 +680,10 @@ impl ShotKind {
     }
 
     /// The visual settings this take records with.
-    pub fn visuals_in<'a>(&'a self, settings: &'a RenderSettings) -> &'a VisualSettings {
+    pub fn visuals_in<'a>(&'a self, settings: &'a RenderSettings) -> Cow<'a, VisualSettings> {
         match self {
-            Self::Path(p) => settings.visuals_of(p.visuals.as_ref()),
-            Self::Pov(s) => settings.visuals_of(s.visuals.as_ref()),
+            Self::Path(p) => settings.visuals_of(p.visuals.as_ref(), TakeKind::Path),
+            Self::Pov(s) => settings.visuals_of(s.visuals.as_ref(), s.take_kind()),
         }
     }
 }
@@ -711,8 +738,8 @@ impl RenderJob {
         shot.hold = true;
         let xml = campath::write_campath(&shot, rate)?;
         let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
-        let preroll_tick = preroll_tick(first, settings.preroll_ticks);
-        let visuals = settings.visuals_of(path.visuals.as_ref());
+        let preroll_tick = preroll_tick(first, path_preroll(settings.preroll_ticks, path.roam));
+        let visuals = settings.visuals_of(path.visuals.as_ref(), TakeKind::Path);
         let mut config = ShotConfig {
             dir: dir.to_string_lossy().into_owned(),
             shot: file(SHOT),
@@ -728,7 +755,8 @@ impl RenderJob {
             lead_in: LEAD_IN_FRAMES / settings.fps,
             audio: settings.path_audio,
             pov: None,
-            look: look(visuals, None),
+            roam: path.roam,
+            look: look(&visuals, None),
         };
         if reshade {
             switch_reshade(&mut config.look, visuals.dof.on);
@@ -777,7 +805,7 @@ impl RenderJob {
         }
         let file = |name: &str| dir.join(name).to_string_lossy().into_owned();
         let preroll_tick = preroll_tick(pov.start, settings.preroll_ticks);
-        let visuals = settings.visuals_of(pov.visuals.as_ref());
+        let visuals = settings.visuals_of(pov.visuals.as_ref(), pov.take_kind());
         let mut config = ShotConfig {
             dir: dir.to_string_lossy().into_owned(),
             shot: String::new(),
@@ -797,7 +825,8 @@ impl RenderJob {
                 fov: pov.fov,
                 follow: pov.follow,
             }),
-            look: look_for(visuals, Some(pov.player), !pov.is_follow()),
+            roam: false,
+            look: look_for(&visuals, Some(pov.player), !pov.is_follow()),
         };
         let dof = reshade && visuals.dof.on;
         if reshade {
@@ -820,7 +849,7 @@ impl RenderJob {
     /// a path keeps its whole campath, so HLAE's curve is the same.
     fn set_window(&mut self, window: (Tick, Tick), rate: TickRate, preroll: u32) -> Result<()> {
         let (start, end) = window;
-        self.shot.preroll_tick = preroll_tick(start, preroll);
+        self.shot.preroll_tick = preroll_tick(start, path_preroll(preroll, self.shot.roam));
         self.shot.start_tick = start.0;
         self.shot.start_time = rate.seconds(start);
         self.shot.end_time = rate.seconds(end);
@@ -986,14 +1015,15 @@ pub const DOF_MISMATCH: &str = "shots with different depth of field need separat
 /// The depth of field a launch loads ReShade with: the one every shot with
 /// it on shares (values as used, [`DepthOfField::sanitized`]), `None` when
 /// no shot has it on. An error when two shots differ ([`DOF_MISMATCH`]).
-pub fn batch_dof<'a>(
-    looks: impl IntoIterator<Item = &'a VisualSettings>,
+pub fn batch_dof(
+    looks: impl IntoIterator<Item = impl Borrow<VisualSettings>>,
 ) -> Result<Option<DepthOfField>> {
     let mut found: Option<DepthOfField> = None;
     for d in looks
         .into_iter()
-        .filter(|v| v.dof.on)
-        .map(|v| v.dof.sanitized())
+        .map(|v| v.borrow().dof)
+        .filter(|d| d.on)
+        .map(|d| d.sanitized())
     {
         match found {
             None => found = Some(d),
@@ -1142,7 +1172,7 @@ impl RenderBatch {
         }
         let shots = jobs;
         let mut cvars = commands.cvars();
-        if shots.iter().any(|s| s.shot.pov.is_some()) {
+        if shots.iter().any(|s| s.shot.pov.is_some() || s.shot.roam) {
             for c in POV_CVARS {
                 if !cvars.iter().any(|n| n == c) {
                     cvars.push(c.to_string());
@@ -1562,6 +1592,15 @@ fn preroll_tick(first: Tick, preroll: u32) -> i64 {
         .max(0)
 }
 
+/// The least pre-roll of a path that roams first (the default pre-roll): the
+/// spectator has to have left the player before the first recorded frame.
+const ROAM_PREROLL: u32 = 128;
+
+/// A path's pre-roll: the user's, but long enough for one that roams.
+fn path_preroll(asked: u32, roam: bool) -> u32 {
+    if roam { asked.max(ROAM_PREROLL) } else { asked }
+}
+
 /// How far apart two poses are.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PoseError {
@@ -1796,6 +1835,7 @@ fn failure_text(code: &str) -> String {
         "pov-dead" => "the POV shot's player died during the shot".into(),
         "pov-check" => "the POV shot's per-frame check failed".into(),
         "follow-roam" => "the spectator did not start roaming before the follow shot".into(),
+        "path-roam" => "the spectator did not start roaming before the impact shot".into(),
         "follow-mode" => "CS2 went into the player's eyes during the follow shot".into(),
         "follow-target" => "the follow shot's player had no body to follow".into(),
         "follow-check" => "the follow shot's per-frame check failed".into(),
@@ -1929,6 +1969,7 @@ mod tests {
             [
                 "mirv_deathmsg localPlayer x7",
                 "mirv_deathmsg filter add attackerMatch=!x7 block=1",
+                "mirv_deathmsg filter add assisterId=-1 assistedflash=0",
                 "mirv_deathmsg lifetime 4.5",
                 "mirv_deathmsg lifetimeMod 1",
                 "mirv_viewmodel set 2 2.5 -2 68 1",
@@ -1948,12 +1989,14 @@ mod tests {
         // No flash runs before the seek, which resends the flash alpha.
         assert_eq!(l.seek_commands, ["mirv_noflash 1"]);
         assert_eq!(l.seek_undo, ["mirv_noflash 0"]);
-        // A camera path has no player: nobody highlighted, no filter or gun.
+        // A camera path has no player: nobody highlighted, every kill shown
+        // (still without assists), no gun.
         let l = look(&frag, None);
         assert_eq!(
             l.commands,
             [
                 "mirv_deathmsg localPlayer x1",
+                "mirv_deathmsg filter add assisterId=-1 assistedflash=0",
                 "mirv_deathmsg lifetime 4.5",
                 "mirv_deathmsg lifetimeMod 1",
             ]
@@ -2002,6 +2045,80 @@ mod tests {
     }
 
     #[test]
+    fn hide_assists_adds_one_rule_wherever_the_kill_feed_shows() {
+        const HIDE: &str = "mirv_deathmsg filter add assisterId=-1 assistedflash=0";
+        const ONLY: &str = "mirv_deathmsg filter add attackerMatch=!x7 block=1";
+        const CLEAR: &str = "mirv_deathmsg filter clear";
+        // POV, follow and path shots.
+        let shots = [(Some(7), true), (Some(7), false), (None, false)];
+        for hud in HudMode::ALL {
+            for (pov, eyes) in shots {
+                for only in [false, true] {
+                    for highlight in [false, true] {
+                        let mut v = VisualSettings {
+                            hud,
+                            ..VisualSettings::default()
+                        };
+                        v.kill_feed.only_pov_kills = only;
+                        v.kill_feed.highlight_pov = highlight;
+                        let off = look_for(&v, pov, eyes);
+                        v.kill_feed.hide_assists = true;
+                        let on = look_for(&v, pov, eyes);
+                        let what = format!("{hud:?} {pov:?} {eyes} {only} {highlight}");
+                        if hud == HudMode::Hidden {
+                            assert_eq!(on, off, "{what}");
+                            continue;
+                        }
+                        // Off: as before the option.
+                        let only = only && pov.is_some();
+                        let who = if highlight { pov.unwrap_or(1) } else { 1 };
+                        let local = format!("mirv_deathmsg localPlayer x{who}");
+                        let mut want = vec![local.as_str()];
+                        want.extend(only.then_some(ONLY));
+                        assert_eq!(off.commands, want, "{what}");
+                        assert_eq!(off.undo.iter().any(|u| u == CLEAR), only, "{what}");
+                        // On: one more rule, and still one undo for both.
+                        want.push(HIDE);
+                        assert_eq!(on.commands, want, "{what}");
+                        assert_eq!(
+                            on.undo,
+                            ["mirv_deathmsg localPlayer default", CLEAR],
+                            "{what}"
+                        );
+                        // Nothing else about the shot changes.
+                        assert_eq!(on.options, off.options, "{what}");
+                        assert_eq!(on.seek_commands, off.seek_commands, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_kind_without_the_kill_feed_gets_no_assist_rule() {
+        use sightline_core::visuals::{ShowOn, TakeKind, built_in_presets};
+        let frag = built_in_presets()
+            .into_iter()
+            .find(|p| p.name == "Frag clip")
+            .unwrap();
+        let mut v = Visuals::from_preset(&frag);
+        v.show_on = ShowOn {
+            pov: true,
+            follow: false,
+            paths: false,
+        };
+        let has_rule = |kind, pov, eyes| {
+            look_for(&v.resolve(None, kind), pov, eyes)
+                .commands
+                .iter()
+                .any(|c| c.contains("assisterId"))
+        };
+        assert!(has_rule(TakeKind::Pov, Some(7), true));
+        assert!(!has_rule(TakeKind::Follow, Some(7), false));
+        assert!(!has_rule(TakeKind::Path, None, false));
+    }
+
+    #[test]
     fn each_shot_gets_its_own_look() {
         let root = temp_root("looks");
         let mut s = RenderSettings::default();
@@ -2015,8 +2132,8 @@ mod tests {
         // A path's own visuals win over the project's.
         let mut own = Visuals::default();
         own.settings.sky = Sky::Off;
-        assert_eq!(s.visuals_of(Some(&own)).sky, Sky::Off);
-        assert_eq!(s.visuals_of(None).sky, Sky::Map);
+        assert_eq!(s.visuals_of(Some(&own), TakeKind::Path).sky, Sky::Off);
+        assert_eq!(s.visuals_of(None, TakeKind::Path).sky, Sky::Map);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2079,6 +2196,97 @@ mod tests {
         let back: RenderSettings =
             serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn older_render_settings_show_the_hud_on_every_kind() {
+        // No visuals at all, visuals without the field, and nothing.
+        for old in [
+            r#"{"hud":"KillFeed"}"#,
+            r#"{"visuals":{"preset":null,"settings":{"hud":"KillFeed"}}}"#,
+        ] {
+            let s: RenderSettings = serde_json::from_str(old).unwrap();
+            for kind in TakeKind::ALL {
+                assert_eq!(s.visuals_of(None, kind).hud, HudMode::KillFeed, "{old}");
+            }
+        }
+        let s: RenderSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(s.visuals.show_on, ShowOn::ALL);
+        // A new project has its own start, and keeps it when saved.
+        let new = RenderSettings::new_project();
+        assert_eq!(new.visuals.show_on, ShowOn::NEW_PROJECT);
+        let back: RenderSettings =
+            serde_json::from_str(&serde_json::to_string(&new).unwrap()).unwrap();
+        assert_eq!(back, new);
+        let rest = RenderSettings {
+            visuals: Visuals::default(),
+            ..new
+        };
+        assert_eq!(rest, RenderSettings::default(), "nothing else differs");
+    }
+
+    #[test]
+    fn show_on_decides_what_each_kind_records() {
+        use sightline_core::visuals::{CrosshairChoice, built_in_presets};
+        let root = temp_root("show-on");
+        let mut s = RenderSettings::new_project();
+        s.visuals = Visuals::from_preset(&built_in_presets()[1]);
+        s.visuals.settings.radar = Radar::Shown;
+        s.visuals.settings.no_fog = true;
+        s.visuals.settings.crosshair = CrosshairChoice::Drawn(sightline_core::Crosshair::default());
+        let mut follow = pov("Follow", 2500, 2800);
+        follow.follow = Some(sightline_core::FollowCamera::default());
+        let mut own = path_at("Own", 5000);
+        own.visuals = Some(Visuals::own_from_preset(&built_in_presets()[1]));
+        let record = |s: &RenderSettings| {
+            RenderBatch::prepare(
+                &[path_at("Path", 4000), own.clone()],
+                &[pov("Eyes", 1500, 1800), follow.clone()],
+                TickRate::CS2_DEMO,
+                Path::new("demo.dem"),
+                s,
+                &root,
+            )
+            .unwrap()
+            .shots
+            .into_iter()
+            .map(|j| j.shot.look)
+            .collect::<Vec<_>>()
+        };
+        let cvar =
+            |l: &ShotLook, name: &str| l.options.iter().find(|o| o.name == name).map(|o| o.value);
+        let deaths = |l: &ShotLook| l.commands.iter().any(|c| c.starts_with("mirv_deathmsg"));
+
+        let looks = record(&s);
+        let [eyes, behind, path, own_path] = &looks[..] else {
+            panic!("{} shots", looks.len());
+        };
+        // The POV shot: only that player's kills, the radar, a crosshair.
+        assert!(eyes.commands.contains(
+            &"mirv_deathmsg filter add attackerMatch=!x76561197960265750 block=1".to_string()
+        ));
+        assert_eq!(cvar(eyes, RADAR_CVAR), Some(1.0));
+        assert!(eyes.crosshair.is_some());
+        // The kinds that are off: no HUD, kill feed, radar or crosshair,
+        // but the rest of the look.
+        for l in [behind, path] {
+            assert_eq!(cvar(l, DRAW_HUD_CVAR), Some(0.0));
+            assert_eq!(cvar(l, DEATH_NOTICES_CVAR), Some(-1.0));
+            assert_eq!(cvar(l, RADAR_CVAR), Some(-1.0));
+            assert!(!deaths(l) && l.crosshair.is_none() && l.hide_alerts);
+            assert_eq!(cvar(l, FOG_ENABLE_CVAR), Some(0.0));
+        }
+        // A path's own look ignores the switches.
+        assert!(deaths(own_path));
+        assert_eq!(cvar(own_path, DRAW_HUD_CVAR), Some(1.0));
+
+        // All on, as in an older project: every kind shows it.
+        s.visuals.show_on = Default::default();
+        for l in record(&s) {
+            assert!(deaths(&l));
+            assert_ne!(cvar(&l, DEATH_NOTICES_CVAR), Some(-1.0));
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2308,6 +2516,49 @@ mod tests {
         };
         assert!(wide.validate().is_ok());
         assert!((wide.aspect() - 16.0 / 9.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_roaming_path_is_prepared_as_one() {
+        let root = temp_root("roam");
+        let mut impact = path_at("Impact", 2000);
+        impact.roam = true;
+        let batch = RenderBatch::prepare(
+            &[impact, path_at("Plain", 5000)],
+            &[],
+            TickRate::CS2_DEMO,
+            Path::new("demo.dem"),
+            &RenderSettings::default(),
+            &root,
+        )
+        .unwrap();
+        let roams: Vec<_> = batch.shots.iter().map(|s| s.shot.roam).collect();
+        assert_eq!(roams, [true, false]);
+        // The spectator cvars it sets are put back at the end.
+        for c in POV_CVARS {
+            assert!(batch.script.cvars.iter().any(|n| n == c), "{c}");
+        }
+        // Roaming takes a moment, so its pre-roll has a lower bound.
+        let short = RenderSettings {
+            preroll_ticks: 8,
+            ..RenderSettings::default()
+        };
+        let mut impact = path_at("Impact", 2000);
+        impact.roam = true;
+        let batch = RenderBatch::prepare(
+            &[impact, path_at("Plain", 5000)],
+            &[],
+            TickRate::CS2_DEMO,
+            Path::new("demo.dem"),
+            &short,
+            &root,
+        )
+        .unwrap();
+        let from: Vec<_> = batch.shots.iter().map(|s| s.shot.preroll_tick).collect();
+        assert_eq!(from, [2000 - 128, 5000 - 8]);
+        assert_eq!((path_preroll(300, true), path_preroll(8, true)), (300, 128));
+        assert!(!failure_text("path-roam").contains("the render script stopped"));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

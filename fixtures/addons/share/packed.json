@@ -1,0 +1,11 @@
+{
+  "format": "sightline-share-packed",
+  "version": 2,
+  "drawing": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+  "way": "cuda",
+  "missing": [
+    2,
+    3,
+    4
+  ]
+}

@@ -10,11 +10,14 @@
 //! and colour grade show only in the render, and the viewport's mock-up
 //! says so.
 
+use std::borrow::Cow;
+
 use bevy_egui::egui::{self, Color32, FontId, Painter, Pos2, Rect, Stroke, pos2, vec2};
 use sightline_core::names::PlayerNames;
-use sightline_core::visuals::{HudMode, KillFeed, Radar};
+use sightline_core::visuals::{HudMode, KillFeed, Radar, TakeKind, Visuals};
 use sightline_core::{Crosshair, VisualSettings};
 use sightline_demo::{KillEvent, Player, Team, Timeline};
+use sightline_hlae::render::RenderSettings;
 
 use crate::camera::{PathView, ViewMode};
 use crate::editor::{self, Selection};
@@ -55,14 +58,30 @@ const NAME_CHARS: usize = 16;
 const MIN_TEXT: f32 = 7.0;
 
 /// What the shown camera records, for the mock-up.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Shown<'a> {
-    pub visuals: &'a VisualSettings,
+    pub visuals: Cow<'a, VisualSettings>,
     /// The POV shot's player (index into the timeline's players); `None`
     /// for a camera path.
     pub pov: Option<u16>,
     /// Through the player's eyes (not a follow shot or a path).
     pub eyes: bool,
+}
+
+impl<'a> Shown<'a> {
+    /// What a `kind` shot shows: its `own` look, or the project's.
+    pub fn new(
+        render: &'a RenderSettings,
+        own: Option<&'a Visuals>,
+        pov: Option<u16>,
+        kind: TakeKind,
+    ) -> Self {
+        Self {
+            visuals: render.visuals_of(own, kind),
+            pov,
+            eyes: kind == TakeKind::Pov,
+        }
+    }
 }
 
 /// What the viewport is looking through, if it records a HUD: the
@@ -78,24 +97,25 @@ pub fn shown<'a>(
     if let Some(shot) = sel.active_shot(doc) {
         let pov = editor::player_index(tl, shot.player);
         // The viewport may be auditioning a different camera on this player.
-        let eyes = !view.follow;
+        let kind = if view.follow {
+            TakeKind::Follow
+        } else {
+            TakeKind::Pov
+        };
         if view.watch.is_some() && view.watch == pov {
-            return Some(Shown {
-                visuals: doc.render.visuals_of(shot.visuals.as_ref()),
-                pov,
-                eyes,
-            });
+            return Some(Shown::new(&doc.render, shot.visuals.as_ref(), pov, kind));
         }
     }
     if view.mode() != ViewMode::Path {
         return None;
     }
     let path = sel.active(doc)?;
-    Some(Shown {
-        visuals: doc.render.visuals_of(path.visuals.as_ref()),
-        pov: None,
-        eyes: false,
-    })
+    Some(Shown::new(
+        &doc.render,
+        path.visuals.as_ref(),
+        None,
+        TakeKind::Path,
+    ))
 }
 
 /// The pieces of the HUD a shot records.
@@ -259,9 +279,29 @@ pub fn paint_named(
     tag: bool,
     names: &PlayerNames,
 ) {
+    draw(painter, rect, shown, tl, tick, tag, Some(names));
+}
+
+/// The mock-up for an add-on's picture (research §28): players are "Player
+/// 3", by the index the add-on knows them by, and no text comes from the
+/// demo.
+pub(crate) fn remote(painter: &Painter, rect: Rect, shown: Shown, tl: &Timeline, tick: f64) {
+    draw(painter, rect, shown, tl, tick, false, None);
+}
+
+/// `names` is `None` for the anonymous mock-up ([`remote`]).
+fn draw(
+    painter: &Painter,
+    rect: Rect,
+    shown: Shown,
+    tl: &Timeline,
+    tick: f64,
+    tag: bool,
+    names: Option<&PlayerNames>,
+) {
     let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
     let scale = rect.height() / HUD_HEIGHT;
-    let v = shown.visuals;
+    let v = &*shown.visuals;
     let parts = parts(v, shown.eyes);
     if parts.game_boxes || parts.radar {
         boxes(&painter, rect, scale, parts);
@@ -354,8 +394,13 @@ fn kill_feed(
     tl: &Timeline,
     list: &[Notice],
     replace: bool,
-    names: &PlayerNames,
+    names: Option<&PlayerNames>,
 ) {
+    let name = |who: Option<u16>| match (names, who) {
+        (Some(names), _) => shown_name(&tl.players, who, replace, names),
+        (None, Some(i)) => format!("Player {i}"),
+        (None, None) => "World".into(),
+    };
     let size = NAME_SIZE * scale;
     let text = size >= MIN_TEXT;
     let [pad_top, pad_right, pad_bottom, pad_left] = NOTICE_PAD.map(|p| p * scale);
@@ -378,13 +423,18 @@ fn kill_feed(
             Mark::Victim => (rgba(VICTIM_FILL, a), None),
         };
         // Pieces right to left: victim, headshot, weapon, attacker.
-        let attacker = k
-            .attacker
-            .map(|_| shown_name(&tl.players, k.attacker, replace, names));
-        let victim = shown_name(&tl.players, k.victim, replace, names);
+        let attacker = k.attacker.map(|_| name(k.attacker));
+        let victim = name(k.victim);
+        // The weapon is demo text too: only names Sightline knows.
+        let known = sightline_demo::weapon::weapon_code(Some(&k.weapon)) != 0;
+        let weapon = if names.is_some() || known {
+            weapon_label(&k.weapon)
+        } else {
+            "kill".into()
+        };
         let pieces: Vec<(String, Color32)> = [
             attacker.map(|n| (n, team_name(k.attacker_team))),
-            Some((weapon_label(&k.weapon), Color32::from_gray(225))),
+            Some((weapon, Color32::from_gray(225))),
             k.headshot
                 .then(|| ("HS".to_owned(), Color32::from_gray(225))),
             Some((victim, team_name(k.victim_team))),
@@ -518,6 +568,72 @@ mod tests {
 
     fn at(seconds: f64) -> f64 {
         seconds * RATE
+    }
+
+    /// Every text the mock-up paints. `names`: as the editor shows them, else
+    /// as an add-on's picture does.
+    fn painted(tl: &Timeline, names: Option<&PlayerNames>) -> String {
+        fn texts(s: &bevy_egui::egui::Shape, out: &mut String) {
+            use bevy_egui::egui::Shape;
+            match s {
+                Shape::Text(t) => {
+                    out.push_str(t.galley.text());
+                    out.push('\n');
+                }
+                Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = bevy_egui::egui::Context::default();
+        let visuals = VisualSettings {
+            hud: HudMode::KillFeed,
+            ..VisualSettings::default()
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
+        let mut out = String::new();
+        // Fonts are there from the second pass on.
+        for _ in 0..2 {
+            let input = bevy_egui::egui::RawInput {
+                screen_rect: Some(rect),
+                ..Default::default()
+            };
+            let mut full = ctx.run_ui(input, |ui| {
+                let shown = Shown {
+                    visuals: Cow::Borrowed(&visuals),
+                    pov: Some(0),
+                    eyes: true,
+                };
+                let painter = ui
+                    .ctx()
+                    .layer_painter(bevy_egui::egui::LayerId::background());
+                match names {
+                    None => remote(&painter, rect, shown, tl, 110.0),
+                    Some(n) => draw(&painter, rect, shown, tl, 110.0, false, Some(n)),
+                }
+            });
+            full.textures_delta.clear();
+            out.clear();
+            full.shapes.iter().for_each(|s| texts(&s.shape, &mut out));
+        }
+        out
+    }
+
+    /// An add-on's picture numbers players whatever the user has on screen,
+    /// custom names included.
+    #[test]
+    fn a_picture_never_shows_a_name() {
+        let players = vec![player("Alice", Some(11)), player("Bob", Some(12))];
+        let mut tl = Timeline::new(Default::default(), players, vec![], vec![], vec![], vec![]);
+        tl.kills = vec![kill(100, 0, 1)];
+        let mut names = PlayerNames::default();
+        names.set(11, "Custom");
+        let user = painted(&tl, Some(&names));
+        assert!(user.contains("Custom") && user.contains("Bob"), "{user}");
+        let picture = painted(&tl, None);
+        assert!(picture.contains("Player 0") && picture.contains("Player 1"));
+        for name in ["Alice", "Bob", "Custom"] {
+            assert!(!picture.contains(name), "{picture}");
+        }
     }
 
     #[test]

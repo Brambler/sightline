@@ -1,0 +1,43 @@
+{
+  "format": "sightline-addon-list",
+  "list": 1,
+  "serial": 1,
+  "addons": [
+    {
+      "id": "example-renderer",
+      "name": "Example renderer",
+      "publisher": "Sightline",
+      "about": "Writes a plain picture for every frame of a shot. Shows how a renderer plugs in.",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "package": "https://github.com/example/example-renderer/releases/download/v0.1.0/example-renderer.sightline-addon.zip",
+          "size": 123456,
+          "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+          "uses": {
+            "setup": 1,
+            "renderer": 1
+          },
+          "asks": [],
+          "needs": [],
+          "notes": "The first version.",
+          "sightline": "0.2.0"
+        }
+      ]
+    }
+  ],
+  "stopped": [
+    {
+      "id": "example-old",
+      "versions": [
+        "0.1.0"
+      ],
+      "reason": "It wrote over finished frames."
+    },
+    {
+      "repository": "someone/example",
+      "versions": [],
+      "reason": "It isn't what it says it is."
+    }
+  ]
+}

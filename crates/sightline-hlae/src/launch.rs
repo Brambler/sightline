@@ -440,10 +440,18 @@ const PARENT_WAIT: Duration = Duration::from_secs(5);
 
 /// The id of the process that started process `pid`, from Windows.
 fn parent_of(pid: u32) -> Result<u32> {
+    about_process(pid, "ParentProcessId")?
+        .and_then(|p| p.parse().ok())
+        .context("asking which program started CS2")
+}
+
+/// One property of process `pid` (`Win32_Process`).
+fn about_process(pid: u32, property: &str) -> Result<Option<String>> {
     let mut ask = quiet("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command"])
         .arg(format!(
-            "(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').ParentProcessId"
+            "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction Stop; \
+             if ($p) {{ '=' + $p.{property} }} else {{ 'none' }}"
         ))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -460,10 +468,17 @@ fn parent_of(pid: u32) -> Result<u32> {
         std::thread::sleep(Duration::from_millis(50));
     }
     let out = ask.wait_with_output()?;
-    String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .context("asking which program started CS2")
+    let out = String::from_utf8_lossy(&out.stdout);
+    match out.trim() {
+        "none" => Ok(None),
+        o => {
+            let o = o.strip_prefix('=');
+            Ok(Some(
+                o.context("Windows didn't say anything about it")?
+                    .to_owned(),
+            ))
+        }
+    }
 }
 
 /// `tasklist`'s answer: the CS2 process ids, or an error if it failed.
@@ -683,11 +698,11 @@ mod tests {
         // CS2 stays open, then writes its settings as it quits.
         let stamp = record.created;
         assert_eq!(
-            wait_tick(&pending, stamp, Ok(vec![42])).unwrap(),
+            wait_tick(&pending, stamp, || Ok(vec![42])).unwrap(),
             Waited::Touched
         );
         std::fs::write(&video, "cs2 video").unwrap();
-        let Waited::Recovered(r) = wait_tick(&pending, stamp, Ok(Vec::new())).unwrap() else {
+        let Waited::Recovered(r) = wait_tick(&pending, stamp, || Ok(Vec::new())).unwrap() else {
             panic!("put back")
         };
         assert_eq!(r.restored, vec![video.clone()]);
@@ -721,7 +736,7 @@ mod tests {
         let (_, record) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
         assert_eq!((record.cs2_pid, record.other_cs2), (None, true));
         std::fs::write(&video, "the player's change").unwrap();
-        let done = wait_tick(&pending, record.created, Ok(Vec::new())).unwrap();
+        let done = wait_tick(&pending, record.created, || Ok(Vec::new())).unwrap();
         let Waited::Recovered(r) = done else {
             panic!("settled")
         };

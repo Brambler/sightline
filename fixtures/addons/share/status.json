@@ -1,0 +1,30 @@
+{
+  "format": "sightline-share-status",
+  "version": 1,
+  "run": "run-1798106400250-4242-0",
+  "at": 1798106412.5,
+  "state": "drawing",
+  "text": "",
+  "done": 1,
+  "of": 3,
+  "left": 28.0,
+  "finish_here": false,
+  "computers": [
+    {
+      "id": "this-pc",
+      "name": "This PC",
+      "state": "drawing",
+      "text": "",
+      "done": 1,
+      "seconds": 14.0
+    },
+    {
+      "id": "1f0c9a7be2d34456",
+      "name": "Studio",
+      "state": "starting",
+      "text": "",
+      "done": 0,
+      "seconds": null
+    }
+  ]
+}

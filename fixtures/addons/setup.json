@@ -1,0 +1,19 @@
+{
+  "format": "sightline-setup",
+  "rows": [
+    {
+      "id": "app",
+      "label": "Example app",
+      "state": "todo",
+      "detail": "Not connected",
+      "action": "Connect",
+      "link": "https://example.com/help"
+    }
+  ],
+  "registered": [
+    {
+      "app": "Another app",
+      "what": "an entry for example-live.exe"
+    }
+  ]
+}

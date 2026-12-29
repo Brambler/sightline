@@ -192,16 +192,17 @@ fn request_frames(
         Res<DemoScan>,
         Res<PipelinesReady>,
     ),
-    (app_update, reshade): (
+    (app_update, reshade, addons): (
         Res<crate::app_update::AppUpdate>,
         Option<Res<crate::reshade_setup::ReShadeSetup>>,
+        Option<Res<crate::addons::AddonPage>>,
     ),
     (dialogs, model_textures, mut egui_ctx): (
         Res<FileDialogs>,
         Res<crate::model_textures::ModelTextures>,
         Query<&mut EguiContext, With<PrimaryEguiContext>>,
     ),
-    mut winit: ResMut<WinitSettings>,
+    (mut winit, renderers): (ResMut<WinitSettings>, Res<crate::renderer::Renderers>),
     mut requests: MessageWriter<RequestRedraw>,
     (mut time, mut default_max): (ResMut<Time<Virtual>>, Local<Option<Duration>>),
     mut last: Local<Option<Activity>>,
@@ -223,6 +224,8 @@ fn request_frames(
             || hlae.is_working()
             || app_update.is_working()
             || reshade.is_some_and(|r| r.is_working())
+            || addons.is_some_and(|a| a.is_working())
+            || renderers.wants_frames()
             || scan.is_running()
             || !pipelines.0,
         slow,

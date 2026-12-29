@@ -83,7 +83,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use bevy::prelude::Resource;
 use serde::{Deserialize, Serialize};
-use sightline_core::visuals::{VisualPreset, VisualSettings, built_in_presets};
+use sightline_core::visuals::{OLD_PRESET_ID, VisualPreset, Visuals, built_in_presets};
 use sightline_hlae::render::RenderSettings;
 
 use crate::editor::Notice;
@@ -143,6 +143,14 @@ pub struct UserSettings {
     pub player_names: bool,
     /// Play in CS2's options (Settings > Preview, research §27.6).
     pub preview: sightline_hlae::preview::PreviewOptions,
+    /// The SteamID64 the user marked "This is me" in the Match tab: whose
+    /// plays an add-on's "mine" means. Personal data: stays on this
+    /// computer, never in a project.
+    pub me: Option<u64>,
+    /// What projects may use because the player said so once: shared
+    /// folders of other computers, console commands and configs (`asks`).
+    /// May name the player's own computers: stays on this one.
+    pub allowed: Vec<crate::asks::Want>,
     /// The timeline's height in points, set by dragging its top edge
     /// (`timeline::clamp_height`); `None` fits the tracks, as before 0.1.7.
     pub timeline_height: Option<f32>,
@@ -199,6 +207,8 @@ impl Default for UserSettings {
             guides: crate::guides::Guides::default(),
             player_names: false,
             preview: sightline_hlae::preview::PreviewOptions::default(),
+            me: None,
+            allowed: Vec::new(),
             timeline_height: None,
             paths: UserPaths::default(),
             keys: None,
@@ -295,6 +305,9 @@ impl UserSettings {
         }
         let mut s: Self = ron::from_str(text)?;
         s.version = FORMAT_VERSION;
+        for p in s.visual_presets.iter_mut().filter(|p| p.id.is_none()) {
+            p.id = Some(old_preset_id(p)?);
+        }
         Ok(s)
     }
 
@@ -313,7 +326,7 @@ impl UserSettings {
 
     /// Add a visual preset, or replace the user's one with the same name.
     /// Built-in names are refused. Returns the trimmed name.
-    pub fn upsert_visual(&mut self, name: &str, settings: VisualSettings) -> Result<String> {
+    pub fn upsert_visual(&mut self, name: &str, look: &Visuals) -> Result<String> {
         let name = name.trim();
         if name.is_empty() {
             bail!("give the preset a name");
@@ -324,12 +337,19 @@ impl UserSettings {
         {
             bail!("\"{name}\" is a built-in preset; pick another name");
         }
-        match self.visual_presets.iter_mut().find(|p| p.name == name) {
-            Some(p) => p.settings = settings,
-            None => self.visual_presets.push(VisualPreset {
-                name: name.to_string(),
-                settings,
-            }),
+        let old = self.visual_presets.iter_mut().find(|p| p.name == name);
+        let preset = VisualPreset {
+            id: match &old {
+                Some(p) => p.id.clone(),
+                None => Some(new_preset_id()),
+            },
+            name: name.to_string(),
+            settings: look.settings.clone(),
+            show_on: look.show_on,
+        };
+        match old {
+            Some(p) => *p = preset,
+            None => self.visual_presets.push(preset),
         }
         Ok(name.to_string())
     }
@@ -458,6 +478,26 @@ impl UserSettingsFile {
     }
 }
 
+/// An id no other preset has, on this PC or another
+/// ([`VisualPreset::id`]).
+fn new_preset_id() -> String {
+    use std::hash::{BuildHasher, RandomState};
+    let now = std::time::SystemTime::now();
+    let half = || RandomState::new().hash_one((now, std::process::id()));
+    format!("{:016x}{:016x}", half(), half())
+}
+
+/// The id for a preset from before ids: FNV-1a over its name and settings,
+/// so it is the same each time until the file is next saved, and differs
+/// from another PC's preset with the same name.
+fn old_preset_id(p: &VisualPreset) -> Result<String> {
+    let text = ron::to_string(&(&p.name, &p.settings))?;
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    Ok(format!("{OLD_PRESET_ID}{hash:016x}"))
+}
+
 fn write_atomic(file: &Path, text: &str) -> Result<()> {
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -478,21 +518,64 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_keeps_its_id_when_saved_over() {
+        let mut s = UserSettings::default();
+        s.upsert_visual("Mine", &Visuals::default()).unwrap();
+        s.upsert_visual("Other", &Visuals::default()).unwrap();
+        let ids: Vec<_> = s.visual_presets.iter().map(|p| p.id.clone()).collect();
+        assert!(ids[0].is_some() && ids[1].is_some() && ids[0] != ids[1]);
+        s.upsert_visual("Mine", &Visuals::default()).unwrap();
+        assert_eq!(s.visual_presets[0].id, ids[0]);
+    }
+
+    #[test]
+    fn a_preset_from_before_ids_gets_one_from_what_it_holds() {
+        let id = |hud: &str| {
+            let text = format!(
+                r#"(version: 1, visual_presets: [(name: "Mine", settings: (hud: {hud}))])"#
+            );
+            let mut s = UserSettings::from_ron(&text).unwrap();
+            let id = s.visual_presets[0].id.clone().unwrap();
+            assert!(id.starts_with(OLD_PRESET_ID));
+            // Kept when saved over, and in the file.
+            s.upsert_visual("Mine", &Visuals::default()).unwrap();
+            let s = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
+            assert_eq!(s.visual_presets[0].id.as_ref(), Some(&id));
+            id
+        };
+        assert_eq!(id("KillFeed"), id("KillFeed"));
+        // Another PC's preset with the same name.
+        assert_ne!(id("KillFeed"), id("Game"));
+    }
+
+    #[test]
+    fn a_visual_preset_from_before_show_on_shows_the_hud_everywhere() {
+        let s = UserSettings::from_ron(
+            r#"(version: 1, visual_presets: [(name: "Mine", settings: (hud: KillFeed))])"#,
+        )
+        .unwrap();
+        let mine = Visuals::from_preset(&s.visual_presets[0]);
+        for kind in sightline_core::visuals::TakeKind::ALL {
+            assert_eq!(*mine.resolve(None, kind), s.visual_presets[0].settings);
+        }
+    }
+
+    #[test]
     fn visual_presets_are_kept_beside_the_built_in_ones() {
         let mut s = UserSettings::default();
-        let mut v = VisualSettings {
-            sky: sightline_core::visuals::Sky::Off,
-            ..VisualSettings::default()
-        };
-        assert!(s.upsert_visual(" clean ", v.clone()).is_err());
-        assert!(s.upsert_visual("  ", v.clone()).is_err());
-        assert_eq!(s.upsert_visual(" Night ", v.clone()).unwrap(), "Night");
-        v.no_fog = true;
-        s.upsert_visual("Night", v.clone()).unwrap();
+        let mut v = Visuals::new_project();
+        v.settings.sky = sightline_core::visuals::Sky::Off;
+        assert!(s.upsert_visual(" clean ", &v).is_err());
+        assert!(s.upsert_visual("  ", &v).is_err());
+        assert_eq!(s.upsert_visual(" Night ", &v).unwrap(), "Night");
+        v.settings.no_fog = true;
+        v.show_on.follow = true;
+        s.upsert_visual("Night", &v).unwrap();
         assert_eq!(s.visual_presets.len(), 1);
         let all = s.all_visual_presets();
         assert_eq!(all.len(), built_in_presets().len() + 1);
-        assert_eq!(all.last().unwrap().settings, v);
+        let saved = all.last().unwrap();
+        assert_eq!((&saved.settings, saved.show_on), (&v.settings, v.show_on));
         let back = UserSettings::from_ron(&s.to_ron().unwrap()).unwrap();
         assert_eq!(back, s);
     }
@@ -550,6 +633,23 @@ mod tests {
         let old = UserSettings::from_ron("(version: 1)").unwrap();
         assert!(!old.always_replace_paste);
         assert!(!UserSettings::default().always_replace_paste);
+    }
+
+    /// Programs pinned by hand, from before add-ons were installed: the file
+    /// opens as it was otherwise, and they are gone when it is saved.
+    #[test]
+    fn a_file_with_pinned_add_ons_still_opens() {
+        let s = UserSettings::from_ron(
+            r#"(version: 1, reduce_motion: true, remote: (enabled: true, trusted: [(
+                id: "0123456789abcdef0123456789abcdef", label: "a.exe", path: "C:\\a.exe",
+                sha256: "00", size: 3, share_identities: true, allow_steer: false,
+                allow_edit: true)]), me: Some(76561197960265729))"#,
+        )
+        .unwrap();
+        assert!(s.reduce_motion);
+        assert_eq!(s.me, Some(76561197960265729));
+        let saved = s.to_ron().unwrap();
+        assert!(!saved.contains("trusted") && !saved.contains("a.exe"));
     }
 
     #[test]

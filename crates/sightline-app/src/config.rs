@@ -22,6 +22,10 @@
 //! `models_dir` (Phase 8, optional) is where player models exported from
 //! CS2 go, `%LOCALAPPDATA%\Sightline\models` by default.
 //!
+//! `addons_catalog` and `addons_dir` (optional) are for people who make
+//! add-ons (docs/addons.md): a list to install from, and a folder of add-ons
+//! used as they are.
+//!
 //! `maps_dir` defaults to `%LOCALAPPDATA%\Sightline\maps`, where the map
 //! importer puts its exports ([`default_maps_dir`]).
 //!
@@ -41,7 +45,10 @@ use sightline_hlae::render::default_render_root;
 
 use crate::project::ProjectFile;
 
-pub const USAGE: &str = "\
+macro_rules! usage {
+    ($renderers:literal) => {
+        concat!(
+            "\
 Usage: sightline [OPTIONS] [DEMO]
 
 Options:
@@ -60,6 +67,8 @@ Options:
   --workspace <w>    Start in the edit or render workspace (for --screenshot)
   --render-tab <t>   Start in the Render workspace on its output, look or
                      advanced tab (for --screenshot)
+  --settings <page>  Open Settings on a page (for --screenshot): paths, presets,
+                     keys, interface, play or add-ons
   --tour <step>      Show the getting-started tour on one step and stay there
                      (for --screenshot): setup, open-demo, get-map,
                      find-moment, fly, place-keys, preview, record or done
@@ -77,13 +86,42 @@ Options:
                      with its look and plain, then shown (with --screenshot,
                      the result is captured)
   --test-all-looks   Like --test-look, for every ticked path and POV shot
-  --render-dir <DIR> Where render folders go (default: the project's output
+",
+            $renderers,
+            "  --render-dir <DIR> Where render folders go (default: the project's output
                      folder, else %TEMP%\\Sightline\\renders)
   --import-map       If the map folder has no glTF for the demo's map, export
                      it from CS2 with Source2Viewer-CLI, then load it
   --hlae-check       Open the HLAE window and check HLAE's latest release
                      (the installer's \"Launch Sightline\" box passes this)
-  -h, --help         Show this help";
+  -h, --help         Show this help"
+        )
+    };
+}
+
+/// The options for rendering with an add-on are only in a build that offers
+/// it (`addons::ALL_ADDONS`).
+#[cfg(feature = "all-addons")]
+pub const USAGE: &str = usage!(
+    "  --render-with <add-on>
+                     Render the selected follow shot, else the active camera
+                     path, with an installed add-on once the demo is loaded,
+                     then quit (exit code 1 if it fails, 2 if the add-on or a
+                     look isn't there or can't be used, 3 if it is
+                     cancelled). Takes the add-on's id. CS2 isn't
+                     started. With --screenshot, the finished render's window
+                     is captured instead
+  --render-look <id> Looks for --render-with, by id, with commas between them
+                     (default: the add-on's first ones)
+  --render-quality <id>
+                     Quality for --render-with (default: the add-on's)
+  --render-preview   Only a few quick frames
+  --render-queue     Every ticked camera path and shot; those the add-on can't
+                     render are named and left out
+"
+);
+#[cfg(not(feature = "all-addons"))]
+pub const USAGE: &str = usage!("");
 
 /// Command-line arguments.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -106,6 +144,8 @@ pub struct Args {
     /// The Render workspace's tab at startup (`--render-tab`): "output",
     /// "look" or "advanced".
     pub render_tab: Option<String>,
+    /// `--settings <page>`: Settings open on that page.
+    pub settings: Option<crate::menu::SettingsPage>,
     /// `--tour <step>`: the getting-started tour, held on that step.
     pub tour: Option<crate::onboarding::Step>,
     pub render: bool,
@@ -117,6 +157,8 @@ pub struct Args {
     pub test_look: bool,
     /// `--test-all-looks`: test every ticked path and shot.
     pub test_all_looks: bool,
+    /// `--render-with` and the options that go with it.
+    pub render_with: Option<crate::renderer::AtStart>,
     pub import_map: bool,
     /// Open the HLAE window and check for updates at once.
     pub hlae_check: bool,
@@ -124,6 +166,18 @@ pub struct Args {
 }
 
 impl Args {
+    /// The command line says what to do with the project, not only to open
+    /// it: whoever typed it isn't asked about it again (`asks`). What the
+    /// installer registers for a double-click never does.
+    pub fn names_the_work(&self) -> bool {
+        self.screenshot.is_some()
+            || self.render
+            || self.render_with.is_some()
+            || self.play_in_cs2
+            || self.test_look
+            || self.test_all_looks
+    }
+
     /// Make every path absolute, for the folder Sightline was started from,
     /// so that they still hold after [`crate::folder::leave`].
     pub fn absolute(mut self) -> Result<Self> {
@@ -147,10 +201,26 @@ impl Args {
     }
 
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
+        Self::parse_for(crate::addons::ALL_ADDONS, args)
+    }
+
+    /// `all`: with the options for rendering with an add-on.
+    fn parse_for(all: bool, args: impl IntoIterator<Item = OsString>) -> Result<Self> {
         let mut out = Self::default();
+        let mut with = crate::renderer::AtStart::default();
         let mut it = args.into_iter();
         while let Some(arg) = it.next() {
             let flag = arg.to_string_lossy();
+            const RENDERERS: [&str; 5] = [
+                "--render-with",
+                "--render-look",
+                "--render-quality",
+                "--render-preview",
+                "--render-queue",
+            ];
+            if !all && RENDERERS.contains(&flag.as_ref()) {
+                bail!("unknown option {flag}\n\n{USAGE}");
+            }
             let slot = match flag.as_ref() {
                 "-h" | "--help" => {
                     out.help = true;
@@ -196,6 +266,18 @@ impl Args {
                     }
                     continue;
                 }
+                "--settings" => {
+                    let p = it.next().map(|v| v.to_string_lossy().to_lowercase());
+                    let names = crate::menu::SettingsPage::NAMES;
+                    match names.iter().find(|(n, _)| Some(*n) == p.as_deref()) {
+                        Some((_, page)) => out.settings = Some(*page),
+                        None => bail!(
+                            "--settings needs one of: {}\n\n{USAGE}",
+                            names.map(|(n, _)| n).join(", ")
+                        ),
+                    }
+                    continue;
+                }
                 "--tour" => {
                     let t = it.next().map(|v| v.to_string_lossy().to_lowercase());
                     match t.as_deref().and_then(crate::onboarding::Step::from_name) {
@@ -228,6 +310,25 @@ impl Args {
                 }
                 "--play-in-cs2" => {
                     out.play_in_cs2 = true;
+                    continue;
+                }
+                "--render-preview" => {
+                    with.preview = true;
+                    continue;
+                }
+                "--render-queue" => {
+                    with.queue = true;
+                    continue;
+                }
+                "--render-with" | "--render-look" | "--render-quality" => {
+                    let v = it.next();
+                    let v = v.with_context(|| format!("{flag} needs a value\n\n{USAGE}"))?;
+                    let v = v.to_string_lossy();
+                    match flag.as_ref() {
+                        "--render-with" => with.renderer = v.trim().to_lowercase(),
+                        "--render-quality" => with.quality = Some(v.trim().to_owned()),
+                        _ => with.looks.extend(v.split(',').map(|l| l.trim().to_owned())),
+                    }
                     continue;
                 }
                 "--test-look" => {
@@ -287,6 +388,22 @@ impl Args {
         if (out.test_look || out.test_all_looks) && (out.render || out.play_in_cs2) {
             bail!("--test-look can't be used with --render or --play-in-cs2\n\n{USAGE}");
         }
+        with.quit = out.screenshot.is_none();
+        let alone = crate::renderer::AtStart {
+            quit: with.quit,
+            ..Default::default()
+        };
+        if !with.renderer.is_empty() {
+            if out.render || out.play_in_cs2 || out.test_look || out.test_all_looks {
+                bail!("--render-with can't be used with a CS2 render, test or play\n\n{USAGE}");
+            }
+            if with.queue && with.preview {
+                bail!("--render-queue and --render-preview can't be used together\n\n{USAGE}");
+            }
+            out.render_with = Some(with);
+        } else if with != alone {
+            bail!("--render-with is missing\n\n{USAGE}");
+        }
         if out.play_in_cs2 && (out.render || out.screenshot.is_some()) {
             bail!("--play-in-cs2 can't be used with --render or --screenshot\n\n{USAGE}");
         }
@@ -308,6 +425,8 @@ pub struct FileConfig {
     pub cs2_exe: Option<PathBuf>,
     pub render_dir: Option<PathBuf>,
     pub source2viewer_cli: Option<PathBuf>,
+    pub addons_catalog: Option<PathBuf>,
+    pub addons_dir: Option<PathBuf>,
 }
 
 impl FileConfig {
@@ -332,6 +451,8 @@ impl FileConfig {
             &mut file.cs2_exe,
             &mut file.render_dir,
             &mut file.source2viewer_cli,
+            &mut file.addons_catalog,
+            &mut file.addons_dir,
         ]
         .into_iter()
         .flatten()
@@ -398,6 +519,9 @@ pub struct Config {
     pub source2viewer_cli: Option<PathBuf>,
     /// Import the demo's map if it's missing (command line only).
     pub import_map: bool,
+    /// A list of add-ons, and a folder of local copies (file only).
+    pub addons_catalog: Option<PathBuf>,
+    pub addons_dir: Option<PathBuf>,
 }
 
 impl Config {
@@ -470,6 +594,8 @@ impl Config {
             map_root: None,
             source2viewer_cli: file.source2viewer_cli,
             import_map: args.import_map,
+            addons_catalog: file.addons_catalog,
+            addons_dir: file.addons_dir,
         };
         cfg.map_root = match &cfg.map {
             Some(m) => Some(m.parent().map(Path::to_path_buf).unwrap_or_default()),
@@ -529,7 +655,55 @@ mod tests {
     use crate::test_dir::TestDir;
 
     fn args(list: &[&str]) -> Result<Args> {
-        Args::parse(list.iter().map(OsString::from))
+        Args::parse_for(true, list.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn a_double_click_only_opens_the_project() {
+        let wxs = include_str!("../../../tools/installer/sightline.wxs");
+        assert_eq!(wxs.matches("<Verb ").count(), 1);
+        let verb = wxs.split("<Verb ").nth(1).unwrap();
+        let verb = verb.split("/>").next().unwrap();
+        assert!(
+            verb.contains(r#"Argument="--project &quot;%1&quot;""#),
+            "{verb}"
+        );
+        // A file's name is one value there, whatever it looks like.
+        for file in [r"C:\a b.sightline", "--render"] {
+            let a = args(&["--project", file]).unwrap();
+            assert!(!a.names_the_work());
+            let project = Some(file.into());
+            assert_eq!(
+                a,
+                Args {
+                    project,
+                    ..Args::default()
+                }
+            );
+        }
+        for work in [
+            &["--render"][..],
+            &["--render-all"],
+            &["--render-with", "x"],
+            &["--screenshot", "x.png"],
+            &["--play-in-cs2"],
+            &["--test-look"],
+            &["--test-all-looks"],
+        ] {
+            assert!(args(work).unwrap().names_the_work(), "{work:?}");
+        }
+    }
+
+    #[test]
+    fn rendering_with_an_add_on_isnt_offered_yet() {
+        let public = |l: &[&str]| Args::parse_for(false, l.iter().map(OsString::from));
+        assert!(public(&["--render"]).is_ok());
+        for flag in ["--render-with", "--render-look", "--render-preview"] {
+            let e = public(&[flag, "tool"]).unwrap_err().to_string();
+            assert!(e.contains("unknown option"), "{e}");
+        }
+        assert_eq!(USAGE.contains("add-on once"), crate::addons::ALL_ADDONS);
+        assert!(USAGE.contains("\n  --render-dir <DIR> Where"));
     }
 
     #[test]
@@ -548,6 +722,13 @@ mod tests {
         assert!(a.render && a.debug_overlay);
         assert_eq!(a.render_dir, Some(PathBuf::from("r")));
         assert!(!a.render_all);
+        let a = args(&["--render-with", "tool", "--render-look", "night, film"]).unwrap();
+        let b = a.render_with.unwrap();
+        assert!(b.quit && !b.preview && b.renderer == "tool" && b.looks == ["night", "film"]);
+        let a = args(&["--render-with", "tool", "--screenshot", "x.png"]).unwrap();
+        assert!(!a.render_with.unwrap().quit);
+        assert!(args(&["--render-with", "tool", "--render"]).is_err());
+        assert!(args(&["--render-look", "night"]).is_err());
         let a = args(&["--render-all"]).unwrap();
         assert!(a.render && a.render_all);
         assert!(args(&["--render", "--screenshot", "x.png"]).is_err());

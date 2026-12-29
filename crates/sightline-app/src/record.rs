@@ -38,9 +38,7 @@ use bevy::prelude::{
 use sightline_core::{CameraPath, PovShot, Tick, TickRate};
 use sightline_hlae::campath::write_campath;
 use sightline_hlae::ffmpeg::{add_audio, convert_to_png, find_ffmpeg, make_video, retouch};
-use sightline_hlae::guard::{
-    clear_pending, default_pending_dir, recover_then_persist, touch_pending,
-};
+use sightline_hlae::guard::{default_pending_dir, recover_then_persist, touch_pending};
 use sightline_hlae::launch::{
     DEFAULT_HLAE_DIR, InstallPaths, Installs, ReShadeLaunch, cs2_running, launch_with,
 };
@@ -54,6 +52,7 @@ use sysinfo::Disks;
 
 use crate::demo::{AppConfig, DemoStatus, DemoTimeline};
 use crate::editor::{Notice, ProjectState, Selection};
+use crate::preview::WaiterEnd;
 use crate::project::Document;
 
 /// How often the watcher looks at the render folder.
@@ -220,6 +219,7 @@ pub enum GuardStage {
     Restored(Vec<PathBuf>),
     /// CS2 couldn't be closed: `preview::put_back_when_closed` waits for it.
     Left,
+    /// Not at the first try (why): `preview::settings_back`'s waiter goes on.
     Failed(String),
 }
 
@@ -620,6 +620,7 @@ fn run_render(req: Request, shared: &Shared) {
     };
     if let Err(e) = launch_with(&installs, &cmd, reshade.as_ref(), &pending) {
         // Before the failure shows: a headless render waits for it.
+        drop(guard);
         crate::preview::put_back_when_closed();
         return fail(Some(&dir), e);
     }
@@ -745,6 +746,12 @@ fn run_render(req: Request, shared: &Shared) {
     let mut closing = false;
     while !stuck && cs2_running() {
         note_pid(&mut cs2_pid, &pending);
+        // It may stay open long after the last take: still ours to put back.
+        if cs2_pid
+            .is_some_and(|p| sightline_hlae::launch::cs2_pids().is_ok_and(|all| all.contains(&p)))
+        {
+            let _ = touch_pending(&pending, cs2_pid);
+        }
         if !closing && shared.cancel.load(Ordering::Relaxed) {
             closing = true;
             stuck = !close_cs2(cs2_pid);
@@ -754,6 +761,10 @@ fn run_render(req: Request, shared: &Shared) {
     }
     if stuck {
         // Putting the files back while CS2 runs would be undone as it quits.
+        if batch.restored() {
+            let _ = sightline_hlae::guard::note_convars_back(&pending);
+        }
+        drop(guard);
         crate::preview::put_back_when_closed();
         set(&shared.guard, GuardStage::Left);
         set(
@@ -765,15 +776,8 @@ fn run_render(req: Request, shared: &Shared) {
         );
         return;
     }
-    let restored = guard.restore(!batch.restored());
-    for p in restored.iter().flatten() {
-        info!("put back {}", p.display());
-    }
-    if restored.is_ok()
-        && let Err(e) = clear_pending(&pending)
-    {
-        bevy::prelude::warn!("could not remove {}: {e:#}", pending.display());
-    }
+    // Another Sightline may use CS2 from here on, while FFmpeg runs here.
+    let restored = crate::preview::settings_back(guard, !batch.restored());
     set(
         &shared.guard,
         match restored {
@@ -1060,7 +1064,7 @@ fn closed_early(batch: &RenderBatch) -> RenderStage {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn start_render(
+pub(crate) fn start_render(
     mut requests: MessageReader<StartRender>,
     mut rec: ResMut<Recorder>,
     cfg: Res<AppConfig>,
@@ -1071,6 +1075,7 @@ fn start_render(
     preview: Res<crate::preview::Preview>,
     capture: Res<crate::bodies::CaptureJob>,
     playback: Res<crate::playback::Playback>,
+    renderers: Res<crate::renderer::Renderers>,
 ) {
     let Some(req) = requests.read().last().cloned() else {
         return;
@@ -1095,19 +1100,20 @@ fn start_render(
     } else {
         render_label(&paths, &shots)
     };
-    if capture.running() {
-        rec.set(RenderStage::Failed {
-            dir: None,
-            error: "A body capture is running in CS2; render once it has finished.".into(),
-        });
+    let users = crate::cs2::Users {
+        render: None,
+        play: None,
+        capture: Some(&capture),
+    };
+    if let Some(error) = users.refusal() {
+        rec.set(RenderStage::Failed { dir: None, error });
         return;
     }
-    if crate::preview::recovering() {
+    // Both want the graphics card and most of the memory.
+    if let Some(label) = renderers.at_work() {
         rec.set(RenderStage::Failed {
             dir: None,
-            error: "Sightline is putting back CS2's settings from an earlier session; \
-                    render again in a moment."
-                .into(),
+            error: format!("{label} is rendering; render in CS2 once it has finished."),
         });
         return;
     }
@@ -1480,8 +1486,47 @@ pub fn guard_line(g: &GuardStage) -> Option<String> {
         GuardStage::Left => {
             Some("Game settings: CS2 was left open; they go back once it closes".into())
         }
-        GuardStage::Failed(e) => Some(format!("Game settings: could not put back ({e})")),
+        GuardStage::Failed(e) => Some(format!(
+            "Game settings: the first try to put them back failed ({}); Sightline tries again by \
+             itself; the log says how that went",
+            crate::log_file::redact_accounts(e)
+        )),
     }
+}
+
+/// A headless render's last word on the settings, once nothing is still
+/// being put back, and whether they are as they were. `copy_left`: where this
+/// Sightline's copy still is, if it is.
+fn settings_end(
+    g: &GuardStage,
+    copy_left: Option<&Path>,
+    waiter: Option<WaiterEnd>,
+) -> (Option<String>, bool) {
+    if !matches!(g, GuardStage::Failed(_) | GuardStage::Left) {
+        return (guard_line(g), true);
+    }
+    if let Some(dir) = copy_left {
+        let line = format!(
+            "Game settings: NOT put back (the log says why); the copy is in {}, and Sightline \
+             puts it back at its next start",
+            dir.display()
+        );
+        return (Some(line), false);
+    }
+    let (line, back) = match waiter {
+        Some(WaiterEnd::PutBack) => ("put back, later than usual", true),
+        Some(WaiterEnd::LeftAlone) => (
+            "left as they are, because another CS2 may have changed them; the log says where the \
+             copies from before are",
+            false,
+        ),
+        Some(WaiterEnd::TakenOver) | None => (
+            "nothing is left to put back; this Sightline didn't see it happen, and another \
+             Sightline's log may say more",
+            false,
+        ),
+    };
+    (Some(format!("Game settings: {line}")), back)
 }
 
 #[derive(Resource, Default)]
@@ -1587,18 +1632,19 @@ fn headless_render(
         g if matches!(g, GuardStage::Waiting(_)) || crate::preview::putting_back() => {
             if !h.waiting_said {
                 h.waiting_said = true;
-                println!("waiting for CS2 to close so its settings can be put back");
+                println!("waiting until CS2 has closed and its settings are back");
             }
             return;
         }
         g => {
-            // Waited for above, so its own line is out of date.
-            if matches!(g, GuardStage::Left) {
-                println!("Game settings: CS2 has closed; the log says what was put back");
-            } else if let Some(line) = guard_line(&g) {
+            let dir = default_pending_dir();
+            let left = sightline_hlae::guard::own_pending(&dir).map(|_| dir.as_path());
+            let (line, back) = settings_end(&g, left, crate::preview::waiter_end());
+            if let Some(line) = line {
                 println!("{line}");
             }
-            if matches!(g, GuardStage::Failed(_) | GuardStage::Left) {
+            // A CS2 that was left open is a failed render anyway.
+            if !back || matches!(g, GuardStage::Left) {
                 h.code = 1;
             }
         }
@@ -1614,6 +1660,32 @@ fn headless_render(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_headless_render_says_put_back_only_when_they_are() {
+        let failed = GuardStage::Failed("held".into());
+        let end = |g: &GuardStage, left, waiter| {
+            let (line, back) = settings_end(g, left, waiter);
+            (line.unwrap_or_default().contains("put back,"), back)
+        };
+        assert_eq!(end(&failed, None, Some(WaiterEnd::PutBack)), (true, true));
+        assert_eq!(
+            end(&failed, None, Some(WaiterEnd::LeftAlone)),
+            (false, false)
+        );
+        assert_eq!(
+            end(&failed, None, Some(WaiterEnd::TakenOver)),
+            (false, false)
+        );
+        assert_eq!(end(&failed, None, None), (false, false));
+        let dir = Some(Path::new("guard"));
+        for waiter in [None, Some(WaiterEnd::PutBack)] {
+            assert_eq!(end(&failed, dir, waiter), (false, false));
+            assert_eq!(end(&GuardStage::Left, dir, waiter), (false, false));
+        }
+        assert!(settings_end(&GuardStage::Restored(Vec::new()), None, None).1);
+        assert_eq!(settings_end(&GuardStage::Idle, None, None), (None, true));
+    }
 
     #[test]
     fn cs2_is_closed_by_its_process_id_only_and_never_by_name() {

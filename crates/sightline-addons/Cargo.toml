@@ -1,0 +1,18 @@
+[package]
+name = "sightline-addons"
+version = "0.1.0"
+description = "Sightline add-ons: the package, the list, checked installs, updates and removal, and the formats an add-on's program speaks."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ureq.workspace = true
+ring.workspace = true
+
+[lints]
+workspace = true

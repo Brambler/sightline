@@ -9,6 +9,7 @@ pub(crate) mod angles;
 mod highlights;
 pub(crate) mod schedule;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use bevy::ecs::system::SystemParam;
@@ -21,9 +22,10 @@ use sightline_core::grade::{
 };
 use sightline_core::interp::{DoubleInterp, QuatInterp};
 use sightline_core::pov::FRAMINGS;
+use sightline_core::preset_link::{Link, Place, Waiting, waiting};
 use sightline_core::visuals::{
     BLACK_SKY, DEFAULT_FIXED_EXPOSURE, DOF_FOCUS_RANGE, DepthOfField, EXPOSURE_RANGE, Exposure,
-    Hand, MAX_VIEWMODEL_FOV, Radar, Sky, VisualPreset, VisualSettings, Visuals, sky_name,
+    Hand, MAX_VIEWMODEL_FOV, Radar, Sky, TakeKind, VisualPreset, VisualSettings, Visuals, sky_name,
 };
 use sightline_core::{
     CameraKey, CameraPath, Crosshair, CrosshairChoice, FollowCamera, FollowLook, PovShot, Tick,
@@ -52,7 +54,8 @@ use crate::onboarding;
 use crate::overlay::DebugOverlay;
 use crate::playback::{Playback, SPEEDS, round_live_start};
 use crate::player_models::{ModelsState, PlayerModels};
-use crate::project::{Document, History};
+use crate::project::preset_update::{Ask, Source};
+use crate::project::{Document, History, Item};
 use crate::record::{
     ExportCampath, GuardStage, PastRender, Recorder, RenderAsk, RenderEnv, RenderScope,
     RenderStage, StartRender, guard_line, report_lines, shot_verdict,
@@ -131,6 +134,7 @@ pub struct Editor<'w> {
     sequence: ResMut<'w, schedule::Sequence>,
     pub clip: ResMut<'w, crate::editor::Clipboard>,
     pub wall: ResMut<'w, crate::wall_check::WallCheck>,
+    pub impacts: ResMut<'w, crate::impact::Impacts>,
 }
 
 /// The Render tab's resources.
@@ -153,6 +157,8 @@ pub struct Recording<'w> {
     pub bodies: Res<'w, crate::bodies::DemoBodies>,
     /// Test look's tests and viewer (research §34).
     pub tests: ResMut<'w, crate::look_test::LookTests>,
+    /// Rendering with an add-on instead (research §38).
+    pub renderers: ResMut<'w, crate::renderer::Renderers>,
 }
 
 impl Recording<'_> {
@@ -199,11 +205,14 @@ pub fn render_gates(rate: TickRate, demo_ready: bool, ed: &Editor, rec: &Recordi
     let paths: Vec<_> = ed.doc.paths.iter().filter(|p| !p.left_out).collect();
     let queued = paths.len() + ed.doc.shots.iter().filter(|s| !s.left_out).count();
     let queue_eval = paths.iter().all(|p| p.evaluator(rate).is_some());
-    let can_start = demo_ready && !busy && valid.is_ok();
+    let at_work = rec.renderers.at_work();
+    let can_start = demo_ready && !busy && at_work.is_none() && valid.is_ok();
     let blocked = if !demo_ready {
         Some("Open a demo to render.".to_owned())
     } else if busy {
         Some("A render is running.".to_owned())
+    } else if let Some(label) = at_work {
+        Some(format!("{label} is rendering."))
     } else if let Err(e) = &valid {
         Some(format!("{e:#}"))
     } else {
@@ -402,6 +411,7 @@ fn ui(
             &mut shell.invoke,
         )
     });
+    crate::preview::panel(&mut root, &mut rec.preview);
     egui::Panel::bottom("status").show(&mut root, |ui| {
         ui.horizontal(|ui| {
             status_chips(
@@ -482,6 +492,13 @@ fn ui(
                     render_queue(ui, tl, &mut playback, ed, &rec.rec.past, &mut state.report);
                     section(ui, "LOOK TESTS", &rec.tests.tests.len().to_string());
                     crate::look_test::list(ui, &mut rec.tests, rec.rec.busy());
+                    if rec.renderers.on() {
+                        let title =
+                            format!("RENDERS WITH {}", rec.renderers.label().to_uppercase());
+                        let n = crate::renderer::panel::count(&rec.renderers);
+                        section(ui, &title, &n.to_string());
+                        crate::renderer::panel::list(ui, &mut rec.renderers);
+                    }
                 });
             });
     } else if shell.windows.outliner {
@@ -498,6 +515,7 @@ fn ui(
                     &mut playback,
                     &mut cam,
                     &bindings,
+                    rec.preview.view(),
                     ed,
                 )
             });
@@ -653,6 +671,8 @@ fn ui(
     crate::menu::drop_hint(&ctx, &shell.hover, ctx.viewport_rect());
     crate::menu::show_toasts(&ctx, &mut shell.toasts, rest);
     crate::menu::unsaved_prompt(&ctx, &mut shell, &ed.project);
+    crate::menu::stop_prompt(&ctx, &mut shell);
+    crate::asks::prompt(&ctx, &mut ed.project);
     crate::menu::paste_prompt(&ctx, ed, &mut rec.user, tl, &bindings);
     crate::preview::settings_prompt(&ctx, &mut rec.preview, &mut shell.toasts);
     render_prompt(&ctx, ed, &mut rec);
@@ -671,6 +691,16 @@ fn ui(
         && !shell.dialogs.busy()
     {
         shell.commands.write(AppCommand::Pick(PickFor::Lut(id)));
+    }
+
+    // After every panel: an inspector writes its shot back when it is drawn.
+    if let Some(ask) = ctx
+        .data_mut(|d| d.remove_temp::<Option<Ask>>(preset_ask_id()))
+        .flatten()
+        && let Some(notice) =
+            crate::project::preset_update::run(&ask, &mut ed.doc, &mut ed.history, &mut rec.user)
+    {
+        ed.project.message = Some(notice);
     }
 
     // egui works in points; the viewport is in logical pixels.
@@ -822,9 +852,15 @@ fn toolbar(
             {
                 rec.export.write(ExportCampath);
             }
-            let capturing = rec.bodies.lock().capturing.is_some();
+            let others = if busy {
+                Some("A render is running")
+            } else if rec.bodies.lock().capturing.is_some() {
+                Some("Capturing a body in CS2")
+            } else {
+                None
+            };
             let blocker =
-                crate::preview::play_blocker(tl.is_some(), &ed.doc, &ed.sel, rate, busy, capturing);
+                crate::preview::play_blocker(tl.is_some(), &ed.doc, &ed.sel, rate, others);
             crate::preview::toolbar_buttons(ui, &mut rec.preview, blocker);
         });
     });
@@ -1258,6 +1294,7 @@ fn outliner(
     playback: &mut Playback,
     cam: &mut FlyCam,
     bindings: &Bindings,
+    cs2: &crate::preview::Cs2View,
     ed: &mut Editor,
 ) {
     ui.add_space(6.0);
@@ -1287,7 +1324,7 @@ fn outliner(
         .id_salt(*tab as u8)
         .auto_shrink([false, false])
         .show(ui, |ui| match (*tab, tl) {
-            (LeftTab::Shots, _) => schedule::show(ui, tl, playback, bindings, ed),
+            (LeftTab::Shots, _) => schedule::show(ui, tl, playback, bindings, cs2, ed),
             (LeftTab::Match, Some(tl)) => match_tab(ui, tl, poses, playback, cam, ed),
             (LeftTab::Match, None) => {
                 ui.weak("Open a demo to see its rounds, kills and players.");
@@ -1584,6 +1621,9 @@ fn match_tab(
                     pov = Some((k, true));
                     ui.close();
                 }
+                if crate::impact::menu_button(ui, kill) {
+                    ed.impacts.ask(k);
+                }
             });
         }
         if let Some((k, follow)) = pov {
@@ -1755,6 +1795,7 @@ fn player_row(
                     );
             }
         }
+        crate::remote::me_button(ui, pl.and_then(|pl| pl.steamid));
     });
 }
 
@@ -1993,16 +2034,17 @@ fn properties(
             );
             ui.add_space(4.0);
         }
+        // While another project's demo loads, the timeline is still the old
+        // demo's: the shot and impact cards don't check or edit against it.
+        let matching =
+            matches!(status, DemoStatus::Ready { .. }) && ed.project.pending_view.is_none();
         if ed.sel.active_shot(&ed.doc).is_some() {
-            // While another project's demo loads, the timeline is still the
-            // old demo's: the shot card doesn't check or edit against it.
-            let matching =
-                matches!(status, DemoStatus::Ready { .. }) && ed.project.pending_view.is_none();
             shot_card(ui, rate, tl.filter(|_| matching), playback, ed, &presets);
         } else {
             key_card(ui, rate, tl.is_some(), cam, playback, bindings, invoke, ed);
             let range = tl.and_then(Timeline::tick_range);
             path_card(ui, rate, range, bindings, invoke, ed, &presets);
+            crate::impact::card(ui, tl.filter(|_| matching), ed);
         }
     });
 }
@@ -2412,13 +2454,10 @@ fn shot_inspector(
         ui,
         &mut new.visuals,
         &ed.doc.render.visuals,
-        presets,
+        (presets, &waiting(ed.doc.looks(), presets)),
         &id,
-        if shot.is_follow() {
-            LookFor::Follow
-        } else {
-            LookFor::Pov
-        },
+        shot.take_kind(),
+        Item::Shot(i),
     );
 
     match life {
@@ -2651,9 +2690,9 @@ fn body_card(ui: &mut egui::Ui, i: usize, tl: &Timeline, new: &mut PovShot) {
                     .on_hover_text(
                         "Launches CS2 through HLAE (windowed, -insecure), plays this death from \
                          3 s before and logs the body, then closes CS2 and puts its settings \
-                         back. It gives up after 20 minutes; close CS2 to stop it sooner. CS2's ragdoll lands a \
-                         little differently each run (within about 12 u), so the preview is \
-                         close, not exact.",
+                         back. It gives up after 20 minutes; close CS2 to stop it sooner. CS2 makes the \
+                         fall up anew each time, so in a recording the body can end up \
+                         elsewhere than in the preview.",
                     )
                     .clicked()
                 {
@@ -2692,7 +2731,7 @@ fn body_card(ui: &mut egui::Ui, i: usize, tl: &Timeline, new: &mut PovShot) {
 }
 
 /// The body card's line while its capture runs, saying how to end it.
-const CAPTURING: &str = "Close CS2 to stop it; Sightline puts its settings back.";
+pub(crate) const CAPTURING: &str = "Close CS2 to stop it; Sightline puts its settings back.";
 
 /// A shot's end once its follow camera stopped staying on the body in this
 /// edit (`turned_off`): cut to the last alive tick (`alive_end`) if it ran
@@ -2849,6 +2888,7 @@ fn path_card(
         if let Some(path) = ed.doc.paths.get(i) {
             crate::wall_check::path_section(ui, &mut ed.wall, i, path, rate);
         }
+        let waiting = waiting(ed.doc.looks(), presets);
         let doc = &mut *ed.doc;
         if let Some(path) = doc.paths.get_mut(i) {
             ui.add_space(4.0);
@@ -2856,9 +2896,10 @@ fn path_card(
                 ui,
                 &mut path.visuals,
                 &doc.render.visuals,
-                presets,
+                (presets, &waiting),
                 &format!("path-{i}"),
-                LookFor::Path,
+                TakeKind::Path,
+                Item::Path(i),
             );
         }
     });
@@ -3342,7 +3383,7 @@ pub struct CheckInput<'a> {
     /// POV shots that would be rendered.
     pub shots: &'a [PovShot],
     /// The project's visuals, for paths and shots without their own.
-    pub visuals: &'a VisualSettings,
+    pub visuals: &'a Visuals,
     /// Whether a colour grade's LUT file is there (`files::is_file_cached`
     /// in the app, so a slow drive can't stall each frame).
     pub lut_exists: fn(&std::path::Path) -> bool,
@@ -3426,21 +3467,25 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
             Some(Fix::ChooseFolder),
         ));
     }
-    let own = |v: &'a Option<Visuals>| v.as_ref().map_or(c.visuals, |v| &v.settings);
-    // POV shots whose crosshair Sightline draws after CS2 closes (research
-    // §23.12); camera paths and follow shots have no crosshair.
-    let crosshairs: Vec<&Crosshair> = c
-        .shots
-        .iter()
-        .filter_map(|s| own(&s.visuals).drawn_crosshair(!s.is_follow()))
-        .collect();
-    // Colour grades FFmpeg puts on after CS2 closes (research §23.13).
-    let grades: Vec<&ColourGrade> = c
+    // What each path and shot records with.
+    let looks: Vec<(TakeKind, Cow<VisualSettings>)> = c
         .scope
         .iter()
         .filter_map(|&i| c.paths.get(i))
-        .map(|p| &own(&p.visuals).grade)
-        .chain(c.shots.iter().map(|s| &own(&s.visuals).grade))
+        .map(|p| (&p.visuals, TakeKind::Path))
+        .chain(c.shots.iter().map(|s| (&s.visuals, s.take_kind())))
+        .map(|(own, kind)| (kind, c.visuals.resolve(own.as_ref(), kind)))
+        .collect();
+    // POV shots whose crosshair Sightline draws after CS2 closes (research
+    // §23.12); camera paths and follow shots have no crosshair.
+    let crosshairs: Vec<&Crosshair> = looks
+        .iter()
+        .filter_map(|(kind, v)| v.drawn_crosshair(*kind == TakeKind::Pov))
+        .collect();
+    // Colour grades FFmpeg puts on after CS2 closes (research §23.13).
+    let grades: Vec<&ColourGrade> = looks
+        .iter()
+        .map(|(_, v)| &v.grade)
         .filter(|g| g.is_set())
         .collect();
     let retouch_needs_ffmpeg = !(crosshairs.is_empty() && grades.is_empty()) && !c.ffmpeg_found;
@@ -3547,13 +3592,7 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
         items.push(CheckItem::ok(format!("{pov} POV shot{s} ready")));
     }
     // Depth of field: one ReShade preset per CS2 launch (research §33.9).
-    let dof_looks = c
-        .scope
-        .iter()
-        .filter_map(|&i| c.paths.get(i))
-        .map(|p| own(&p.visuals))
-        .chain(c.shots.iter().map(|s| own(&s.visuals)));
-    match sightline_hlae::render::batch_dof(dof_looks) {
+    match sightline_hlae::render::batch_dof(looks.iter().map(|(_, v)| &**v)) {
         Ok(None) => {}
         Ok(Some(_)) => {
             items.push(match c.reshade {
@@ -3596,17 +3635,10 @@ pub fn render_checklist<'a>(c: &CheckInput<'a>) -> Vec<CheckItem> {
         }),
     }
     let mut untested: Vec<&str> = Vec::new();
-    let looks = c
-        .scope
+    for what in looks
         .iter()
-        .filter_map(|&i| c.paths.get(i))
-        .map(|p| own(&p.visuals).untested(false))
-        .chain(
-            c.shots
-                .iter()
-                .map(|s| own(&s.visuals).untested(!s.is_follow())),
-        );
-    for what in looks.flatten() {
+        .flat_map(|(kind, v)| v.untested(*kind == TakeKind::Pov))
+    {
         if !untested.contains(&what) {
             untested.push(what);
         }
@@ -3781,20 +3813,21 @@ fn scope_estimate(
     // A take with a colour grade or a drawn crosshair is retouched through
     // a scratch copy of its frames, one take at a time after CS2 closes
     // (`ffmpeg::Retouch`): the largest such take is counted once more.
-    fn own<'a>(v: &'a Option<Visuals>, project: &'a VisualSettings) -> &'a VisualSettings {
-        v.as_ref().map_or(project, |v| &v.settings)
-    }
-    let project = &s.visuals.settings;
     let scratch = paths
         .iter()
-        .filter(|p| own(&p.visuals, project).grade.is_set())
+        .filter(|p| {
+            s.visuals_of(p.visuals.as_ref(), TakeKind::Path)
+                .grade
+                .is_set()
+        })
         .map(|p| batch_frames(std::slice::from_ref(p), rate, s.fps))
         .chain(
             shots
                 .iter()
                 .filter(|p| {
-                    let v = own(&p.visuals, project);
-                    v.grade.is_set() || v.drawn_crosshair(!p.is_follow()).is_some()
+                    let kind = p.take_kind();
+                    let v = s.visuals_of(p.visuals.as_ref(), kind);
+                    v.grade.is_set() || v.drawn_crosshair(kind == TakeKind::Pov).is_some()
                 })
                 .map(shot_frames),
         )
@@ -4265,6 +4298,10 @@ fn render_view_label(ctx: &egui::Context, rest: Rect, ed: &Editor) {
     } else {
         ("Nothing to render yet".to_owned(), false)
     };
+    view_label(ctx, rest, text, good);
+}
+
+fn view_label(ctx: &egui::Context, rest: Rect, text: String, good: bool) {
     egui::Area::new("render-view-label".into())
         .order(egui::Order::Middle)
         .fixed_pos(rest.left_top() + vec2(10.0, 10.0))
@@ -4275,6 +4312,9 @@ fn render_view_label(ctx: &egui::Context, rest: Rect, ed: &Editor) {
                 .inner_margin(egui::Margin::symmetric(8, 4))
                 .corner_radius(4.0)
                 .show(ui, |ui| {
+                    // An area offers the width it had: after a short text, a
+                    // longer one would be broken into a narrow column.
+                    ui.set_max_width((rest.width() - 36.0).max(0.0));
                     let t = egui::RichText::new(text);
                     ui.label(if good { t } else { t.color(WARN) });
                 });
@@ -4303,12 +4343,20 @@ fn render_panel(
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Render").font(theme::semibold(17.0)));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !busy {
+            if !busy && !rec.renderers.on() {
                 preset_combo(ui, &rec.user, &mut ed.doc.render);
             }
         });
     });
     ui.separator();
+    // A CS2 render always shows its own progress.
+    if !busy {
+        crate::renderer::panel::switch(ui, &mut rec.renderers);
+        if rec.renderers.on() {
+            renderer_column(ui, rate, cfg, windows, commands, ed, rec);
+            return;
+        }
+    }
     let root = cfg.0.render_root(ed.doc.render.output_dir.as_deref());
     rec.env.refresh(&root, &cfg.0.installs);
     if busy {
@@ -4343,7 +4391,7 @@ fn render_panel(
             paths: &ed.doc.paths,
             scope,
             shots,
-            visuals: &ed.doc.render.visuals.settings,
+            visuals: &ed.doc.render.visuals,
             lut_exists: crate::files::is_file_cached,
             reshade,
             game_reshade_ini: rec.env.game_reshade_ini.as_deref(),
@@ -4363,6 +4411,13 @@ fn render_panel(
     // One CS2 at a time: a body capture owns the game and its settings.
     if rec.bodies.lock().capturing.is_some() {
         let line = CheckItem::problem(widgets::Dot::Error, "Capturing a body in CS2", None);
+        items.push(line.clone());
+        test_items.push(line);
+    }
+    // Both want the graphics card and most of the memory.
+    if let Some(label) = rec.renderers.at_work() {
+        let words = format!("{label} is rendering");
+        let line = CheckItem::problem(widgets::Dot::Error, words, None);
         items.push(line.clone());
         test_items.push(line);
     }
@@ -4422,13 +4477,47 @@ fn render_panel(
             }
             RenderTab::Look => {
                 let presets = rec.user.settings.all_visual_presets();
-                look_tab(ui, &mut rec.user, &mut r.visuals, &presets);
+                let waiting = waiting(ed.doc.looks(), &presets);
+                let v = &mut ed.doc.render.visuals;
+                look_tab(ui, &rec.user, v, &presets, &waiting);
                 ui.add_space(6.0);
                 player_names_card(ui, tl, &mut ed.doc.names, &mut ed.project);
             }
             RenderTab::Advanced => advanced_settings(ui, &mut rec.user, r),
         }
     });
+}
+
+/// The Render column while an add-on is picked.
+fn renderer_column(
+    ui: &mut egui::Ui,
+    rate: TickRate,
+    cfg: &AppConfig,
+    windows: &mut Windows,
+    commands: &mut MessageWriter<AppCommand>,
+    ed: &Editor,
+    rec: &mut Recording,
+) {
+    use crate::renderer::panel::{Do, Shot, column};
+    let doc = &ed.doc;
+    let selected = match ed.sel.active_shot(doc) {
+        Some(s) => Some((s.name.as_str(), rate.seconds(s.end - s.start.0))),
+        None => ed
+            .sel
+            .active(doc)
+            .map(|p| (p.name.as_str(), path_seconds(rate, p))),
+    };
+    let shot = Shot {
+        selected,
+        size: (doc.render.width, doc.render.height),
+        fps: doc.render.fps,
+        chosen: cfg.0.render_root(doc.render.output_dir.as_deref()),
+    };
+    match column(ui, &mut rec.renderers, &shot) {
+        Some(Do::Browse) => drop(commands.write(AppCommand::Pick(PickFor::RenderFolder))),
+        Some(Do::Settings) => windows.open_settings(SettingsPage::Addons),
+        None => {}
+    }
 }
 
 /// The sticky footer: one line that says whether the queue is ready (the
@@ -4933,10 +5022,25 @@ fn advanced_settings(ui: &mut egui::Ui, user: &mut UserSettingsFile, r: &mut Ren
 /// The name typed in the Advanced card's preset row (egui temp data).
 const PRESET_NAME: &str = "sightline-preset-name";
 
+/// Whether two render settings do the same. What their looks' presets were
+/// when copied doesn't count: a render preset saved before that was kept has
+/// none.
+fn same_render(a: &RenderSettings, b: &RenderSettings) -> bool {
+    let bare = |r: &RenderSettings| {
+        let mut r = r.clone();
+        r.visuals.from = None;
+        r
+    };
+    bare(a) == bare(b)
+}
+
 /// The Render panel header's preset picker.
 fn preset_combo(ui: &mut egui::Ui, user: &UserSettingsFile, r: &mut RenderSettings) {
     let presets = &user.settings.presets;
-    let current = presets.iter().find(|p| p.settings == *r).map(|p| &p.name);
+    let current = presets
+        .iter()
+        .find(|p| same_render(&p.settings, r))
+        .map(|p| &p.name);
     let shown = match current {
         Some(n) => n.as_str(),
         None if presets.is_empty() => "No presets",
@@ -4952,6 +5056,8 @@ fn preset_combo(ui: &mut egui::Ui, user: &UserSettingsFile, r: &mut RenderSettin
                     .clicked()
                 {
                     *r = p.settings.clone();
+                    r.visuals
+                        .note_origin(&user.settings.all_visual_presets(), Place::Project);
                     let name = p.name.clone();
                     ui.data_mut(|d| d.insert_temp(egui::Id::new(PRESET_NAME), name));
                 }
@@ -5164,6 +5270,16 @@ enum LookFor {
     Follow,
 }
 
+impl From<TakeKind> for LookFor {
+    fn from(kind: TakeKind) -> Self {
+        match kind {
+            TakeKind::Pov => Self::Pov,
+            TakeKind::Follow => Self::Follow,
+            TakeKind::Path => Self::Path,
+        }
+    }
+}
+
 /// The visual presets as a row of chips (the Look tab and the prompt
 /// before a render): a click copies that preset's settings. The chip of the
 /// preset the settings came from is lit while they still match it.
@@ -5171,12 +5287,12 @@ fn preset_chips(ui: &mut egui::Ui, v: &mut Visuals, presets: &[VisualPreset]) {
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = vec2(4.0, 4.0);
         for p in presets {
-            let on = v.preset.as_deref() == Some(p.name.as_str()) && v.settings == p.settings;
+            let on = v.preset.as_deref() == Some(p.name.as_str()) && v.is_preset(p);
             if ui
                 .selectable_label(on, &p.name)
                 .on_hover_text(
                     "Copy this preset's settings; changing any of them afterwards \
-                     shows \"(changed)\"",
+                     shows \"(customised)\"",
                 )
                 .clicked()
             {
@@ -5184,9 +5300,43 @@ fn preset_chips(ui: &mut egui::Ui, v: &mut Visuals, presets: &[VisualPreset]) {
             }
         }
     });
-    let label = v.label(presets);
+    let label = v.project_label(presets);
     if !presets.iter().any(|p| p.name == label) {
         ui.weak(label);
+    }
+}
+
+/// Where a preset button leaves its [`Ask`] for the end of the frame.
+fn preset_ask_id() -> egui::Id {
+    egui::Id::new("sightline-preset-ask")
+}
+
+fn ask_preset(ui: &egui::Ui, ask: Ask) {
+    ui.data_mut(|d| d.insert_temp(preset_ask_id(), Some(ask)));
+}
+
+/// The looks of one preset that wait for the user, with their buttons.
+fn waiting_rows(ui: &mut egui::Ui, w: &Waiting) {
+    if let Some(line) = w.older_line() {
+        ui.label(line);
+        if ui.button("Update shots").clicked() {
+            ask_preset(ui, Ask::UpdateOlder(w.name.clone()));
+        }
+    }
+    for (line, link) in [
+        (w.unsure_line(), Link::Unsure),
+        (w.another_line(), Link::Another),
+    ] {
+        let Some(line) = line else { continue };
+        ui.label(line);
+        ui.horizontal_wrapped(|ui| {
+            if ui.button(format!("Use \"{}\"", w.name)).clicked() {
+                ask_preset(ui, Ask::Use(w.name.clone(), link));
+            }
+            if ui.button("Keep as customised").clicked() {
+                ask_preset(ui, Ask::Keep(w.name.clone(), link));
+            }
+        });
     }
 }
 
@@ -5415,6 +5565,7 @@ fn hidden_summary(s: &VisualSettings) -> String {
 fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
     let pov_too = kind != LookFor::Path;
     let eyes = matches!(kind, LookFor::Project | LookFor::Pov);
+    let show_on = &mut v.show_on;
     let s = &mut v.settings;
     let note = "Set after your configs and commands, so it wins, and put back after the take";
     let summary = hud_summary(s);
@@ -5457,6 +5608,12 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
                                  filters after the take",
                             );
                     }
+                    ui.checkbox(&mut s.kill_feed.hide_assists, "Hide assists")
+                        .on_hover_text(
+                            "Hide the assister's name, the \"+\" and the flash icon \
+                             (mirv_deathmsg filter). Clears your own mirv_deathmsg \
+                             filters after the take",
+                        );
                     ui.horizontal(|ui| {
                         let mut keep = s.kill_feed.lifetime.is_some();
                         if ui
@@ -5490,6 +5647,15 @@ fn visual_options(ui: &mut egui::Ui, v: &mut Visuals, id: &str, kind: LookFor) {
                     .response
                     .on_hover_text("cl_drawhud_force_radar");
             });
+            // A path's or shot's own look has no "Show on".
+            if kind == LookFor::Project {
+                ui.label("Show on");
+                ui.indent(("sightline-show-on", id), |ui| {
+                    for k in TakeKind::ALL {
+                        ui.checkbox(show_on.on_mut(k), k.label());
+                    }
+                });
+            }
         },
     );
     if eyes {
@@ -6068,34 +6234,37 @@ fn own_visuals(
     ui: &mut egui::Ui,
     own: &mut Option<Visuals>,
     project: &Visuals,
-    presets: &[VisualPreset],
+    (presets, waiting): (&[VisualPreset], &[Waiting]),
     id: &str,
-    kind: LookFor,
+    kind: TakeKind,
+    item: Item,
 ) {
-    let project_label = format!("Project's ({})", project.label(presets));
+    let project_line = project.project_line(presets, kind);
     let shown = own
         .as_ref()
-        .map_or_else(|| project_label.clone(), |v| v.label(presets));
+        .map_or_else(|| project_line.clone(), |v| v.label(presets));
     ui.horizontal(|ui| {
         ui.label("Visuals");
         egui::ComboBox::from_id_salt(("sightline-own-visuals", id))
             .selected_text(shown)
+            // The project's line can be wider than the column.
+            .wrap()
             .show_ui(ui, |ui| {
-                if ui.selectable_label(own.is_none(), &project_label).clicked() {
+                if ui.selectable_label(own.is_none(), &project_line).clicked() {
                     *own = None;
                 }
                 if ui
                     .selectable_label(false, "A copy of the project's")
                     .clicked()
                 {
-                    *own = Some(project.clone());
+                    *own = Some(project.own_copy(kind));
                 }
                 for p in presets {
                     let on = own.as_ref().is_some_and(|v| {
                         v.preset.as_deref() == Some(p.name.as_str()) && v.settings == p.settings
                     });
                     if ui.selectable_label(on, &p.name).clicked() {
-                        *own = Some(Visuals::from_preset(p));
+                        *own = Some(Visuals::own_from_preset(p));
                     }
                 }
             })
@@ -6106,20 +6275,58 @@ fn own_visuals(
             );
     });
     if let Some(v) = own {
+        own_preset_rows(ui, v, (presets, waiting), item);
         egui::CollapsingHeader::new("Its own visuals")
             .id_salt(("sightline-own-visuals-edit", id))
             .default_open(false)
-            .show(ui, |ui| visual_options(ui, v, id, kind));
+            .show(ui, |ui| visual_options(ui, v, id, kind.into()));
+    }
+}
+
+/// The preset buttons of a path's or shot's own look, where it differs from
+/// its preset.
+fn own_preset_rows(
+    ui: &mut egui::Ui,
+    v: &mut Visuals,
+    (presets, waiting): (&[VisualPreset], &[Waiting]),
+    item: Item,
+) {
+    let Some(p) = presets.iter().find(|p| v.preset.as_ref() == Some(&p.name)) else {
+        return;
+    };
+    match v.link(presets, Place::Own) {
+        Link::Customised => {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Re-apply preset").clicked() {
+                    v.take(p, Place::Own);
+                }
+                let update = match item {
+                    Item::Shot(_) => "Update preset from this shot",
+                    Item::Path(_) => "Update preset from this path",
+                };
+                if !p.is_built_in() && ui.button(update).clicked() {
+                    ask_preset(ui, Ask::Save(p.name.clone(), Source::Item(item)));
+                }
+            });
+        }
+        Link::Older | Link::Unsure | Link::Another => {
+            if let Some(w) = waiting.iter().find(|w| w.name == p.name) {
+                waiting_rows(ui, w);
+            }
+        }
+        Link::None | Link::Same | Link::Missing => {}
     }
 }
 
 /// The Render workspace's Look tab: the preset chips with "+ Save" (which
-/// opens the save row), the four groups and where they apply.
+/// opens the save row), what waits for the user, the four groups and where
+/// they apply.
 fn look_tab(
     ui: &mut egui::Ui,
-    user: &mut UserSettingsFile,
+    user: &UserSettingsFile,
     v: &mut Visuals,
     presets: &[VisualPreset],
+    waiting: &[Waiting],
 ) {
     let save_id = egui::Id::new(VISUAL_PRESET_NAME).with("open");
     let mut saving = ui.data(|d| d.get_temp::<bool>(save_id)).unwrap_or(false);
@@ -6133,7 +6340,11 @@ fn look_tab(
     }
     ui.data_mut(|d| d.insert_temp(save_id, saving));
     if saving {
-        visual_preset_save_row(ui, user, v);
+        visual_preset_save_row(ui, user);
+    }
+    for w in waiting {
+        ui.add_space(4.0);
+        waiting_rows(ui, w);
     }
     ui.add_space(6.0);
     visual_options(ui, v, "look", LookFor::Project);
@@ -6148,7 +6359,7 @@ fn look_tab(
 const VISUAL_PRESET_NAME: &str = "sightline-visual-preset-name";
 
 /// Save the project's visual settings as a preset of the user's own.
-fn visual_preset_save_row(ui: &mut egui::Ui, user: &mut UserSettingsFile, v: &mut Visuals) {
+fn visual_preset_save_row(ui: &mut egui::Ui, user: &UserSettingsFile) {
     let id = egui::Id::new(VISUAL_PRESET_NAME);
     let mut name = ui
         .data_mut(|d| d.get_temp::<String>(id))
@@ -6159,11 +6370,17 @@ fn visual_preset_save_row(ui: &mut egui::Ui, user: &mut UserSettingsFile, v: &mu
                 .hint_text("preset name")
                 .desired_width(110.0),
         );
-        let n = name.trim().to_string();
+        let n = name.trim();
+        let exists = user.settings.visual_presets.iter().any(|p| p.name == n);
+        let words = if exists {
+            "Update preset"
+        } else {
+            "Save as preset"
+        };
         if ui
             .add_enabled(
                 user.error.is_none() && !n.is_empty(),
-                egui::Button::new("Save as preset"),
+                egui::Button::new(words),
             )
             .on_hover_text(
                 "Keep these visual settings as a preset for every project, in \
@@ -6171,31 +6388,11 @@ fn visual_preset_save_row(ui: &mut egui::Ui, user: &mut UserSettingsFile, v: &mu
             )
             .clicked()
         {
-            let saved = user
-                .settings
-                .upsert_visual(&n, v.settings.clone())
-                .and_then(|name| user.save().map(|()| name));
-            let note = match saved {
-                Ok(name) => {
-                    v.preset = Some(name.clone());
-                    (false, format!("Saved visual preset \"{name}\""))
-                }
-                Err(e) => (true, format!("{e:#}")),
-            };
-            ui.data_mut(|d| d.insert_temp(id.with("note"), note));
+            ask_preset(ui, Ask::Save(n.to_owned(), Source::Project));
         }
     });
     if let Some(e) = &user.error {
         ui.colored_label(WARN, format!("Presets can't be saved: {e}"));
-    }
-    match ui.data_mut(|d| d.get_temp::<(bool, String)>(id.with("note"))) {
-        Some((false, m)) => {
-            ui.weak(m);
-        }
-        Some((true, m)) => {
-            ui.colored_label(ERROR, m);
-        }
-        None => {}
     }
     ui.data_mut(|d| d.insert_temp(id, name));
 }
@@ -6310,7 +6507,7 @@ fn commands_preview(ui: &mut egui::Ui, r: &RenderSettings) {
             ui.weak(format!("… and {} more", c.run.len() - SHOWN));
         }
     }
-    let look = look(&r.visuals.settings, None);
+    let look = look(&r.visuals_of(None, TakeKind::Path), None);
     let options = look.options;
     for o in &options {
         ui.label(
@@ -7173,6 +7370,32 @@ mod tests {
     }
 
     #[test]
+    fn the_view_label_grows_with_its_text() {
+        let ctx = egui::Context::default();
+        let rest = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(900.0, 500.0));
+        let size = |text: &str| {
+            for _ in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(rest),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    view_label(&ui.ctx().clone(), rest, text.to_owned(), true)
+                });
+                out.textures_delta.clear();
+            }
+            let id = egui::Id::new("render-view-label");
+            ctx.memory(|m| m.area_rect(id)).unwrap().size()
+        };
+        let short = size("R");
+        let long = size("Ramp · through the path camera");
+        assert_eq!(long.y, short.y, "one line");
+        assert!(long.x > short.x);
+        let more = size(&"a long name ".repeat(40));
+        assert!(more.x <= rest.width() && more.y > short.y);
+    }
+
+    #[test]
     fn a_number_field_out_of_range_is_shown_as_it_is() {
         // The behaviour the source check relies on, in egui itself.
         let ctx = egui::Context::default();
@@ -7420,6 +7643,25 @@ mod tests {
     }
 
     #[test]
+    fn the_estimate_counts_no_crosshair_where_show_on_is_off() {
+        let rate = TickRate::CS2_DEMO;
+        let mut s = RenderSettings::default();
+        RenderFormat::Tga.apply(&mut s);
+        s.fps = 60.0;
+        s.visuals.settings.crosshair = CrosshairChoice::Drawn(Crosshair::default());
+        let shot = [PovShot::new(
+            "Entry",
+            sightline_core::pov::STEAMID64_BASE + 22,
+            Tick::from_int(1600),
+            Tick::from_int(1728),
+        )];
+        let bytes = |s: &RenderSettings| scope_estimate(s, rate, &[], &shot).unwrap().0;
+        assert_eq!(bytes(&s), estimate_bytes(&s, 2 * 124).unwrap());
+        s.visuals.show_on.pov = false;
+        assert_eq!(bytes(&s), estimate_bytes(&s, 124).unwrap());
+    }
+
+    #[test]
     fn the_selected_scope_is_the_shot_else_the_active_path() {
         let mut doc = Document::default();
         doc.paths.push(path("A", &[100, 200]));
@@ -7517,9 +7759,9 @@ mod tests {
     fn checklist_flags_what_stops_a_colour_grade() {
         let paths = [path("Entry", &[100, 200])];
         let graded = |lut: Option<&str>| {
-            let mut v = VisualSettings::default();
-            v.grade.saturation = 1.2;
-            v.grade.lut = lut.map(PathBuf::from);
+            let mut v = Visuals::default();
+            v.settings.grade.saturation = 1.2;
+            v.settings.grade.lut = lut.map(PathBuf::from);
             &*Box::leak(Box::new(v))
         };
         // A grade with FFmpeg and a LUT that's there: all green.
@@ -7665,7 +7907,7 @@ mod tests {
         assert!(items.iter().any(|i| i.text == "1 POV shot ready"));
         assert!(!items.iter().any(|i| i.text.starts_with("Not checked")));
         let mut frag = shots.clone();
-        frag[0].visuals = Some(Visuals::from_preset(
+        frag[0].visuals = Some(Visuals::own_from_preset(
             &sightline_core::visuals::built_in_presets()[1],
         ));
         let items = render_checklist(&CheckInput {
@@ -7753,14 +7995,23 @@ mod tests {
             )
         );
         // Camera paths never draw one, whatever the project's look says.
-        let project = VisualSettings {
-            crosshair: CrosshairChoice::Drawn(Crosshair::default()),
-            ..VisualSettings::default()
-        };
+        let mut project = Visuals::default();
+        project.settings.crosshair = CrosshairChoice::Drawn(Crosshair::default());
         let paths = [path("Entry", &[100, 200])];
         let mut c = input(&paths, &[0]);
         c.visuals = &project;
         c.ffmpeg_found = false;
+        assert!(!text(&c).iter().any(|t| t.contains("crosshair")));
+        // Nor does a POV shot while "Show on" is off for it.
+        let shots = [PovShot {
+            visuals: None,
+            ..shots[0].clone()
+        }];
+        c.shots = &shots;
+        assert!(text(&c).iter().any(|t| t.contains("the chosen crosshair")));
+        let mut off = project.clone();
+        off.show_on.pov = false;
+        c.visuals = &off;
         assert!(!text(&c).iter().any(|t| t.contains("crosshair")));
     }
 
@@ -7849,9 +8100,180 @@ mod tests {
     fn card_summaries_say_what_is_inside() {
         let mut r = RenderSettings::default();
         let presets = crate::settings::UserSettings::default().all_visual_presets();
-        assert_eq!(r.visuals.label(&presets), "Clean");
+        assert_eq!(r.visuals.project_label(&presets), "Clean");
+        assert_eq!(
+            RenderSettings::new_project()
+                .visuals
+                .project_label(&presets),
+            "Clean"
+        );
         r.visuals.settings.sky = Sky::Off;
-        assert_eq!(r.visuals.label(&presets), "Custom");
+        assert_eq!(r.visuals.project_label(&presets), "Custom");
+    }
+
+    /// A look's editor without a window, in a column `wide` points across.
+    struct LookEditor {
+        ctx: egui::Context,
+        time: f64,
+        wide: f32,
+        /// The project's own look, else that of a take of this kind.
+        kind: Option<TakeKind>,
+        look: Visuals,
+    }
+
+    impl LookEditor {
+        fn new(kind: Option<TakeKind>, look: Visuals, wide: f32) -> Self {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let mut e = Self {
+                ctx,
+                time: 0.0,
+                wide,
+                kind,
+                look,
+            };
+            e.click("HUD and kill feed");
+            e
+        }
+
+        /// One frame: every text shown and where it is.
+        fn frame(&mut self, events: Vec<egui::Event>) -> Vec<(String, Rect)> {
+            self.time += 0.5;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(self.wide, 2000.0),
+                )),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (kind, look) = (self.kind, &mut self.look);
+            let mut out = self.ctx.run_ui(input, |ui| match kind {
+                // Under "Its own visuals", as in the inspector.
+                Some(kind) => {
+                    ui.indent("own", |ui| visual_options(ui, look, "test", kind.into()));
+                }
+                None => visual_options(ui, look, "test", LookFor::Project),
+            });
+            // Nothing paints here, and egui panics if these are dropped.
+            out.textures_delta.clear();
+            fn texts(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+                match s {
+                    egui::Shape::Text(t) => {
+                        out.push((t.galley.text().to_owned(), t.visual_bounding_rect()));
+                    }
+                    egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                    _ => {}
+                }
+            }
+            let mut found = Vec::new();
+            out.shapes.iter().for_each(|s| texts(&s.shape, &mut found));
+            found
+        }
+
+        /// Where the text starting with `words` is, once all has opened.
+        fn find(&mut self, words: &str) -> Option<Rect> {
+            for _ in 0..3 {
+                self.frame(vec![]);
+            }
+            let all = self.frame(vec![]);
+            all.iter().find(|t| t.0.starts_with(words)).map(|t| t.1)
+        }
+
+        #[track_caller]
+        fn click(&mut self, words: &str) {
+            let place = self.find(words);
+            let pos = place.unwrap_or_else(|| panic!("no {words:?}")).center();
+            let press = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            self.frame(vec![egui::Event::PointerMoved(pos)]);
+            self.frame(vec![press(true)]);
+            self.frame(vec![press(false)]);
+        }
+    }
+
+    /// The project's look and a take's own look of each kind.
+    const LOOKS: [Option<TakeKind>; 4] = [
+        None,
+        Some(TakeKind::Pov),
+        Some(TakeKind::Follow),
+        Some(TakeKind::Path),
+    ];
+
+    #[test]
+    fn hide_assists_shows_with_the_other_kill_feed_options() {
+        // The Edit inspector at its narrowest (280), less its margins.
+        const NARROW: f32 = 264.0;
+        for kind in LOOKS {
+            for hud in HudMode::ALL {
+                let mut look = Visuals::default();
+                look.settings.hud = hud;
+                let mut e = LookEditor::new(kind, look, NARROW);
+                let place = e.find("Hide assists");
+                assert_eq!(place.is_some(), hud.shows_kill_feed(), "{hud:?}");
+                // The option every kind of shot already had.
+                let other = e.find("Keep kills on screen for");
+                assert_eq!(place.is_some(), other.is_some(), "{hud:?}");
+                if let Some(place) = place {
+                    assert!(place.right() <= NARROW, "past the edge: {place:?}");
+                    // On one line.
+                    assert!(place.height() < 20.0, "{place:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_hide_assists_is_one_change() {
+        for kind in LOOKS {
+            let mut look = Visuals::default();
+            look.settings.hud = HudMode::KillFeed;
+            let before = look.clone();
+            let mut e = LookEditor::new(kind, look, 300.0);
+            // Opening and drawing the card changes nothing.
+            assert_eq!(e.look, before);
+            e.click("Hide assists");
+            let mut want = before.clone();
+            want.settings.kill_feed.hide_assists = true;
+            assert_eq!(e.look, want, "this setting and no other");
+
+            // One undo step on a path or shot. The project's own look is
+            // outside undo, whatever the option.
+            if let Some(kind) = kind {
+                let mut doc = Document::default();
+                doc.paths.push(CameraPath::new("Path"));
+                doc.shots
+                    .push(PovShot::new("POV 1", 1, Tick::new(0.0), Tick::new(64.0)));
+                if kind == TakeKind::Follow {
+                    doc.shots[0].follow = Some(FollowCamera::default());
+                }
+                let set = |doc: &mut Document, look: &Visuals| {
+                    *match kind {
+                        TakeKind::Path => &mut doc.paths[0].visuals,
+                        TakeKind::Pov | TakeKind::Follow => &mut doc.shots[0].visuals,
+                    } = Some(look.clone());
+                };
+                set(&mut doc, &before);
+                let old = doc.clone();
+                let mut history = crate::project::History::default();
+                history.reset(&doc);
+                set(&mut doc, &e.look);
+                assert!(history.commit(&doc));
+                assert!(!history.commit(&doc));
+                assert!(history.undo(&mut doc));
+                assert_eq!(doc, old);
+                assert!(!history.undo(&mut doc));
+            }
+
+            // A second click turns it off again.
+            e.click("Hide assists");
+            assert_eq!(e.look, before);
+        }
     }
 
     #[test]

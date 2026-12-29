@@ -50,6 +50,13 @@ fn libraries_needed_at_the_start_have_the_limit_too() {
         })
         .expect("a load configuration");
     assert_eq!(u16_at(config + 0x4e), 0xa00);
+    // And the C runtime is built in (`.cargo/config.toml`).
+    let wants = |name: &[u8]| {
+        exe.windows(name.len())
+            .any(|w| w.eq_ignore_ascii_case(name))
+    };
+    assert!(!wants(b"vcruntime140"));
+    assert!(wants(b"kernel32.dll"));
 }
 
 #[test]

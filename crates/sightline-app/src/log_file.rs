@@ -122,7 +122,8 @@ pub fn open(dir: &Path, unix_secs: u64, pid: u32) -> std::io::Result<(PathBuf, F
 }
 
 /// Replace the number in every Steam account folder in `text`
-/// (`userdata\<digits>\` or with `/`, any case) with `<account>`.
+/// (`userdata\<digits>`, or with `/`, any case, whatever follows but a
+/// letter) with `<account>`.
 pub fn redact_accounts(text: &str) -> std::borrow::Cow<'_, str> {
     const KEY: &str = "userdata";
     let lower = text.to_ascii_lowercase();
@@ -144,7 +145,7 @@ pub fn redact_accounts(text: &str) -> std::borrow::Cow<'_, str> {
             .take_while(|b| b.is_ascii_digit())
             .count();
         let end = sep + 1 + digits;
-        if digits == 0 || !matches!(bytes.get(end), Some(b'\\' | b'/') | None) {
+        if digits == 0 || bytes.get(end).is_some_and(u8::is_ascii_alphanumeric) {
             continue;
         }
         out.push_str(&text[last..sep + 1]);
@@ -284,7 +285,7 @@ pub fn report(file: Option<Res<LogFile>>) {
 
 /// Unix seconds as UTC (year, month, day, hour, minute, second), from
 /// Howard Hinnant's `civil_from_days`.
-fn utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
+pub fn utc(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
     let days = (secs / 86_400) as i64;
     let rem = secs % 86_400;
     let z = days + 719_468;
@@ -383,6 +384,10 @@ mod tests {
             assert_eq!(redact_accounts(same), same);
         }
         assert_eq!(redact_accounts("userdata/99"), "userdata/<account>");
+        assert_eq!(
+            redact_accounts(r"couldn't open the folder C:\Steam\userdata\99. So CS2"),
+            r"couldn't open the folder C:\Steam\userdata\<account>. So CS2"
+        );
 
         // Through the writer.
         let dir = TestDir::new("log-redact");

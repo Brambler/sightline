@@ -17,6 +17,7 @@
 //! [`DIALOG_WAKE`], so it doesn't keep the GPU and the compositor busy behind
 //! the dialog.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -56,6 +57,7 @@ impl Plugin for FilesPlugin {
                     drag_and_drop,
                     close_requested,
                     run_commands,
+                    exit_when_stopped,
                     poll_dialog,
                     idle_while_dialog,
                     project_events,
@@ -98,6 +100,8 @@ pub enum AppCommand {
     SetPath(PathSetting, Option<PathBuf>),
     /// The answer to "Save changes?".
     Answer(Answer),
+    /// The answer to "Stop it and close?".
+    StopAndExit(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -327,6 +331,18 @@ pub struct UnsavedGuard {
     /// The document as it was when Exit was confirmed while Play in CS2's
     /// CS2 closes first.
     exit_as: Option<Document>,
+    /// "A clip is being drawn. Stop it and close?" is open.
+    pub stop: bool,
+    /// It was stopped, and Sightline closes once it has ended. The document
+    /// as it was at that answer.
+    stopping: Option<Document>,
+}
+
+impl UnsavedGuard {
+    /// A question about closing or saving is open.
+    pub fn asks(&self) -> bool {
+        self.prompt.is_some() || self.stop
+    }
 }
 
 /// A file being dragged over the window (for the drop hint).
@@ -479,18 +495,31 @@ struct Exports<'w> {
     /// Play in CS2: closing Sightline closes CS2 first.
     preview: ResMut<'w, crate::preview::Preview>,
     capture: Res<'w, crate::bodies::CaptureJob>,
+    addons: Res<'w, crate::addons::AddonPage>,
+    renderers: Res<'w, crate::renderer::Renderers>,
 }
 
 impl Exports<'_> {
     /// What stops Sightline closing, in words, if anything: closing mid-export
     /// would leave the CLI and its scratch folder behind, and closing during
     /// a body capture would leave CS2's settings unrestored.
-    fn blocking(&self) -> Option<&'static str> {
+    fn blocking(&self) -> Option<Cow<'static, str>> {
         if self.capture.running() {
             return Some(
                 "A body capture is running in CS2; wait for it to finish, or close CS2 to \
-                 stop it; Sightline puts its settings back.",
+                 stop it; Sightline puts its settings back."
+                    .into(),
             );
+        }
+        if self.addons.blocks_closing() {
+            return Some(
+                "Sightline is working on an add-on; cancel it in Settings > Add-ons, or wait \
+                 until it is done."
+                    .into(),
+            );
+        }
+        if let Some(why) = self.renderers.blocks_closing() {
+            return Some(why.into());
         }
         close_blocker(
             self.map.is_running(),
@@ -498,8 +527,12 @@ impl Exports<'_> {
             self.models.exporting(),
             crate::loading::copy_running(),
         )
+        .map(Cow::from)
     }
 }
+
+/// While a render is stopped to close Sightline.
+const STOPPING: &str = "Stopping the render. Sightline closes once its pictures are safe.";
 
 /// After CS2 closed for an Exit: ask about unsaved changes again only if
 /// the project changed since that Exit was confirmed.
@@ -537,7 +570,7 @@ fn close_blocker(
 
 /// Everything `run_commands` can do.
 #[derive(SystemParam)]
-struct Doers<'w> {
+pub(crate) struct Doers<'w> {
     dialogs: ResMut<'w, FileDialogs>,
     guard: ResMut<'w, UnsavedGuard>,
     state: ResMut<'w, ProjectState>,
@@ -582,7 +615,11 @@ impl Doers<'_> {
             }
             Then::OpenDialog => self.pick(PickFor::OpenProject),
             Then::Exit => {
-                if !self.can_close() {
+                if self.guard.stopping.is_some() && self.exports.renderers.running() {
+                    self.state.info(STOPPING);
+                } else if self.exports.renderers.running() && !self.recorder.busy() {
+                    self.guard.stop = true;
+                } else if !self.can_close() {
                     // `can_close` said why.
                 } else if self.exports.preview.alive() {
                     // CS2's settings go back once it has exited; then
@@ -600,7 +637,7 @@ impl Doers<'_> {
             Then::InstallUpdate => {
                 if self.exports.preview.alive() {
                     self.state
-                        .error("Close the preview CS2 first (Close CS2 in the toolbar).");
+                        .error("Close the preview CS2 first (Close CS2 at the top of the window).");
                 } else if self.can_close() {
                     self.windows.install_update = true;
                 }
@@ -793,6 +830,14 @@ fn run_commands(mut commands: MessageReader<AppCommand>, mut d: Doers) {
                 }
             }
             AppCommand::CancelExit => d.guard.exit_as = None,
+            AppCommand::StopAndExit(yes) => {
+                d.guard.stop = false;
+                if yes {
+                    d.exports.renderers.stop();
+                    d.guard.stopping = Some(d.doc.clone());
+                    d.state.info(STOPPING);
+                }
+            }
             AppCommand::InstallUpdate => d.guarded(Then::InstallUpdate),
             AppCommand::Pick(what) => d.pick(what),
             AppCommand::SetPath(s, v) => d.set_path(s, v),
@@ -813,7 +858,23 @@ fn run_commands(mut commands: MessageReader<AppCommand>, mut d: Doers) {
     }
 }
 
-fn poll_dialog(mut d: Doers) {
+/// Close once the render that was stopped for it has ended.
+fn exit_when_stopped(mut d: Doers) {
+    // Also while it saves something.
+    if d.guard.stopping.is_none() || d.exports.renderers.blocks_closing().is_some() {
+        return;
+    }
+    let Some(confirmed) = d.guard.stopping.take() else {
+        return;
+    };
+    if finish_needs_prompt(d.state.is_dirty(&d.doc), *d.doc == confirmed) {
+        d.guard.prompt = Some(Then::Exit);
+    } else {
+        d.run(Then::Exit);
+    }
+}
+
+pub(crate) fn poll_dialog(mut d: Doers) {
     let Some((what, rx)) = &mut d.dialogs.pending else {
         return;
     };

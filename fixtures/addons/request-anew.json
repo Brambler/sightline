@@ -1,0 +1,19 @@
+{
+  "format": "sightline-render-request",
+  "request": 1,
+  "task": "make",
+  "folder": "C:\\Renders\\2026-12-24-example",
+  "look": {
+    "tint": "dark"
+  },
+  "quality": "good",
+  "settings": {
+    "picture": {
+      "grey": 0.25
+    }
+  },
+  "paths": {
+    "game": "C:\\Steam\\steamapps\\common\\Counter-Strike Global Offensive\\game\\csgo"
+  },
+  "anew": true
+}

@@ -36,6 +36,7 @@ use bevy::render::render_resource::{
     Extent3d, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages,
 };
 use bevy_egui::{EguiTextureHandle, EguiUserTextures, egui};
+use sightline_core::visuals::TakeKind;
 use sightline_core::{CamPose, CameraKey, Tick, TickRate};
 use sightline_demo::Timeline;
 
@@ -94,6 +95,26 @@ pub struct KeyPreview {
     /// What `update_preview` found to look through this frame (the panels
     /// draw from it, so their picture and words agree).
     pub subject: Option<Subject>,
+}
+
+#[cfg(test)]
+impl KeyPreview {
+    /// One without a picture.
+    pub(crate) fn for_tests() -> Self {
+        Self {
+            image: Handle::default(),
+            texture: egui::TextureId::User(0),
+            size: UVec2::splat(16),
+            want: UVec2::ZERO,
+            width: None,
+            detached: false,
+            popup: None,
+            hidden: false,
+            eyes: None,
+            fix: None,
+            subject: None,
+        }
+    }
 }
 
 /// What the wall check's hovered fix shows in the preview.
@@ -376,20 +397,22 @@ fn popup_frame(
         && let Some(demo) = demo
     {
         let shown = match preview.subject {
-            Some(Subject::Shot { .. }) => {
-                sel.active_shot(&doc).map(|shot| crate::hud_preview::Shown {
-                    visuals: doc.render.visuals_of(shot.visuals.as_ref()),
-                    pov: editor::player_index(&demo.0, shot.player),
-                    eyes: !shot.is_follow(),
-                })
-            }
-            Some(Subject::Path { index, .. }) => {
-                doc.paths.get(index).map(|path| crate::hud_preview::Shown {
-                    visuals: doc.render.visuals_of(path.visuals.as_ref()),
-                    pov: None,
-                    eyes: false,
-                })
-            }
+            Some(Subject::Shot { .. }) => sel.active_shot(&doc).map(|shot| {
+                crate::hud_preview::Shown::new(
+                    &doc.render,
+                    shot.visuals.as_ref(),
+                    editor::player_index(&demo.0, shot.player),
+                    shot.take_kind(),
+                )
+            }),
+            Some(Subject::Path { index, .. }) => doc.paths.get(index).map(|path| {
+                crate::hud_preview::Shown::new(
+                    &doc.render,
+                    path.visuals.as_ref(),
+                    None,
+                    TakeKind::Path,
+                )
+            }),
             _ => None,
         };
         if let Some(shown) = shown {
@@ -799,11 +822,12 @@ pub fn panel(
                             true,
                         );
                         if hud {
-                            let shown = crate::hud_preview::Shown {
-                                visuals: doc.render.visuals_of(doc.paths[index].visuals.as_ref()),
-                                pov: None,
-                                eyes: false,
-                            };
+                            let shown = crate::hud_preview::Shown::new(
+                                &doc.render,
+                                doc.paths[index].visuals.as_ref(),
+                                None,
+                                TakeKind::Path,
+                            );
                             crate::hud_preview::paint_named(
                                 ui.painter(),
                                 image.rect,
@@ -830,11 +854,12 @@ pub fn panel(
                         );
                         let shot = &doc.shots[index];
                         if hud {
-                            let shown = crate::hud_preview::Shown {
-                                visuals: doc.render.visuals_of(shot.visuals.as_ref()),
-                                pov: player,
-                                eyes: !shot.is_follow(),
-                            };
+                            let shown = crate::hud_preview::Shown::new(
+                                &doc.render,
+                                shot.visuals.as_ref(),
+                                player,
+                                shot.take_kind(),
+                            );
                             crate::hud_preview::paint_named(
                                 ui.painter(),
                                 image.rect,

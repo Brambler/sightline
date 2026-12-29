@@ -1,0 +1,35 @@
+{
+ "format": "sightline-shot",
+ "version": 1,
+ "made_by": "Sightline 0.1.8",
+ "name": "Example",
+ "kind": "path",
+ "map": "de_example",
+ "animation": "demo",
+ "time": {
+  "tick_rate": 64.0,
+  "start_tick": 1000.0,
+  "end_tick": 1007.0,
+  "fps": 30,
+  "frames": 4
+ },
+ "size": [
+  1920,
+  1080
+ ],
+ "units": "Source units (inches), x forward, y left, z up. Angles in degrees: pitch looks down, yaw turns left. fov is CS2's: across a 4:3 picture.",
+ "players": [
+  {
+   "id": 1,
+   "label": "Player 1",
+   "team": "CT",
+   "alive": [
+    1,
+    4
+   ]
+  }
+ ],
+ "kills": [],
+ "effects": [],
+ "grenades": []
+}

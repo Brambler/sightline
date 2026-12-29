@@ -4,13 +4,15 @@
 //! The list is found once per demo load (the first time the tab is drawn)
 //! and kept; the filters and the sort only change what is shown of it.
 //! Shots and paths are made by `editor` (`shot_of_moment`, `follow_of_moment`,
-//! `path_of_moment`), each one change to the document and so one undo step.
+//! `path_of_moment`) and by `impact`, each one change to the document and so
+//! one undo step.
 
 use bevy_egui::egui;
 use egui::Color32;
 use sightline_core::Tick;
 use sightline_demo::Timeline;
 use sightline_demo::highlights::{self, Moment, Tag};
+use sightline_demo::impact::suggest;
 
 use super::{Editor, fmt_time, list_row, runs, section};
 use crate::editor;
@@ -37,6 +39,7 @@ enum Do {
     FirstKill,
     Pov,
     Follow,
+    Impact,
     Path,
 }
 
@@ -288,6 +291,7 @@ fn row(
             for (d, label) in [
                 (Do::Pov, "POV shot"),
                 (Do::Follow, "Follow shot"),
+                (Do::Impact, "Impact shot"),
                 (Do::Path, "New path here"),
             ] {
                 let why = why_not(tl, m, d);
@@ -308,6 +312,7 @@ fn row(
             for (d, label) in [
                 (Do::Pov, "POV shot"),
                 (Do::Follow, "Follow shot"),
+                (Do::Impact, "Impact shot"),
                 (Do::Path, "New path here"),
             ] {
                 let why = why_not(tl, m, d);
@@ -328,6 +333,11 @@ fn row(
 
 /// Why a button can't be used on `m`, if it can't.
 fn why_not(tl: &Timeline, m: &Moment, d: Do) -> Option<&'static str> {
+    if d == Do::Impact {
+        return suggest(tl, m)
+            .is_none()
+            .then_some("Only grenades, fire or the bomb killed here: no shot to look along.");
+    }
     let bot = tl
         .players
         .get(usize::from(m.player))
@@ -340,6 +350,7 @@ fn help(d: Do) -> String {
     match d {
         Do::Pov => "A shot through the player's eyes over the whole moment".into(),
         Do::Follow => "A third-person shot over the player's shoulder over the whole moment".into(),
+        Do::Impact => format!("For the moment's best kill. {}", crate::impact::HELP),
         Do::Path => "A new camera path with its first key at the moment's start, at the \
                      player's eyes; fly the camera to add the rest"
             .into(),
@@ -396,6 +407,11 @@ fn apply(tl: &Timeline, playback: &mut Playback, ed: &mut Editor, m: &Moment, wh
                     playback.tick = ed.doc.shots[i].start;
                 }
                 Err(e) => ed.project.error(e),
+            }
+        }
+        Do::Impact => {
+            if let Some(k) = suggest(tl, m) {
+                ed.impacts.ask(k);
             }
         }
         Do::Path => match editor::path_of_moment(&mut ed.doc, &mut ed.sel, tl, m) {

@@ -513,6 +513,38 @@ impl Timeline {
         }
     }
 
+    /// Where `player` aims at `tick` (pitch, yaw), if they are alive then:
+    /// [`Self::players_at`]'s answer without working out everybody else's
+    /// pose, for a follow camera, which asks at every tick of its shot.
+    pub fn aim_at(&self, player: u16, tick: Tick) -> Option<(f64, f64)> {
+        let (lo, hi) = self.tick_range()?;
+        let t = tick.clamp(lo, hi).0;
+        let i = self.frames.partition_point(|f| f64::from(f.tick) <= t) - 1;
+        let find = |i: usize| {
+            let s = self.frame_samples(i);
+            let k = s.binary_search_by_key(&player, |s| s.player).ok()?;
+            Some(&s[k])
+        };
+        let ta = f64::from(self.frames[i].tick);
+        let p = if t == ta || i + 1 == self.frames.len() {
+            let a = find(i)?;
+            pose(a, a, 0.0)
+        } else {
+            let f = (t - ta) / (f64::from(self.frames[i + 1].tick) - ta);
+            match (find(i), find(i + 1), f >= 0.5) {
+                (Some(a), Some(b), _)
+                    if a.alive == b.alive && dist(a.pos, b.pos) <= TELEPORT_UNITS =>
+                {
+                    pose(a, b, f)
+                }
+                (Some(a), _, false) => pose(a, a, 0.0),
+                (_, Some(b), true) => pose(b, b, 0.0),
+                _ => return None,
+            }
+        };
+        p.alive.then_some((p.angles.pitch, p.angles.yaw))
+    }
+
     /// The life of `player` that `tick` falls in, or `None` when they are
     /// dead, absent or unrecorded at `tick` (the frame at or before it).
     /// Walks the recorded frames either side, so it costs one binary search
@@ -743,6 +775,37 @@ mod tests {
         let mut out = Vec::new();
         tl.players_at(Tick::new(t), &mut out);
         out
+    }
+
+    /// [`Timeline::aim_at`] is [`Timeline::players_at`]'s own answer: between
+    /// samples, across 180 degrees, a death, a respawn, a teleport, a frame a
+    /// player is missing from, and outside the demo.
+    #[test]
+    fn one_players_aim_is_the_same_as_among_everybodys() {
+        let mut rows = Vec::new();
+        for k in 0..40_i32 {
+            let x = if k < 20 { k as f32 } else { 5000.0 };
+            let yaw = (170.0 + 7.0 * k as f32 + 180.0).rem_euclid(360.0) - 180.0;
+            let mut a = s(0, x, yaw, !(8..12).contains(&k));
+            a.pitch = k as f32 * 0.7;
+            rows.push((10 + k * 4, a));
+            rows.push((10 + k * 4, s(1, 0.0, -yaw, true)));
+            if k % 5 != 0 {
+                rows.push((10 + k * 4, s(2, 1.0, yaw / 2.0, true)));
+            }
+        }
+        let tl = timeline(rows);
+        for n in 0..800 {
+            let t = f64::from(n) * 0.25;
+            for player in 0..4 {
+                let all = at(&tl, t);
+                let want = (all.iter())
+                    .find(|p| p.player == player && p.alive)
+                    .map(|p| (p.angles.pitch, p.angles.yaw));
+                assert_eq!(tl.aim_at(player, Tick::new(t)), want, "{player} at {t}");
+            }
+        }
+        assert_eq!(timeline(vec![]).aim_at(0, Tick::new(1.0)), None);
     }
 
     #[test]

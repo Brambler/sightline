@@ -5,12 +5,16 @@
 //! - [`parse`]: awpy to [`Timeline`].
 //! - `event_names`: demos recorded without their event list.
 //! - [`cache`]: the on-disk cache and [`load_or_parse`].
+//! - [`doors`]: the map's doors, read in a pass of their own, never cached.
 //! - [`highlights`]: the highlight finder over a [`Timeline`].
+//! - [`impact`]: a kill as the scene an impact shot is placed in.
 //! - [`ragdoll`]: bodies captured in CS2 after a death, cached per demo.
 
 pub mod cache;
+pub mod doors;
 mod event_names;
 pub mod highlights;
+pub mod impact;
 pub mod parse;
 pub mod ragdoll;
 pub mod timeline;

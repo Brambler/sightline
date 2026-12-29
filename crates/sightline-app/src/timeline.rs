@@ -526,6 +526,8 @@ struct PovMenu {
     picked: Option<(u64, bool)>,
     /// A kill picked for a shot of the killer, and whether it follows them.
     kill: Option<(usize, bool)>,
+    /// A kill picked for an impact shot of its victim.
+    impact: Option<usize>,
     /// The + Add menu asked for a key at the playhead.
     add_key: bool,
     /// The + Add menu asked for a new, empty camera path.
@@ -751,7 +753,12 @@ pub fn timeline_panel(
     wheel(ui, view, full, min_span);
     let tick = playback.tick.0;
     let mut pov = PovMenu::new(tl, playback.tick, &ed.doc.names);
-    if view.last_tick != Some(tick) && view.drag.is_none() && view.shot_drag.is_none() {
+    // A picture's ticks don't page the user's timeline: the playhead comes back.
+    if view.last_tick != Some(tick)
+        && view.drag.is_none()
+        && view.shot_drag.is_none()
+        && !crate::remote::shoot::drawing()
+    {
         if let Some(r) = view.range {
             view.set(follow(r, tick, full));
         }
@@ -863,6 +870,9 @@ pub fn timeline_panel(
             Ok(_) => playback.playing = false,
             Err(e) => ed.project.error(e),
         }
+    }
+    if let Some(k) = pov.impact {
+        ed.impacts.ask(k);
     }
     if let Some((k, follow)) = pov.kill {
         let add = if follow {
@@ -1279,6 +1289,9 @@ impl RulerBar<'_> {
                     if r.clicked() {
                         pov.kill = Some((k, true));
                         ui.close();
+                    }
+                    if crate::impact::menu_button(ui, kill) {
+                        pov.impact = Some(k);
                     }
                 }
                 None => pov.show(ui),

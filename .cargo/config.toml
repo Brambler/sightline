@@ -1,0 +1,4 @@
+# The C runtime is built in: many PCs don't have VCRUNTIME140.dll, and Windows
+# then doesn't start the program (docs/research.md §20.9).
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

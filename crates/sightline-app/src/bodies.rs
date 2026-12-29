@@ -8,7 +8,7 @@
 //! loaded when a demo opens, drawn as a rough body (head, back, hand, hip)
 //! while the playhead is on them, and ridden by a follow shot's preview
 //! after the death ([`editor::shot_pose_with`]). The render script follows the
-//! real body in CS2, which lands within about 12 u of a capture (§30.3).
+//! real body in CS2, which can end up elsewhere than the capture (§40).
 //!
 //! [`DemoBodies`] is shared with the egui code through egui temp data
 //! ([`share`]/[`shown`]), as the sky list is.
@@ -78,6 +78,11 @@ impl DemoBodies {
         s.hlae_too_old = false;
         true
     }
+
+    /// A capture is asked for and hasn't started yet.
+    pub fn requested(&self) -> bool {
+        self.lock().request.is_some()
+    }
 }
 
 /// Hands the bodies to the egui code for this pass.
@@ -120,7 +125,8 @@ pub struct BodiesPlugin;
 
 impl Plugin for BodiesPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<DemoBodies>()
+        app.add_plugins(crate::impact::ImpactPlugin)
+            .init_resource::<DemoBodies>()
             .init_resource::<CaptureJob>()
             .add_systems(
                 Update,
@@ -161,8 +167,7 @@ fn start_capture(
     status: Res<DemoStatus>,
     cfg: Res<AppConfig>,
     bodies: Res<DemoBodies>,
-    recorder: Res<crate::record::Recorder>,
-    preview: Res<crate::preview::Preview>,
+    (recorder, preview): (Res<crate::record::Recorder>, Res<crate::preview::Preview>),
     mut job: ResMut<CaptureJob>,
 ) {
     let mut s = bodies.lock();
@@ -178,20 +183,13 @@ fn start_capture(
     }
     // One CS2 at a time, and one settings guard: a render owns the game
     // until it has put the settings back.
-    if recorder.busy() {
-        s.notice = Some("A render is running; capture the body once it has finished".into());
-        return;
-    }
-    if preview.alive() {
-        s.notice = Some("Close the Play in CS2 window first".into());
-        return;
-    }
-    if crate::preview::recovering() {
-        s.notice = Some(
-            "Sightline is putting back CS2's settings from an earlier session; \
-             try again in a moment"
-                .into(),
-        );
+    let users = crate::cs2::Users {
+        render: Some(&recorder),
+        play: Some(&preview),
+        capture: None,
+    };
+    if let Some(why) = users.refusal() {
+        s.notice = Some(why);
         return;
     }
     let tl = &demo.0;

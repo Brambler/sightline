@@ -16,6 +16,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::coords;
+use crate::impact::Impact;
 use crate::interp::{DoubleChannel, DoubleInterp, QuatChannel, QuatInterp};
 use crate::quat::{QEulerAngles, Quaternion};
 use crate::time::{Tick, TickRate};
@@ -60,6 +62,33 @@ impl CamPose {
     pub fn game_angles(&self) -> QEulerAngles {
         self.rot.to_euler()
     }
+
+    /// Where a point (Source units) is in the frame: 0,0 is the top left,
+    /// 1,1 the bottom right, outside that it is out of frame. `None` behind
+    /// the camera or closer than 1 unit. The camera looks along its +X,
+    /// with +Y left and +Z up.
+    pub fn project(&self, p: [f64; 3], aspect: f64) -> Option<[f64; 2]> {
+        let d = self.local(p);
+        if d[0] < 1.0 {
+            return None;
+        }
+        let tv = (coords::source_fov_to_vertical(self.fov) / 2.0).tan();
+        let th = tv * aspect;
+        Some([
+            0.5 - d[1] / (d[0] * th) / 2.0,
+            0.5 - d[2] / (d[0] * tv) / 2.0,
+        ])
+    }
+
+    /// `p` seen from the camera: how far ahead, left and up, Source units.
+    pub fn local(&self, p: [f64; 3]) -> [f64; 3] {
+        let q = self.rot;
+        Quaternion::new(q.w, -q.x, -q.y, -q.z).rotate([
+            p[0] - self.pos[0],
+            p[1] - self.pos[1],
+            p[2] - self.pos[2],
+        ])
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -84,6 +113,17 @@ pub struct CameraPath {
     /// id. HLAE never sees it.
     #[serde(default, skip_serializing_if = "crate::is_zero")]
     pub id: u32,
+    /// The kill and the numbers this path was placed from, for an impact
+    /// shot ([`crate::impact`]). Changing the keys by hand ([`Self::insert`],
+    /// [`Self::remove`], [`Self::replace`]) clears it: the numbers no longer
+    /// describe the camera. Older versions of Sightline ignore it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    impact: Option<Impact>,
+    /// Put CS2's spectator camera into roaming before this path is recorded,
+    /// so no player's first-person view is left on screen. Stays when the
+    /// keys change.
+    #[serde(default, skip_serializing_if = "crate::is_false")]
+    pub roam: bool,
 }
 
 impl CameraPath {
@@ -98,7 +138,50 @@ impl CameraPath {
             hold: false,
             visuals: None,
             left_out: false,
+            impact: None,
+            roam: false,
         }
+    }
+
+    /// The impact shot this path is, while its keys are the ones it was
+    /// placed with.
+    pub fn impact(&self) -> Option<&Impact> {
+        self.impact.as_ref()
+    }
+
+    /// Make this path the impact shot `impact` with `keys`: a fixed camera
+    /// that turns, so position and FOV are linear and the rotation is smooth
+    /// where there are keys enough. Name, id, visuals and the Render queue
+    /// tick stay, and so does the smoothing of a path that is an impact shot
+    /// already: the user may have picked it.
+    pub fn set_impact(&mut self, impact: Impact, keys: &[CameraKey]) {
+        // With fewer keys the rotation was made linear below, not picked.
+        let picked = self.impact.is_some() && self.keys.len() >= QuatInterp::SCubic.min_keys();
+        self.keys.clear();
+        for k in keys {
+            self.put(*k);
+        }
+        if !picked {
+            self.position_interp = DoubleInterp::Linear;
+            self.fov_interp = DoubleInterp::Linear;
+            self.rotation_interp = QuatInterp::SCubic;
+        }
+        for interp in [&mut self.position_interp, &mut self.fov_interp] {
+            if self.keys.len() < interp.min_keys() {
+                *interp = DoubleInterp::Linear;
+            }
+        }
+        if self.keys.len() < self.rotation_interp.min_keys() {
+            self.rotation_interp = QuatInterp::SLinear;
+        }
+        self.impact = Some(impact);
+        self.roam = true;
+    }
+
+    /// Give back what [`Self::impact`] was, once an edit has put the very
+    /// keys back that it belongs to.
+    pub fn restore_impact(&mut self, impact: Option<Impact>) {
+        self.impact = impact;
     }
 
     pub fn keys(&self) -> &[CameraKey] {
@@ -107,6 +190,12 @@ impl CameraPath {
 
     /// Insert a key, replacing any key on the same tick. Returns its index.
     pub fn insert(&mut self, key: CameraKey) -> usize {
+        self.impact = None;
+        self.put(key)
+    }
+
+    /// [`Self::insert`] without touching [`Self::impact`].
+    fn put(&mut self, key: CameraKey) -> usize {
         match self
             .keys
             .binary_search_by(|k| k.tick.0.total_cmp(&key.tick.0))
@@ -123,6 +212,7 @@ impl CameraPath {
     }
 
     pub fn remove(&mut self, index: usize) -> CameraKey {
+        self.impact = None;
         self.keys.remove(index)
     }
 
@@ -147,7 +237,7 @@ impl CameraPath {
     pub fn normalize(&mut self) {
         let keys = std::mem::take(&mut self.keys);
         for k in keys {
-            self.insert(k);
+            self.put(k);
         }
     }
 
@@ -296,6 +386,36 @@ mod tests {
     }
 
     #[test]
+    fn a_projected_point_is_where_the_renderer_draws_it() {
+        let c = CamPose {
+            pos: [10.0, -20.0, 30.0],
+            rot: Quaternion::from_euler(QEulerAngles::new(12.0, 70.0, 5.0)),
+            fov: 75.0,
+        };
+        let aspect = 16.0 / 9.0;
+        let q = coords::source_camera_to_world(c.rot);
+        let eye = coords::source_to_world(c.pos);
+        let tan = (coords::source_fov_to_vertical(c.fov) / 2.0).tan();
+        for local in [[100.0, 0.0, 0.0], [100.0, 30.0, 0.0], [80.0, -20.0, 25.0]] {
+            let off = c.rot.rotate(local);
+            let p = std::array::from_fn(|i| c.pos[i] + off[i]);
+            let w = coords::source_to_world(p);
+            // A Bevy camera looks along -Z with +X right and +Y up.
+            let d = Quaternion::new(q.w, -q.x, -q.y, -q.z)
+                .rotate(std::array::from_fn(|i| w[i] - eye[i]));
+            let want = [
+                0.5 + d[0] / (-d[2] * tan * aspect) / 2.0,
+                0.5 - d[1] / (-d[2] * tan) / 2.0,
+            ];
+            let got = c.project(p, aspect).unwrap();
+            assert!((got[0] - want[0]).abs() < 1e-9 && (got[1] - want[1]).abs() < 1e-9);
+        }
+        let behind = c.rot.rotate([-50.0, 0.0, 0.0]);
+        let p = std::array::from_fn(|i| c.pos[i] + behind[i]);
+        assert_eq!(c.project(p, aspect), None);
+    }
+
+    #[test]
     fn insert_keeps_order_and_replaces_same_tick() {
         let mut p = CameraPath::new("a");
         p.insert(key(64, 1.0));
@@ -382,6 +502,73 @@ mod tests {
             e.chord_deviation(Tick::new(f64::NAN), Tick::new(4.0))
                 .is_infinite()
         );
+    }
+
+    #[test]
+    fn a_new_place_keeps_the_smoothing_the_user_picked() {
+        use crate::impact::{Framing, Impact, Side};
+        let impact = Impact {
+            kill: 10,
+            victim: 1,
+            camera: Framing {
+                side: Side::Left,
+                angle: 90.0,
+                distance: 100.0,
+                height: 24.0,
+                fov: 60.0,
+                before: 0.5,
+                after: 1.75,
+            },
+        };
+        let mut from = CameraPath::new("from");
+        for t in [0.0, 10.0, 20.0, 30.0] {
+            from.insert(CameraKey::from_euler(
+                Tick::new(t),
+                [t, 0.0, 0.0],
+                QEulerAngles::default(),
+                60.0,
+            ));
+        }
+        let keys = from.keys().to_vec();
+        let interps = |p: &CameraPath| (p.position_interp, p.rotation_interp, p.fov_interp);
+        let default = (
+            DoubleInterp::Linear,
+            QuatInterp::SCubic,
+            DoubleInterp::Linear,
+        );
+
+        // A path that wasn't one gets the shot's own.
+        let mut p = CameraPath::new("a");
+        p.position_interp = DoubleInterp::Cubic;
+        p.set_impact(impact, &keys);
+        assert_eq!(interps(&p), default);
+        // Picked by the user, they stay, as far as the keys allow it.
+        p.rotation_interp = QuatInterp::SLinear;
+        p.fov_interp = DoubleInterp::Cubic;
+        p.set_impact(impact, &keys);
+        assert_eq!(
+            interps(&p),
+            (
+                DoubleInterp::Linear,
+                QuatInterp::SLinear,
+                DoubleInterp::Cubic
+            )
+        );
+        p.set_impact(impact, &keys[..3]);
+        let linear = (
+            DoubleInterp::Linear,
+            QuatInterp::SLinear,
+            DoubleInterp::Linear,
+        );
+        assert_eq!(interps(&p), linear);
+        // With keys enough again, the shot's own.
+        p.set_impact(impact, &keys);
+        assert_eq!(interps(&p), default);
+
+        p.remove(0);
+        assert_eq!(p.impact(), None);
+        p.restore_impact(Some(impact));
+        assert_eq!(p.impact(), Some(&impact));
     }
 
     #[test]

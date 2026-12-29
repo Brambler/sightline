@@ -1,0 +1,33 @@
+[package]
+name = "sightline-addon-examples"
+version = "0.1.0"
+description = "Three tiny Sightline add-ons, built from docs/addons.md alone: a renderer, one that shares its renders and a live client. Their tests install and run them for real."
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The programs don't use sightline-addons: they are written from the
+# documentation, as anybody else's would be. Only the tests do.
+[dependencies]
+serde_json.workspace = true
+ring.workspace = true
+
+[dev-dependencies]
+sightline-addons.workspace = true
+anyhow.workspace = true
+
+[[bin]]
+name = "example-renderer"
+path = "src/bin/example-renderer.rs"
+
+[[bin]]
+name = "example-share"
+path = "src/bin/example-share.rs"
+
+[[bin]]
+name = "example-live"
+path = "src/bin/example-live.rs"
+
+[lints]
+workspace = true

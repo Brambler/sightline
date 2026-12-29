@@ -42,12 +42,22 @@
 //! step and around every launch's recover-snapshot-persist, and the waiter
 //! acts only while the record is still the one it started with (its
 //! `created` stamp), so it never touches a later session's snapshot.
+//!
+//! **One Sightline at a time.** That no CS2 runs doesn't mean the copy is
+//! left over: another Sightline may have made it a moment ago, with HLAE
+//! still starting CS2, or be about to put it back. So whoever makes a copy
+//! holds a [`Lease`] on the folder from before the copy until it is done
+//! with it ([`KeptSettings`]), and nobody else puts back, changes, removes
+//! or replaces it meanwhile: a launch is refused, a waiter waits
+//! ([`Waited::Busy`]). Windows frees the lease of a Sightline that dies, and
+//! then the copy really is left over. A Sightline before this rule (0.1.9
+//! and older) doesn't know the lease.
 
-use std::fs;
+use std::fs::{self, File, TryLockError};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -68,27 +78,26 @@ impl SettingsGuard {
     /// so CS2 isn't started without a copy of everything it may change.
     pub fn snapshot(steam_dir: &Path) -> Result<Self> {
         let mut files = Vec::new();
-        let Some(accounts) = there(fs::read_dir(steam_dir.join("userdata")))
-            .context("Sightline couldn't look for CS2's settings, so it didn't start CS2")?
+        let userdata = steam_dir.join("userdata");
+        let Some(accounts) =
+            there(fs::read_dir(&userdata)).with_context(|| folder_refused(&userdata))?
         else {
             return Ok(Self { files });
         };
         let mut dirs = Vec::new();
         for a in accounts {
-            let a =
-                a.context("Sightline couldn't look for CS2's settings, so it didn't start CS2")?;
-            dirs.push(a.path().join("730").join("local").join("cfg"));
+            dirs.push(a.with_context(|| folder_refused(&userdata))?.path());
         }
         dirs.sort();
-        for d in dirs {
+        for account in dirs {
             for name in [VIDEO, MACHINE_CONVARS, USER_CONVARS] {
-                let p = d.join(name);
-                if let Some(bytes) = read_settled(&p).with_context(|| {
-                    format!(
-                        "Sightline couldn't copy {name}, one of CS2's settings files, so it \
-                         didn't start CS2"
-                    )
-                })? {
+                let p = account.join("730").join("local").join("cfg").join(name);
+                if let Some(bytes) =
+                    read_settled(&p).with_context(|| match closed_folder(&account) {
+                        Some(folder) => folder_refused(&folder),
+                        None => file_refused(&p),
+                    })?
+                {
                     files.push((p, bytes));
                 }
             }
@@ -111,10 +120,7 @@ impl SettingsGuard {
     pub fn restore(&self, convars: bool) -> Result<Vec<PathBuf>> {
         let mut written = Vec::new();
         for (path, before) in &self.files {
-            let is_convars = path
-                .file_name()
-                .is_some_and(|n| n == MACHINE_CONVARS || n == USER_CONVARS);
-            if is_convars && !convars {
+            if !convars && is_convars(path) {
                 continue;
             }
             if fs::read(path).ok().as_deref() == Some(before.as_slice()) {
@@ -160,6 +166,7 @@ impl SettingsGuard {
             seen: now,
             cs2_pid,
             other_cs2: false,
+            convars_are_back: false,
         };
         record.write(dir)
     }
@@ -184,6 +191,11 @@ impl SettingsGuard {
     }
 }
 
+fn is_convars(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n == MACHINE_CONVARS || n == USER_CONVARS)
+}
+
 /// `None` when there is nothing at that path.
 fn there<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
     match r {
@@ -193,6 +205,36 @@ fn there<T>(r: std::io::Result<T>) -> std::io::Result<Option<T>> {
     }
 }
 
+/// The outermost of an account's folders that is there but can't be opened,
+/// if that is why its settings can't be read.
+fn closed_folder(account: &Path) -> Option<PathBuf> {
+    ["", "730", "730/local", "730/local/cfg"]
+        .iter()
+        .map(|d| account.join(d).components().collect::<PathBuf>())
+        .find(|d| there(fs::read_dir(d)).is_err())
+}
+
+/// Why CS2 wasn't started: a folder under Steam's `userdata`. The reason
+/// Windows gives follows.
+fn folder_refused(folder: &Path) -> String {
+    format!(
+        "Sightline copies every Steam account's CS2 settings before it starts CS2, and couldn't \
+         open the folder {}. So CS2 wasn't started. Check that you can open that folder in File \
+         Explorer, then try again",
+        folder.display()
+    )
+}
+
+/// As [`folder_refused`], for one settings file.
+fn file_refused(file: &Path) -> String {
+    format!(
+        "Sightline copies every Steam account's CS2 settings before it starts CS2, and couldn't \
+         read {}. So CS2 wasn't started. Close programs that may be using that file, then try \
+         again",
+        file.display()
+    )
+}
+
 /// The file's bytes, `None` if it isn't there. Tried three times: Steam's
 /// cloud sync can hold a file for a moment.
 fn read_settled(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
@@ -200,7 +242,7 @@ fn read_settled(p: &Path) -> std::io::Result<Option<Vec<u8>>> {
         if let Ok(v) = there(fs::read(p)) {
             return Ok(v);
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(200));
     }
     there(fs::read(p))
 }
@@ -223,6 +265,10 @@ pub struct GuardRecord {
     /// them changed the files: they are asked about, never written over.
     #[serde(default)]
     pub other_cs2: bool,
+    /// The recording script has put its own settings back, so what the two
+    /// convars files hold now is right and only the video file goes back.
+    #[serde(default)]
+    pub convars_are_back: bool,
 }
 
 impl GuardRecord {
@@ -243,6 +289,84 @@ pub const RECORD: &str = "guard.json";
 /// in the 2026-12-06 probe, and the record is refreshed every few seconds).
 pub const RECOVER_SLACK_SECS: u64 = 120;
 
+/// The right to look after the copy in a pending folder, one Sightline at a
+/// time (see the module docs): an open lock on the empty file `<folder>.lock`
+/// beside it. Windows ends it with the process, however that ends. The file
+/// is never removed: a new one of that name would be another lock.
+#[derive(Debug)]
+struct Lease {
+    _file: File,
+}
+
+impl Lease {
+    /// `None` while another holds it.
+    fn try_take(dir: &Path) -> Result<Option<Self>> {
+        let mut name = dir.file_name().unwrap_or_default().to_os_string();
+        name.push(".lock");
+        let path = dir.with_file_name(name);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let mut options = File::options();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // FILE_SHARE_READ | FILE_SHARE_WRITE: nobody can delete it while
+            // it is held, and so take a second one.
+            options.share_mode(0x1 | 0x2);
+        }
+        let file = options
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
+    }
+
+    /// Before a launch: refused if another Sightline still holds it after
+    /// [`LEASE_WAIT`]. A waiter's look holds it only for a moment.
+    fn take(dir: &Path) -> Result<Self> {
+        let began = Instant::now();
+        loop {
+            if let Some(lease) = Self::try_take(dir)? {
+                return Ok(lease);
+            }
+            if began.elapsed() >= LEASE_WAIT {
+                bail!(
+                    "Another Sightline window is using CS2 or putting its settings back; wait \
+                     until it has finished, or close CS2 there, then try again"
+                );
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+/// How long a launch waits for another Sightline's look at the copy.
+const LEASE_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// The player's settings with their copy on disk, for one CS2 session. While
+/// this lives no other Sightline touches that copy, so drop it as soon as
+/// the files are back, or once a waiter (or the next start) is to put them
+/// back.
+#[derive(Debug)]
+pub struct KeptSettings {
+    guard: SettingsGuard,
+    _lease: Lease,
+}
+
+impl std::ops::Deref for KeptSettings {
+    type Target = SettingsGuard;
+    fn deref(&self) -> &SettingsGuard {
+        &self.guard
+    }
+}
+
 /// `%LOCALAPPDATA%\Sightline\guard`, else the temp folder's `Sightline\guard`.
 pub fn default_pending_dir() -> PathBuf {
     std::env::var_os("LOCALAPPDATA")
@@ -253,7 +377,8 @@ pub fn default_pending_dir() -> PathBuf {
 }
 
 /// Note that Sightline saw its CS2 running just now (and, once known, its
-/// process id).
+/// process id). For the copy's own session ([`KeptSettings`]) and
+/// [`wait_tick`] only, like [`note_other_cs2`] and [`clear_pending`].
 pub fn touch_pending(dir: &Path, cs2_pid: Option<u32>) -> Result<()> {
     let Some((_, mut record)) = SettingsGuard::load_pending(dir)? else {
         return Ok(());
@@ -274,6 +399,17 @@ pub fn note_other_cs2(dir: &Path) -> Result<()> {
         }
         _ => Ok(()),
     }
+}
+
+/// Note that only the video file has to go back
+/// ([`GuardRecord::convars_are_back`]), for whoever puts the files back if
+/// the session itself can't.
+pub fn note_convars_back(dir: &Path) -> Result<()> {
+    let Some((_, mut record)) = SettingsGuard::load_pending(dir)? else {
+        return Ok(());
+    };
+    record.convars_are_back = true;
+    record.write(dir)
 }
 
 /// Remove a persisted snapshot once its files are back (or were never
@@ -329,6 +465,9 @@ fn recover_loaded(dir: &Path, guard: &SettingsGuard, record: &GuardRecord) -> Re
         ..Recovery::default()
     };
     for (path, before) in &guard.files {
+        if record.convars_are_back && is_convars(path) {
+            continue;
+        }
         match fs::read(path) {
             Ok(now) if now == *before => continue,
             Ok(_) => {
@@ -366,7 +505,12 @@ fn recover_loaded(dir: &Path, guard: &SettingsGuard, record: &GuardRecord) -> Re
         out.restored.push(path.clone());
     }
     if out.kept.is_empty() {
-        clear_pending(dir)?;
+        // Without its record, what is left of the copy is none.
+        if let Err(e) = clear_pending(dir)
+            && dir.join(RECORD).exists()
+        {
+            return Err(e);
+        }
     } else {
         // Never over another: a second Sightline may just have moved it.
         let kept = (1u32..)
@@ -392,10 +536,11 @@ pub fn put_kept_back(
     kept: &Path,
     files: &[PathBuf],
     pending: &Path,
-    cs2_running: bool,
+    cs2_running: impl FnOnce() -> bool,
 ) -> Result<Vec<PathBuf>> {
     let _one = recovery_lock();
-    if cs2_running || pending.join(RECORD).is_file() {
+    let lease = Lease::try_take(pending)?;
+    if lease.is_none() || cs2_running() || pending.join(RECORD).is_file() {
         bail!("CS2 is in use; close it first");
     }
     let (guard, _) = SettingsGuard::load_pending(kept)?
@@ -443,11 +588,13 @@ fn write_back(path: &Path, bytes: &[u8]) -> Result<()> {
 /// this before [`SettingsGuard::persist`].
 pub fn recover_before_launch(dir: &Path) -> Result<Option<Recovery>> {
     let _one = recovery_lock();
+    let _lease = Lease::take(dir)?;
     recover_if_closed(dir, crate::launch::cs2_running())
 }
 
 /// Held around every recover-then-persist and every step of the start-up
 /// waiter ([`wait_tick`]), so they never interleave within one Sightline.
+/// Between Sightlines the [`Lease`] does that.
 pub static RECOVERY_LOCK: Mutex<()> = Mutex::new(());
 
 /// [`RECOVERY_LOCK`], also after a panic elsewhere held it.
@@ -459,43 +606,64 @@ pub fn recovery_lock() -> MutexGuard<'static, ()> {
 /// session left ([`recover_before_launch`]'s rule: refused while a CS2
 /// runs), then snapshot the settings in `steam_dir` and persist the copy to
 /// `dir` as `what`. `told` gets what was done with the earlier copy, also
-/// when the launch is refused after it.
+/// when the launch is refused after it. Refused while another Sightline has
+/// its copy there. Keep what is returned until CS2 has closed.
 pub fn recover_then_persist(
     dir: &Path,
     steam_dir: &Path,
     what: &str,
     told: impl FnOnce(Option<Recovery>),
-) -> Result<SettingsGuard> {
-    let _one = recovery_lock();
-    let running = crate::launch::cs2_running();
-    let out = recover_and_persist_if_closed(dir, steam_dir, what, running, told)?;
-    *OWN_COPY.lock().unwrap_or_else(PoisonError::into_inner) = pending_stamp(dir)?;
-    Ok(out)
+) -> Result<KeptSettings> {
+    let running = crate::launch::cs2_running;
+    recover_then_persist_if(dir, steam_dir, what, running, told)
 }
 
-/// The `created` stamp of the last copy [`recover_then_persist`] made here.
-static OWN_COPY: Mutex<Option<u64>> = Mutex::new(None);
-
-/// The stamp of the copy in `dir`, if this Sightline made it: another
-/// Sightline looks after its own.
-pub fn own_pending(dir: &Path) -> Option<u64> {
-    let own = *OWN_COPY.lock().unwrap_or_else(PoisonError::into_inner);
-    own.filter(|_| pending_stamp(dir).ok().flatten() == own)
-}
-
-fn recover_and_persist_if_closed(
+/// [`recover_then_persist`], for a caller that looks itself whether a CS2
+/// runs (or can't tell). `running` is asked only once the [`Lease`] is held.
+pub(crate) fn recover_then_persist_if(
     dir: &Path,
     steam_dir: &Path,
     what: &str,
-    cs2_running: bool,
+    running: impl FnOnce() -> bool,
     told: impl FnOnce(Option<Recovery>),
-) -> Result<SettingsGuard> {
-    told(recover_if_closed(dir, cs2_running)?);
+) -> Result<KeptSettings> {
+    let _one = recovery_lock();
+    recover_and_persist_if_closed(dir, steam_dir, what, running, told)
+}
+
+/// The `created` stamp of the last copy made here for a launch.
+static OWN_COPY: Mutex<Option<u64>> = Mutex::new(None);
+
+/// The stamp of the copy in `dir`, if this Sightline made it: another
+/// Sightline looks after its own. One that can't be read just now may be
+/// this one's, and counts as it.
+pub fn own_pending(dir: &Path) -> Option<u64> {
+    let own = *OWN_COPY.lock().unwrap_or_else(PoisonError::into_inner);
+    own.filter(|_| pending_stamp(dir).map_or(true, |there| there == own))
+}
+
+/// [`recover_then_persist`] without [`RECOVERY_LOCK`], told whether a CS2
+/// runs. For it and the tests only.
+pub fn recover_and_persist_if_closed(
+    dir: &Path,
+    steam_dir: &Path,
+    what: &str,
+    cs2_running: impl FnOnce() -> bool,
+    told: impl FnOnce(Option<Recovery>),
+) -> Result<KeptSettings> {
+    // Looked at only with the lease: another Sightline may just have started
+    // a CS2.
+    let lease = Lease::take(dir)?;
+    told(recover_if_closed(dir, cs2_running())?);
     let guard = SettingsGuard::snapshot(steam_dir)?;
     guard
         .persist(dir, what, None)
         .context("keeping a copy of CS2's settings")?;
-    Ok(guard)
+    *OWN_COPY.lock().unwrap_or_else(PoisonError::into_inner) = pending_stamp(dir)?;
+    Ok(KeptSettings {
+        guard,
+        _lease: lease,
+    })
 }
 
 /// What the start-up waiter does next.
@@ -536,6 +704,11 @@ pub enum Waited {
     Stopped,
     Touched,
     Waiting,
+    /// Whether a CS2 runs can't be told: as if one did, but don't say so.
+    CantTell,
+    /// Another Sightline looks after the copy: nothing was done. Should it
+    /// die, a later look finds the copy free.
+    Busy,
     /// Touching the record failed (why): the waiter goes on, and tries again
     /// next time.
     TouchFailed(String),
@@ -543,15 +716,28 @@ pub enum Waited {
     Recovered(Recovery),
 }
 
-/// One step of the start-up waiter, under [`RECOVERY_LOCK`]: re-read the
-/// record in `dir` and act on [`wait_step`]. `cs2` is the running CS2s'
-/// process ids (`launch::cs2_pids`), read before the lock is taken.
+/// One step of the start-up waiter, under [`RECOVERY_LOCK`] and the
+/// [`Lease`]: re-read the record in `dir` and act on [`wait_step`]. `cs2`
+/// gives the running CS2s' process ids (`launch::cs2_pids`), asked only once
+/// both are held.
 /// The record is read once, so what is put back is the snapshot whose stamp
 /// was checked. An `Err` (a record that can't be read, or files that can't
-/// be put back) leaves the snapshot for the next launch or start.
-pub fn wait_tick(dir: &Path, started: u64, cs2: Result<Vec<u32>>) -> Result<Waited> {
+/// be put back) leaves the snapshot for the next look, launch or start.
+pub fn wait_tick(
+    dir: &Path,
+    started: u64,
+    cs2: impl FnOnce() -> Result<Vec<u32>>,
+) -> Result<Waited> {
     let _one = recovery_lock();
+    let Some(_lease) = Lease::try_take(dir)? else {
+        // Its record may be half replaced just now: can't read is "busy".
+        return Ok(match pending_stamp(dir) {
+            Ok(s) if s != Some(started) => Waited::Stopped,
+            _ => Waited::Busy,
+        });
+    };
     let pending = SettingsGuard::load_pending(dir)?;
+    let cs2 = cs2();
     let cs2 = cs2.as_deref().map_err(|_| ());
     // One beside the record's own, or after it. Without a noted id nobody
     // can tell whose it is.
@@ -565,6 +751,7 @@ pub fn wait_tick(dir: &Path, started: u64, cs2: Result<Vec<u32>>) -> Result<Wait
     Ok(
         match wait_step(started, pending.as_ref().map(|(_, r)| r), cs2) {
             WaitStep::Stop => Waited::Stopped,
+            WaitStep::Wait if cs2.is_err() => Waited::CantTell,
             WaitStep::Wait => Waited::Waiting,
             WaitStep::Touch => match touch_pending(dir, None) {
                 Ok(()) => Waited::Touched,
@@ -697,6 +884,7 @@ mod tests {
             seen: created,
             cs2_pid: pid,
             other_cs2: false,
+            convars_are_back: false,
         };
         let ours = rec(100, Some(42));
         let no_pid = rec(100, None);
@@ -728,6 +916,7 @@ mod tests {
             seen: 100,
             cs2_pid: None,
             other_cs2: false,
+            convars_are_back: false,
         };
         let running: Result<&[u32], ()> = Ok(&[42]);
         assert_eq!(wait_step(100, Some(&no_pid), running), WaitStep::Wait);
@@ -753,14 +942,14 @@ mod tests {
         r.write(&pending).unwrap();
         fs::write(cfg.join(VIDEO), "cs2 video").unwrap();
         assert_eq!(
-            wait_tick(&pending, started, Ok(vec![7])).unwrap(),
+            wait_tick(&pending, started, || Ok(vec![7])).unwrap(),
             Waited::Touched
         );
         let (_, r) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
         assert!(r.seen > 1_000, "seen moved on");
         assert!(matches!(
-            wait_tick(&pending, started, Err(anyhow::anyhow!("tasklist"))).unwrap(),
-            Waited::Waiting
+            wait_tick(&pending, started, || Err(anyhow::anyhow!("tasklist"))).unwrap(),
+            Waited::CantTell
         ));
         assert_eq!(fs::read_to_string(cfg.join(VIDEO)).unwrap(), "cs2 video");
 
@@ -770,7 +959,7 @@ mod tests {
         r.created = started + 5;
         r.write(&pending).unwrap();
         assert_eq!(
-            wait_tick(&pending, started, Ok(Vec::new())).unwrap(),
+            wait_tick(&pending, started, || Ok(Vec::new())).unwrap(),
             Waited::Stopped
         );
         assert!(pending.join(RECORD).is_file());
@@ -779,14 +968,15 @@ mod tests {
         // Its own record, once no CS2 runs: put back.
         r.created = started;
         r.write(&pending).unwrap();
-        let Waited::Recovered(done) = wait_tick(&pending, started, Ok(Vec::new())).unwrap() else {
+        let Waited::Recovered(done) = wait_tick(&pending, started, || Ok(Vec::new())).unwrap()
+        else {
             panic!("recovered")
         };
         assert_eq!(done.restored, vec![cfg.join(VIDEO)]);
         assert_eq!(fs::read_to_string(cfg.join(VIDEO)).unwrap(), "user video");
         assert!(!pending.exists());
         assert_eq!(
-            wait_tick(&pending, started, Ok(Vec::new())).unwrap(),
+            wait_tick(&pending, started, || Ok(Vec::new())).unwrap(),
             Waited::Stopped
         );
     }
@@ -806,7 +996,9 @@ mod tests {
         // A CS2 runs (or can't tell): refused, nothing put back or replaced.
         let steam = root.join("steam");
         let untold = |_| panic!("nothing was done");
-        assert!(recover_and_persist_if_closed(&pending, &steam, "preview", true, untold).is_err());
+        assert!(
+            recover_and_persist_if_closed(&pending, &steam, "preview", || true, untold).is_err()
+        );
         let (_, r) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
         assert_eq!(r.what, "render");
         assert_eq!(fs::read_to_string(cfg.join(VIDEO)).unwrap(), "cs2 video");
@@ -814,7 +1006,7 @@ mod tests {
         let mut recovered = None;
         let told = |r| recovered = r;
         let guard =
-            recover_and_persist_if_closed(&pending, &steam, "preview", false, told).unwrap();
+            recover_and_persist_if_closed(&pending, &steam, "preview", || false, told).unwrap();
         assert_eq!(recovered.unwrap().restored, vec![cfg.join(VIDEO)]);
         assert_eq!(guard.files[0].1, b"user video");
         let (_, r) = SettingsGuard::load_pending(&pending).unwrap().unwrap();
@@ -908,8 +1100,8 @@ mod tests {
         // A folder in the file's place can't be read as a file.
         fs::create_dir(cfg.join(USER_CONVARS)).unwrap();
         let pending = root.join("guard");
-        let e =
-            recover_and_persist_if_closed(&pending, &steam, "render", false, |_| ()).unwrap_err();
+        let e = recover_and_persist_if_closed(&pending, &steam, "render", || false, |_| ())
+            .unwrap_err();
         assert!(format!("{e:#}").contains(USER_CONVARS), "{e:#}");
         assert!(!pending.exists(), "and nothing is left behind");
 
@@ -928,7 +1120,7 @@ mod tests {
         fs::write(taken.join("0.bak"), "another's").unwrap();
         let mut done = None;
         let told = |r| done = r;
-        recover_and_persist_if_closed(&pending, &steam, "render", false, told).unwrap_err();
+        recover_and_persist_if_closed(&pending, &steam, "render", || false, told).unwrap_err();
         let kept = done.unwrap().kept_dir.unwrap();
         assert_ne!(kept, taken);
         assert_eq!(
@@ -965,17 +1157,17 @@ mod tests {
 
         // Not while a CS2 runs or a session has its own copy.
         let files = [cfg.join(USER_CONVARS)];
-        assert!(put_kept_back(&kept, &files, &pending, true).is_err());
+        assert!(put_kept_back(&kept, &files, &pending, || true).is_err());
         SettingsGuard::snapshot(&root.join("steam"))
             .unwrap()
             .persist(&pending, "render", None)
             .unwrap();
-        assert!(put_kept_back(&kept, &files, &pending, false).is_err());
+        assert!(put_kept_back(&kept, &files, &pending, || false).is_err());
         clear_pending(&pending).unwrap();
         let read = |n: &str| fs::read_to_string(cfg.join(n)).unwrap();
         assert_eq!(read(USER_CONVARS), "convars now");
 
-        let back = put_kept_back(&kept, &files, &pending, false).unwrap();
+        let back = put_kept_back(&kept, &files, &pending, || false).unwrap();
         assert_eq!(back, vec![cfg.join(USER_CONVARS)]);
         assert_eq!(read(USER_CONVARS), "convars before");
         assert_eq!(read(VIDEO), "video before");
@@ -986,13 +1178,13 @@ mod tests {
         );
         // Again: nothing to do, and the later version is still there.
         assert!(
-            put_kept_back(&kept, &files, &pending, false)
+            put_kept_back(&kept, &files, &pending, || false)
                 .unwrap()
                 .is_empty()
         );
         // Changed once more and answered again: neither earlier version goes.
         fs::write(cfg.join(USER_CONVARS), "convars later").unwrap();
-        put_kept_back(&kept, &files, &pending, false).unwrap();
+        put_kept_back(&kept, &files, &pending, || false).unwrap();
         let copy = |n: &str| fs::read_to_string(kept.join(n)).unwrap();
         assert_eq!(copy("1.now.bak"), "convars now");
         assert_eq!(copy("1.now-2.bak"), "convars later");
@@ -1013,11 +1205,11 @@ mod tests {
         // Ours is gone and the player's own runs, then quits, all within
         // the 120 s.
         assert_eq!(
-            wait_tick(&pending, stamp, Ok(vec![8])).unwrap(),
+            wait_tick(&pending, stamp, || Ok(vec![8])).unwrap(),
             Waited::Waiting
         );
         fs::write(cfg.join(VIDEO), "the player's change").unwrap();
-        let Waited::Recovered(r) = wait_tick(&pending, stamp, Ok(Vec::new())).unwrap() else {
+        let Waited::Recovered(r) = wait_tick(&pending, stamp, || Ok(Vec::new())).unwrap() else {
             panic!("settled")
         };
         assert_eq!(r.kept, vec![cfg.join(VIDEO)]);
@@ -1083,5 +1275,301 @@ mod tests {
                 .is_empty()
         );
         let _ = fs::remove_dir_all(&steam);
+    }
+
+    /// One look of another Sightline's waiter, with these CS2s running.
+    fn tick(dir: &Path, stamp: u64, cs2: Vec<u32>) -> Waited {
+        wait_tick(dir, stamp, || Ok(cs2)).unwrap()
+    }
+
+    /// A Steam folder with one settings file, and a pending folder.
+    fn one_setting(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let steam = root.join("steam");
+        let cfg = steam.join("userdata/1/730/local/cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let video = cfg.join(VIDEO);
+        fs::write(&video, "user video").unwrap();
+        (steam, video, root.join("guard"))
+    }
+
+    /// The script had put its own settings back, then the first try failed:
+    /// a setting changed in that CS2 isn't written over by the next one.
+    #[test]
+    fn a_later_try_leaves_the_convars_the_script_has_put_back() {
+        let root = TestDir::new("guard-convars-back");
+        let (steam, video, pending) = one_setting(&root);
+        let convars = video.with_file_name(MACHINE_CONVARS);
+        for (noted, after) in [(false, "before"), (true, "changed in CS2")] {
+            fs::write(&video, "user video").unwrap();
+            fs::write(&convars, "before").unwrap();
+            let guard = SettingsGuard::snapshot(&steam).unwrap();
+            guard.persist(&pending, "render", None).unwrap();
+            if noted {
+                note_convars_back(&pending).unwrap();
+            }
+            fs::write(&video, "cs2 video").unwrap();
+            fs::write(&convars, "changed in CS2").unwrap();
+            recover_pending(&pending).unwrap();
+            assert_eq!(fs::read_to_string(&video).unwrap(), "user video");
+            assert_eq!(fs::read_to_string(&convars).unwrap(), after);
+            assert!(!pending.exists());
+        }
+    }
+
+    /// The files are back; a virus scanner still reads one of the copies.
+    #[cfg(windows)]
+    #[test]
+    fn files_that_are_back_count_though_the_copy_cant_be_removed_whole() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = TestDir::new("guard-copy-held");
+        let (steam, video, pending) = one_setting(&root);
+        let guard = SettingsGuard::snapshot(&steam).unwrap();
+        guard.persist(&pending, "render", None).unwrap();
+        fs::write(&video, "cs2 video").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(pending.join("0.bak"))
+            .unwrap();
+        let done = recover_pending(&pending).unwrap().unwrap();
+        assert_eq!(done.restored, std::slice::from_ref(&video));
+        assert_eq!(fs::read_to_string(&video).unwrap(), "user video");
+        assert!(SettingsGuard::load_pending(&pending).unwrap().is_none());
+        drop(held);
+    }
+
+    /// The first Sightline has kept its copy and HLAE is starting: no CS2
+    /// runs yet when a second Sightline opens.
+    #[test]
+    fn a_second_sightline_opening_leaves_the_firsts_copy_alone() {
+        let root = TestDir::new("guard-second-open");
+        let (steam, video, pending) = one_setting(&root);
+        let first =
+            recover_and_persist_if_closed(&pending, &steam, "preview", || false, |_| ()).unwrap();
+        let before = SettingsGuard::load_pending(&pending).unwrap();
+        let stamp = pending_stamp(&pending).unwrap().unwrap();
+
+        let second = tick(&pending, stamp, vec![]);
+        assert_eq!(SettingsGuard::load_pending(&pending).unwrap(), before);
+        // The first one's CS2 is there but not noted yet: the second must
+        // not take it for the player's own.
+        tick(&pending, stamp, vec![7]);
+        assert_eq!(SettingsGuard::load_pending(&pending).unwrap(), before);
+        assert_eq!(second, Waited::Busy);
+
+        // CS2 saved the preview's settings as it quit: the copy is there.
+        fs::write(&video, "cs2 video").unwrap();
+        assert_eq!(first.restore(true).unwrap(), vec![video.clone()]);
+        assert_eq!(fs::read_to_string(&video).unwrap(), "user video");
+    }
+
+    /// As above, and the second Sightline starts CS2 itself.
+    #[test]
+    fn a_second_sightline_cant_launch_over_the_firsts_copy() {
+        let root = TestDir::new("guard-second-launch");
+        let (steam, _, pending) = one_setting(&root);
+        let first =
+            recover_and_persist_if_closed(&pending, &steam, "preview", || false, |_| ()).unwrap();
+        let before = SettingsGuard::load_pending(&pending).unwrap();
+        let mut told = false;
+        let second =
+            recover_and_persist_if_closed(&pending, &steam, "render", || false, |_| told = true);
+        assert_eq!(SettingsGuard::load_pending(&pending).unwrap(), before);
+        let e = second.unwrap_err();
+        assert!(format!("{e:#}").contains("Another Sightline"), "{e:#}");
+        assert!(!told, "nothing was done with the first one's");
+        drop(first);
+    }
+
+    /// However the first one's session ends, the next launch isn't refused.
+    #[test]
+    fn a_session_that_is_over_blocks_nobody() {
+        let root = TestDir::new("guard-lease-ends");
+        let (steam, video, pending) = one_setting(&root);
+        let launch = |what: &str| {
+            recover_and_persist_if_closed(&pending, &steam, what, || false, |_| ()).unwrap()
+        };
+        // Its files are back and the copy is gone.
+        let kept = launch("preview");
+        kept.restore(true).unwrap();
+        clear_pending(&pending).unwrap();
+        drop(kept);
+        // It couldn't put them back: the next launch does.
+        let kept = launch("render");
+        fs::write(&video, "cs2 video").unwrap();
+        drop(kept);
+        let kept = launch("capture");
+        assert_eq!(fs::read_to_string(&video).unwrap(), "user video");
+        // Refused: another CS2 runs, or the settings can't be copied.
+        drop(kept);
+        let refused =
+            recover_and_persist_if_closed(&pending, &steam, "render", || true, |_| panic!());
+        assert!(format!("{:#}", refused.unwrap_err()).contains("already running"));
+        // The copy left by "capture" goes to whoever waits for it.
+        let stamp = pending_stamp(&pending).unwrap().unwrap();
+        assert!(matches!(
+            tick(&pending, stamp, vec![]),
+            Waited::Recovered(_)
+        ));
+        drop(launch("render"));
+    }
+
+    /// The copy is gone or a later session's: the waiter stops, whoever
+    /// holds the lease.
+    #[test]
+    fn a_waiter_stops_once_another_sightline_has_a_new_copy() {
+        let root = TestDir::new("guard-lease-later");
+        let (steam, _, pending) = one_setting(&root);
+        let kept =
+            recover_and_persist_if_closed(&pending, &steam, "render", || false, |_| ()).unwrap();
+        let stamp = pending_stamp(&pending).unwrap().unwrap();
+        assert_eq!(tick(&pending, stamp - 1, vec![]), Waited::Stopped);
+        assert_eq!(tick(&pending, stamp, vec![]), Waited::Busy);
+        clear_pending(&pending).unwrap();
+        assert_eq!(tick(&pending, stamp, vec![]), Waited::Stopped);
+        drop(kept);
+    }
+
+    /// Not a test: the other process of
+    /// `a_sightline_that_dies_leaves_its_copy_to_the_next`.
+    #[test]
+    #[ignore = "run by another test"]
+    fn another_process_keeps_a_copy() {
+        let Some(root) = std::env::var_os("SIGHTLINE_TEST_LEASE") else {
+            return;
+        };
+        let root = PathBuf::from(root);
+        let _kept = recover_and_persist_if_closed(
+            &root.join("guard"),
+            &root.join("steam"),
+            "render",
+            || false,
+            |_| (),
+        )
+        .unwrap();
+        touch_pending(&root.join("guard"), Some(7)).unwrap();
+        fs::write(root.join("ready"), "").unwrap();
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn a_sightline_that_dies_leaves_its_copy_to_the_next() {
+        let root = TestDir::new("guard-two-processes");
+        let (steam, video, pending) = one_setting(&root);
+        let mut other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "guard::tests::another_process_keeps_a_copy"])
+            .arg("--ignored")
+            .env("SIGHTLINE_TEST_LEASE", &*root)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let began = Instant::now();
+        while !root.join("ready").exists() && began.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let stamp = pending_stamp(&pending);
+        let alive = wait_tick(&pending, 1, || Ok(vec![]));
+        let busy = stamp
+            .as_ref()
+            .ok()
+            .copied()
+            .flatten()
+            .map(|s| wait_tick(&pending, s, || panic!("nothing is looked at")));
+        let refused = recover_and_persist_if_closed(&pending, &steam, "render", || false, |_| ());
+        other.kill().unwrap();
+        other.wait().unwrap();
+
+        let stamp = stamp.unwrap().unwrap();
+        assert_eq!(alive.unwrap(), Waited::Stopped);
+        assert_eq!(busy.unwrap().unwrap(), Waited::Busy);
+        refused.unwrap_err();
+        // It died with its CS2 (7) open, which then saved its settings.
+        // Windows may take a moment to free what a dead process held.
+        let look = |cs2: &[u32]| {
+            (0..50)
+                .map(|_| tick(&pending, stamp, cs2.to_vec()))
+                .find(|w| {
+                    let free = *w != Waited::Busy;
+                    if !free {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    free
+                })
+                .expect("the lease is free")
+        };
+        assert_eq!(look(&[7]), Waited::Touched);
+        fs::write(&video, "cs2 video").unwrap();
+        let Waited::Recovered(r) = look(&[]) else {
+            panic!("put back")
+        };
+        assert_eq!(r.restored, vec![video.clone()]);
+        assert_eq!(fs::read_to_string(&video).unwrap(), "user video");
+    }
+
+    #[test]
+    fn the_players_answer_waits_while_another_sightline_has_a_copy() {
+        let root = TestDir::new("guard-lease-answer");
+        let (steam, _, pending) = one_setting(&root);
+        let kept =
+            recover_and_persist_if_closed(&pending, &steam, "render", || false, |_| ()).unwrap();
+        // Even between its record's removal and the lease's end.
+        clear_pending(&pending).unwrap();
+        let e = put_kept_back(&root.join("kept"), &[], &pending, || false).unwrap_err();
+        assert!(format!("{e:#}").contains("in use"), "{e:#}");
+        drop(kept);
+        let e = put_kept_back(&root.join("kept"), &[], &pending, || false).unwrap_err();
+        assert!(format!("{e:#}").contains("are gone"), "{e:#}");
+    }
+
+    /// Windows lets nobody list or read what is in `dir`, until dropped.
+    #[cfg(windows)]
+    struct Closed(PathBuf);
+
+    #[cfg(windows)]
+    impl Closed {
+        fn new(dir: &Path) -> Self {
+            let inherited = if dir.is_dir() { "(OI)(CI)" } else { "" };
+            Self::icacls(dir, &["/deny", &format!("*S-1-1-0:{inherited}(RD)")]);
+            Self(dir.to_path_buf())
+        }
+
+        fn icacls(dir: &Path, args: &[&str]) {
+            let ok = crate::launch::quiet("icacls")
+                .arg(dir)
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            assert!(ok, "icacls {args:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Closed {
+        fn drop(&mut self) {
+            Self::icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_account_folder_that_cant_be_opened_is_named() {
+        let root = TestDir::new("guard-closed");
+        let (steam, _, _) = one_setting(&root);
+        let account = steam.join("userdata").join("1");
+        let refusal = |closed: &Path| {
+            let _closed = Closed::new(closed);
+            format!("{:#}", SettingsGuard::snapshot(&steam).unwrap_err())
+        };
+        let e = refusal(&account);
+        let named = format!("open the folder {}. So", account.display());
+        assert!(e.contains(&named), "{e}");
+        let e = refusal(&steam.join("userdata"));
+        assert!(e.contains(r"steam\userdata. So"), "{e}");
+        // One file in a folder that opens.
+        let video = account.join("730").join("local").join("cfg").join(VIDEO);
+        let _closed = Closed::new(&video);
+        let e = format!("{:#}", SettingsGuard::snapshot(&steam).unwrap_err());
+        assert!(e.contains(&format!("read {}. So", video.display())), "{e}");
     }
 }

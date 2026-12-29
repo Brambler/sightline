@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use sightline_core::time::{Tick, TickRate};
-use sightline_core::visuals::{VisualSettings, Visuals};
+use sightline_core::visuals::Visuals;
 
 use crate::output::{RenderFormat, Sequence, frame_files_of};
 use crate::render::{RenderJob, RenderSettings, ShotKind};
@@ -74,10 +74,7 @@ pub fn window(kind: &ShotKind, playhead: Tick, rate: TickRate) -> Option<(Tick, 
 /// `kind` with Sightline's default look instead of its own: no depth of
 /// field, no colour grade, the game's crosshair. Named "<name> (plain)".
 pub fn plain(kind: &ShotKind) -> ShotKind {
-    let look = Some(Visuals {
-        preset: None,
-        settings: VisualSettings::default(),
-    });
+    let look = Some(Visuals::default());
     let mut k = kind.clone();
     match &mut k {
         ShotKind::Path(p) => {
@@ -247,6 +244,7 @@ mod tests {
     use sightline_core::path::{CameraKey, CameraPath};
     use sightline_core::pov::{FollowCamera, PovShot};
     use sightline_core::quat::QEulerAngles;
+    use sightline_core::visuals::VisualSettings;
 
     const RATE: TickRate = TickRate::CS2_DEMO;
 
@@ -327,8 +325,8 @@ mod tests {
         let mut v = VisualSettings::default();
         v.dof.on = true;
         s.visuals = Some(Visuals {
-            preset: None,
             settings: v,
+            ..Visuals::default()
         });
         let t = takes(&[ShotKind::Pov(s), pov(3000.0, 3100.0)], Tick(1100.0), RATE);
         let names: Vec<&str> = t.iter().map(|(k, _)| k.name()).collect();

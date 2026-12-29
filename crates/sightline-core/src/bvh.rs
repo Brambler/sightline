@@ -496,6 +496,58 @@ impl Bvh {
         found
     }
 
+    /// The first triangle the segment `a`..`b` meets whose kind shares a bit
+    /// with `mask`: the fraction of the way from `a` (0..=1) and its kind.
+    /// `None` when nothing is in the way, or when `budget` stopped the walk
+    /// (the caller reads [`Budget::stopped`]; a stopped walk proves nothing).
+    pub fn first_hit_within(
+        &self,
+        a: V3,
+        b: V3,
+        mask: u8,
+        budget: &mut Budget,
+    ) -> Option<(f32, u8)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let d = sub(b, a);
+        // The box test covers the part of the segment up to the nearest hit.
+        let mut reach = d;
+        let mut inv = [1.0 / d[0], 1.0 / d[1], 1.0 / d[2]];
+        let mut best: Option<(f32, u8)> = None;
+        let mut stack = vec![0usize];
+        while let Some(i) = stack.pop() {
+            if !budget.charge() {
+                return None;
+            }
+            let n = &self.nodes[i];
+            if !segment_box(a, reach, inv, n.min, n.max) {
+                continue;
+            }
+            if n.count == 0 {
+                stack.push(n.a as usize);
+                stack.push(n.a as usize + 1);
+                continue;
+            }
+            for s in n.a as usize..(n.a + n.count) as usize {
+                if !budget.charge() {
+                    return None;
+                }
+                if self.kinds[s] & mask != 0
+                    && let Some(f) = segment_tri(a, b, &self.tris[s])
+                    && best.is_none_or(|(t, _)| f < t)
+                {
+                    best = Some((f, self.kinds[s]));
+                    // A little past the hit, so rounding never hides a
+                    // triangle at the same place.
+                    reach = mul(d, (f + 1e-4).min(1.0));
+                    inv = [1.0 / reach[0], 1.0 / reach[1], 1.0 / reach[2]];
+                }
+            }
+        }
+        best
+    }
+
     /// The closest triangle to `p` whose kind shares a bit with `mask`, if
     /// within `radius`.
     pub fn nearest(&self, p: V3, radius: f32, mask: u8) -> Option<Near> {
@@ -680,6 +732,41 @@ pub(crate) mod tests {
             }
             assert_eq!(bvh.segment_kinds(a, b, 3), want, "{a:?} {b:?}");
         }
+    }
+
+    #[test]
+    fn first_hits_match_brute_force() {
+        let (tris, kinds) = soup(3000, 11);
+        let bvh = Bvh::build(tris.clone(), kinds.clone());
+        let mut r = Rng(5);
+        let mut hits = 0;
+        for i in 0..400 {
+            let a = r.v(1200.0);
+            // Every fourth one straight down, like the floor search.
+            let b = if i % 4 == 0 {
+                add(a, [0.0, 0.0, -600.0])
+            } else {
+                r.v(1200.0)
+            };
+            for mask in [1u8, 2, 3] {
+                let want = tris
+                    .iter()
+                    .zip(&kinds)
+                    .filter(|(_, k)| **k & mask != 0)
+                    .filter_map(|(t, _)| segment_tri(a, b, t))
+                    .min_by(f32::total_cmp);
+                let got = bvh.first_hit_within(a, b, mask, &mut Budget::unlimited());
+                assert_eq!(got.map(|g| g.0), want);
+                if let Some((_, k)) = got {
+                    assert!(k & mask != 0);
+                    hits += 1;
+                }
+            }
+        }
+        assert!(hits > 100, "{hits}");
+        let mut b = Budget::new(3, None);
+        bvh.first_hit_within([0.0; 3], [900.0; 3], 3, &mut b);
+        assert!(b.stopped().is_some());
     }
 
     #[test]

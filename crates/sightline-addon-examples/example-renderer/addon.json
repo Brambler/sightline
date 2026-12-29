@@ -1,0 +1,25 @@
+{
+  "format": "sightline-addon",
+  "manifest": 1,
+  "id": "example-renderer",
+  "name": "Example renderer",
+  "publisher": "Sightline",
+  "version": "0.1.0",
+  "about": "Writes a plain picture for every frame of a shot. Shows how a renderer plugs in.",
+  "program": "example-renderer.exe",
+  "uses": { "setup": 1, "renderer": 1 },
+  "renderer": {
+    "label": "Example",
+    "settings": "settings.json",
+    "presets": "presets",
+    "shots": ["path", "follow"],
+    "lacks": ["deaths", "shots", "jumps"],
+    "share": 2,
+    "anew": 1,
+    "guide": "START_HERE.md",
+    "actions": [
+      { "id": "note", "label": "Add a note", "help": "Writes a note into the version's folder." },
+      { "id": "save", "label": "Save this look", "help": "Keeps this version's tint and frame for other shots.", "makes": { "preset": "tint" } }
+    ]
+  }
+}

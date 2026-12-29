@@ -247,7 +247,7 @@ fn sync(
 
 // Layer zero is the world. Each distinct eyes subject gets its own layer
 // (see player_models::separate_subjects); two lenses can share a subject.
-fn layers(subjects: [Option<u16>; 3], eyes: Option<u16>, edit: bool) -> RenderLayers {
+fn layers(subjects: [Option<u16>; 4], eyes: Option<u16>, edit: bool) -> RenderLayers {
     let mut layers = RenderLayers::layer(0);
     if edit {
         layers = layers.with(EDIT_LAYER);
@@ -265,22 +265,31 @@ fn camera_layers(
     view: Res<PathView>,
     preview: Res<KeyPreview>,
     angles: Res<Angles>,
+    remote: Option<Res<crate::remote::RemoteHide>>,
     mut cameras: Query<
         (
             Has<ViewportCamera>,
             Has<KeyPreviewCamera>,
+            Has<crate::remote::RemoteCamera>,
             Option<&Tile>,
             &mut RenderLayers,
         ),
         With<Camera3d>,
     >,
 ) {
-    let subjects = [view.inside_player(), preview.eyes, angles.eyes];
-    for (main, inset, tile, mut current) in &mut cameras {
+    let subjects = [
+        view.inside_player(),
+        preview.eyes,
+        angles.eyes,
+        remote.and_then(|r| r.0),
+    ];
+    for (main, inset, remote, tile, mut current) in &mut cameras {
         let eyes = if main {
             subjects[0]
         } else if inset {
             subjects[1]
+        } else if remote {
+            subjects[3]
         } else if let Some(tile) = tile {
             (tile.0 == POV).then_some(subjects[2]).flatten()
         } else {
@@ -540,7 +549,7 @@ mod tests {
     use super::*;
     #[test]
     fn only_eyes_exclude_the_subject_and_only_the_editor_sees_gizmos() {
-        let subjects = [Some(5), None, Some(5)];
+        let subjects = [Some(5), None, Some(5), None];
         let body = RenderLayers::layer(2);
         let pov = layers(subjects, Some(5), true);
         assert!(!pov.intersects(&body));
@@ -548,7 +557,11 @@ mod tests {
         let follow = layers(subjects, None, false);
         assert!(follow.intersects(&body));
         assert!(!follow.intersects(&RenderLayers::layer(EDIT_LAYER)));
-        assert!(layers([Some(5), Some(6), None], Some(6), false).intersects(&body));
+        assert!(layers([Some(5), Some(6), None, None], Some(6), false).intersects(&body));
+        // An add-on's picture hides only its own subject.
+        let remote = layers([Some(5), None, None, Some(7)], Some(7), false);
+        assert!(remote.intersects(&body));
+        assert!(!remote.intersects(&RenderLayers::layer(5)));
     }
     #[test]
     fn a_tile_keeps_its_picture_while_the_playhead_moves() {

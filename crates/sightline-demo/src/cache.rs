@@ -77,18 +77,21 @@ pub enum LoadSource {
 pub struct Loaded {
     pub timeline: Timeline,
     pub source: LoadSource,
+    /// The demo file it is of. `None` when salvaged.
+    pub of: Option<Stamp>,
     /// The cache could not be read or written; the timeline is still good.
     pub warning: Option<String>,
 }
 
-/// Identity of the demo file the cache must match.
+/// Which file a demo was, by size and time: the cache must match it, and so
+/// must anything else that is read from the demo later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Stamp {
+pub struct Stamp {
     pub(crate) size: u64,
     pub(crate) mtime_ns: u64,
 }
 
-pub(crate) fn stamp(demo: &Path) -> Result<Stamp> {
+pub fn stamp(demo: &Path) -> Result<Stamp> {
     let meta = fs::metadata(demo).with_context(|| format!("reading {}", demo.display()))?;
     let mtime_ns = meta
         .modified()
@@ -164,6 +167,7 @@ pub fn load_or_parse(demo: &Path, cache_dir: Option<&Path>) -> Result<Loaded> {
                 return Ok(Loaded {
                     timeline,
                     source: LoadSource::Parsed,
+                    of: Some(st),
                     warning: Some(format!("could not keep the old cache: {e:#}")),
                 });
             }
@@ -176,6 +180,7 @@ pub fn load_or_parse(demo: &Path, cache_dir: Option<&Path>) -> Result<Loaded> {
     Ok(Loaded {
         timeline,
         source: LoadSource::Parsed,
+        of: Some(st),
         warning,
     })
 }
@@ -270,12 +275,14 @@ fn refreshed(
         return Loaded {
             timeline,
             source: LoadSource::Parsed,
+            of: Some(st),
             warning,
         };
     }
     Loaded {
         timeline: cached,
         source: LoadSource::Cache,
+        of: Some(st),
         warning: None,
     }
 }
@@ -345,6 +352,7 @@ fn salvage(demo: &Path, cache_dir: Option<&Path>, err: anyhow::Error) -> Result<
             return Ok(Loaded {
                 timeline,
                 source: LoadSource::Salvaged,
+                of: None,
                 warning: Some(warning),
             });
         }

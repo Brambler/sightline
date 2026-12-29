@@ -79,6 +79,11 @@ impl Extend<PlayerState> for Chunk {
             let (Some(x), Some(y), Some(z)) = (s.x, s.y, s.z) else {
                 continue;
             };
+            // A camera made from such a sample would never equal itself, and
+            // the project would no longer open.
+            if ![x, y, z, s.pitch, s.yaw].iter().all(|v| v.is_finite()) {
+                continue;
+            }
             let player = self
                 .players
                 .intern(s.steamid, s.name.as_deref().unwrap_or("?"));
@@ -255,11 +260,11 @@ fn merge_body(rows: &mut [(i32, PlayerSample)], players: &mut Players, chunks: V
     for (tick, s) in rows {
         if let Ok(i) = body.binary_search_by_key(&(*tick, s.player), |r| (r.tick, r.player)) {
             let r = body[i];
-            if let Some(y) = r.body_yaw {
+            if let Some(y) = r.body_yaw.filter(|y| y.is_finite()) {
                 s.body_yaw = y;
             }
             s.agent = r.agent;
-            if let Some(z) = r.eye_height {
+            if let Some(z) = r.eye_height.filter(|z| z.is_finite()) {
                 s.eye_height = z;
             }
         }
@@ -444,4 +449,32 @@ fn parse(parser: &Parser) -> Result<Timeline> {
         rounds,
     )
     .with_kills(kills))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sample_that_isnt_a_number_is_left_out() {
+        let at = |tick, x, yaw| PlayerState {
+            tick,
+            steamid: Some(1),
+            x: Some(x),
+            y: Some(2.0),
+            z: Some(3.0),
+            yaw,
+            ..PlayerState::default()
+        };
+        let mut c = Chunk::default();
+        c.extend([
+            at(1, 1.0, 90.0),
+            at(2, f32::NAN, 90.0),
+            at(3, f32::INFINITY, 90.0),
+            at(4, 1.0, f32::NAN),
+            at(5, 1.0, 90.0),
+        ]);
+        let ticks: Vec<_> = c.rows.iter().map(|r| r.0).collect();
+        assert_eq!(ticks, [1, 5]);
+    }
 }

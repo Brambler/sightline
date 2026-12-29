@@ -44,6 +44,10 @@ pub struct PipelinesReady(pub bool);
 /// render world; its status is copied out during extraction (the pattern
 /// from Bevy's loading_screen example).
 pub fn track_pipelines(app: &mut App) {
+    // Several plugins need it; one system is enough.
+    if app.world().contains_resource::<PipelinesReady>() {
+        return;
+    }
     app.init_resource::<PipelinesReady>();
     app.sub_app_mut(RenderApp)
         .add_systems(ExtractSchedule, update_pipelines_ready);
@@ -78,7 +82,12 @@ fn capture(
         Res<crate::model_textures::ModelTextures>,
         Option<Res<crate::reshade_setup::ReShadeSetup>>,
     ),
-    pipelines: Res<PipelinesReady>,
+    (pipelines, addons, renderers, windows): (
+        Res<PipelinesReady>,
+        Option<Res<crate::addons::AddonPage>>,
+        Res<crate::renderer::Renderers>,
+        Res<crate::menu::Windows>,
+    ),
 ) {
     if cap.taken {
         return;
@@ -92,6 +101,8 @@ fn capture(
         && !model_textures.is_reading()
         && !hlae.is_working()
         && !reshade.is_some_and(|r| r.is_working())
+        && !addons.is_some_and(|a| a.is_working())
+        && !renderers.is_working(windows.rendering())
         && !tests.is_some_and(|t| t.working());
     if !settled {
         cap.frames = 0;

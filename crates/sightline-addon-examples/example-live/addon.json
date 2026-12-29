@@ -1,0 +1,12 @@
+{
+  "format": "sightline-addon",
+  "manifest": 1,
+  "id": "example-live",
+  "name": "Example live client",
+  "publisher": "Sightline",
+  "version": "0.1.0",
+  "about": "Prints what the running Sightline has open. Shows how a live client connects.",
+  "program": "example-live.exe",
+  "uses": { "setup": 1, "live": 2 },
+  "live": { "asks": ["move", "edit", "names"] }
+}

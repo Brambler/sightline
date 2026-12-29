@@ -20,31 +20,15 @@
 
 use bevy::prelude::Resource;
 use sightline_core::{AimSmoother, Tick};
-use sightline_demo::{PlayerPose, Timeline};
+use sightline_demo::{Life, Timeline};
 
 /// Grid ticks between checkpoints.
 pub const CHECKPOINT: u64 = 256;
 /// Tracks kept (shot, trial and Player view at once, with room to spare).
 const TRACKS: usize = 8;
 
-/// The player's raw aim at `t` (pitch, yaw), if they are alive then.
-fn raw_aim(tl: &Timeline, player: u16, t: f64, poses: &mut Vec<PlayerPose>) -> Option<(f64, f64)> {
-    tl.players_at(Tick::new(t), poses);
-    poses
-        .iter()
-        .find(|p| p.player == player && p.alive)
-        .map(|p| (p.angles.pitch, p.angles.yaw))
-}
-
-fn step_at(
-    smooth: &mut AimSmoother,
-    tl: &Timeline,
-    player: u16,
-    t: f64,
-    tau: f64,
-    poses: &mut Vec<PlayerPose>,
-) {
-    if let Some((pitch, yaw)) = raw_aim(tl, player, t, poses) {
+fn step_at(smooth: &mut AimSmoother, tl: &Timeline, player: u16, t: f64, tau: f64) {
+    if let Some((pitch, yaw)) = tl.aim_at(player, Tick::new(t)) {
         smooth.step(pitch, yaw, 1.0 / tl.tick_rate().hz(), tau);
     }
 }
@@ -66,14 +50,13 @@ pub fn aim_from_scratch(
     tau: f64,
     tick: Tick,
 ) -> Option<(f64, f64)> {
-    let mut poses = Vec::new();
     let mut smooth = AimSmoother::default();
     if let Some(last) = last_grid(from.0, tick.0) {
         for k in 0..=last {
-            step_at(&mut smooth, tl, player, from.0 + k as f64, tau, &mut poses);
+            step_at(&mut smooth, tl, player, from.0 + k as f64, tau);
         }
     }
-    finish(smooth, tl, player, from.0, tau, tick.0, &mut poses)
+    finish(smooth, tl, player, from.0, tau, tick.0)
 }
 
 /// From the state after the last grid step, the aim at `tick`: one more step
@@ -85,10 +68,9 @@ fn finish(
     from: f64,
     tau: f64,
     tick: f64,
-    poses: &mut Vec<PlayerPose>,
 ) -> Option<(f64, f64)> {
     let on_grid = last_grid(from, tick).is_some_and(|k| from + k as f64 == tick);
-    let (pitch, yaw) = raw_aim(tl, player, tick, poses)?;
+    let (pitch, yaw) = tl.aim_at(player, Tick::new(tick))?;
     // On the grid, the step at `tick` already ran.
     if !on_grid {
         smooth.step(pitch, yaw, 1.0 / tl.tick_rate().hz(), tau);
@@ -112,7 +94,7 @@ struct Track {
 }
 
 impl Track {
-    fn state(&mut self, tl: &Timeline, k: u64, poses: &mut Vec<PlayerPose>) -> AimSmoother {
+    fn state(&mut self, tl: &Timeline, k: u64) -> AimSmoother {
         let from = f64::from_bits(self.from);
         let tau = f64::from_bits(self.tau);
         // The latest known state at or before `k`.
@@ -130,7 +112,7 @@ impl Track {
             None => (0, AimSmoother::default()),
         };
         while next <= k {
-            step_at(&mut smooth, tl, self.player, from + next as f64, tau, poses);
+            step_at(&mut smooth, tl, self.player, from + next as f64, tau);
             if next.is_multiple_of(CHECKPOINT)
                 && (next / CHECKPOINT) as usize == self.checkpoints.len()
             {
@@ -148,12 +130,36 @@ impl Track {
 pub struct FollowAims {
     tracks: Vec<Track>,
     clock: u64,
+    /// The last lives looked up, by (timeline, player, tick), newest last.
+    lives: Vec<((usize, u16, u64), Option<Life>)>,
+    #[cfg(test)]
+    pub lives_read: usize,
 }
 
 impl FollowAims {
     /// Forget every track (a new demo loaded).
     pub fn clear(&mut self) {
         self.tracks.clear();
+        self.lives.clear();
+    }
+
+    /// [`Timeline::life_at`], remembered: it reads every frame of the life,
+    /// and a shot that stays on the body asks at every pose.
+    pub fn life(&mut self, tl: &Timeline, player: u16, at: Tick) -> Option<Life> {
+        let key = (std::ptr::from_ref(tl) as usize, player, at.0.to_bits());
+        if let Some((_, life)) = self.lives.iter().find(|(k, _)| *k == key) {
+            return *life;
+        }
+        #[cfg(test)]
+        {
+            self.lives_read += 1;
+        }
+        let life = tl.life_at(player, at);
+        if self.lives.len() >= TRACKS {
+            self.lives.remove(0);
+        }
+        self.lives.push((key, life));
+        life
     }
 
     /// The smoothed aim of `player` at `tick` for a shot starting at `from`
@@ -166,17 +172,8 @@ impl FollowAims {
         tau: f64,
         tick: Tick,
     ) -> Option<(f64, f64)> {
-        let mut poses = Vec::new();
         let Some(k) = last_grid(from.0, tick.0) else {
-            return finish(
-                AimSmoother::default(),
-                tl,
-                player,
-                from.0,
-                tau,
-                tick.0,
-                &mut poses,
-            );
+            return finish(AimSmoother::default(), tl, player, from.0, tau, tick.0);
         };
         let timeline = std::ptr::from_ref(tl) as usize;
         let key = (timeline, player, from.0.to_bits(), tau.to_bits());
@@ -207,8 +204,8 @@ impl FollowAims {
         };
         let track = &mut self.tracks[i];
         track.used = self.clock;
-        let smooth = track.state(tl, k, &mut poses);
-        finish(smooth, tl, player, from.0, tau, tick.0, &mut poses)
+        let smooth = track.state(tl, k);
+        finish(smooth, tl, player, from.0, tau, tick.0)
     }
 }
 
@@ -279,8 +276,7 @@ mod tests {
     #[test]
     fn before_the_start_the_aim_is_raw() {
         let tl = timeline(100);
-        let mut poses = Vec::new();
-        let raw = raw_aim(&tl, 0, 10.0, &mut poses).unwrap();
+        let raw = tl.aim_at(0, Tick::new(10.0)).unwrap();
         let got = FollowAims::default()
             .aim(&tl, 0, Tick::new(50.0), 1.0, Tick::new(10.0))
             .unwrap();

@@ -221,6 +221,9 @@ pub struct WallCheck {
     /// The map is still loading (the card says so).
     map_loading: bool,
     reload: bool,
+    /// An add-on's review needs the geometry although no path has a key
+    /// (`remote::review`). Until the map changes.
+    wanted_by_review: bool,
     loading: Option<Loading>,
     /// A superseded load, told to stop and not finished yet. A new load waits
     /// until it has returned, so at most one geometry read holds memory.
@@ -259,6 +262,7 @@ impl WallCheck {
             map_file: None,
             map_loading: false,
             reload: false,
+            wanted_by_review: false,
             loading: None,
             retiring: None,
             retiring_job: None,
@@ -279,6 +283,30 @@ impl WallCheck {
     /// The collision file changed: read the geometry again.
     pub fn reload_geometry(&mut self) {
         self.reload = true;
+    }
+
+    /// Read the map's geometry even if no path needs it yet.
+    pub fn want_geometry(&mut self) {
+        self.wanted_by_review = true;
+    }
+
+    /// The geometry, once it is ready.
+    pub fn geometry(&self) -> Option<&Geometry> {
+        match &self.geo {
+            Geo::Ready(g) => Some(g),
+            _ => None,
+        }
+    }
+
+    /// The geometry isn't ready but will be once it is wanted: a map is
+    /// loaded or loading.
+    pub fn geometry_coming(&self) -> bool {
+        !self.quiet
+            && match &self.geo {
+                Geo::Idle => self.map_file.is_some() || self.map_loading,
+                Geo::Loading => true,
+                Geo::Ready(_) | Geo::Unusable(_) => false,
+            }
     }
 
     /// Where the geometry came from, once it is ready.
@@ -815,9 +843,12 @@ fn track_map(
     if wall.map_file != file || wall.reload {
         wall.reload = false;
         wall.drop_geometry();
+        if wall.map_file != file {
+            wall.wanted_by_review = false;
+        }
         wall.map_file = file;
     }
-    let needed = doc.paths.iter().any(|p| !p.keys().is_empty());
+    let needed = wall.wanted_by_review || doc.paths.iter().any(|p| !p.keys().is_empty());
     // One read at a time: not while a superseded read or check (which still
     // holds the old geometry) is still stopping.
     if needed
@@ -1524,7 +1555,7 @@ pub fn checklist(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::collision::tests::{CS2_MATRIX, TestNode, glb, temp_file};
 
@@ -1617,6 +1648,15 @@ mod tests {
         });
         w.now = Some((ASPECT as f32, RATE));
         w
+    }
+
+    /// A check that found a wall across this path at x = 100, and the first
+    /// fix it offers. The path is the project's first.
+    pub(crate) fn with_a_fix(path: &CameraPath) -> (WallCheck, FixKind) {
+        let bvh = bvh_of(wall_at(100.0, 400.0), WALL);
+        let wall = with_results(bvh, std::slice::from_ref(path), Source::Collision);
+        let kind = wall.fresh(0, path).unwrap().offers[0].fix.kind;
+        (wall, kind)
     }
 
     #[test]
@@ -2071,6 +2111,7 @@ mod tests {
                 sky_brightness: f64::NAN,
                 ..Default::default()
             },
+            ..Default::default()
         });
         let paths = vec![good.clone(), nan_key.clone(), nan_look.clone()];
         let inputs = Inputs {

@@ -160,6 +160,20 @@ pub enum SettingsPage {
     Interface,
     /// Play in CS2's options.
     Preview,
+    /// Installing and setting up add-ons (`addons`).
+    Addons,
+}
+
+impl SettingsPage {
+    /// The names `--settings` takes.
+    pub const NAMES: [(&'static str, SettingsPage); 6] = [
+        ("paths", SettingsPage::Paths),
+        ("presets", SettingsPage::Presets),
+        ("keys", SettingsPage::Keys),
+        ("interface", SettingsPage::Interface),
+        ("play", SettingsPage::Preview),
+        ("add-ons", SettingsPage::Addons),
+    ];
 }
 
 /// The status bar's chips, each with a popover.
@@ -193,6 +207,11 @@ impl Toasts {
         });
         let extra = self.0.len().saturating_sub(Self::MAX);
         self.0.drain(..extra);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> Vec<String> {
+        self.0.iter().map(|t| t.text.clone()).collect()
     }
 }
 
@@ -726,6 +745,7 @@ pub fn status_bar(
                 ui.weak(format!("RAM {}", gib(b)))
                     .on_hover_text("Sightline's working set");
             }
+            crate::remote::chip(ui);
         });
     });
 }
@@ -785,9 +805,12 @@ pub fn show_toasts(ctx: &egui::Context, toasts: &mut Toasts, area: egui::Rect) {
     }
 }
 
-/// How long a toast stays up, seconds.
+/// How long a toast stays up, seconds: time to read a long one.
 fn toast_life(t: &Toast) -> f64 {
-    if t.error { 10.0 } else { 4.0 }
+    if t.error {
+        return 10.0;
+    }
+    (t.text.chars().count() as f64 / 15.0).clamp(4.0, 10.0)
 }
 
 /// How long a toast takes to slide up and fade in, and to fade out, seconds.
@@ -848,6 +871,34 @@ pub fn unsaved_prompt(ctx: &egui::Context, shell: &mut Shell, project: &ProjectS
     }
     if let Some(a) = answer {
         shell.commands.write(AppCommand::Answer(a));
+    }
+}
+
+/// "Stop it and close?" before Exit, while an add-on renders.
+pub fn stop_prompt(ctx: &egui::Context, shell: &mut Shell) {
+    if !shell.guard.stop {
+        return;
+    }
+    let mut answer = None;
+    let modal = egui::Modal::new(Id::new("stop-render")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.heading("A clip is being drawn. Stop it and close?");
+        ui.label("Its finished pictures are kept, and you can go on with it later.");
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if ui.button("Stop and close").clicked() {
+                answer = Some(true);
+            }
+            if theme::primary_button(ui, "Keep drawing").clicked() {
+                answer = Some(false);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(false);
+    }
+    if let Some(yes) = answer {
+        shell.commands.write(AppCommand::StopAndExit(yes));
     }
 }
 

@@ -15,7 +15,9 @@ use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use bevy_egui::input::EguiWantsInput;
 use sightline_core::coords;
+use sightline_core::impact::Impact;
 use sightline_core::interp::{DoubleInterp, QuatInterp};
+use sightline_core::preset_link::{opened_note, waiting};
 use sightline_core::{
     CamPose, CameraKey, CameraPath, FollowCamera, PathEvaluator, PovShot, QEulerAngles, Tick,
     TickRate,
@@ -23,6 +25,7 @@ use sightline_core::{
 use sightline_demo::Timeline;
 use sightline_demo::ragdoll::{ATTACHMENTS, BODY_SECONDS, Bodies};
 
+use crate::asks::{self, Answer, Question};
 use crate::bindings::{Action, Bindings};
 use crate::camera::{CameraMove, FlyCam, PathView, ViewportCamera, ViewportRect};
 use crate::demo::{AppConfig, DemoStatus, DemoTimeline, OpenDemo};
@@ -30,16 +33,16 @@ use crate::key_gizmo::KeyGizmo;
 use crate::playback::{self, Playback};
 use crate::project::{Document, FreeCamera, History, Item, ProjectFile, ViewState, with_extension};
 use crate::scene::{MapStatus, world_pos};
-use crate::settings::RecentProject;
+use crate::settings::{RecentProject, UserSettingsFile};
 
 pub struct EditorPlugin;
 
 impl Plugin for EditorPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<Document>()
+        app.insert_resource(Document::new_project())
             .init_resource::<History>()
             .init_resource::<Selection>()
-            .init_resource::<ProjectState>()
+            .insert_resource(ProjectState::of(&Document::new_project()))
             .init_resource::<PathPreview>()
             .init_resource::<KeyDrag>()
             .init_resource::<CurveHover>()
@@ -64,7 +67,13 @@ impl Plugin for EditorPlugin {
             .add_systems(
                 Update,
                 (
-                    (open_project, new_project, save_project),
+                    (
+                        open_project,
+                        new_project,
+                        // In the frame the save was asked for: a later one
+                        // could be an add-on picture's, at another tick.
+                        save_project.after(crate::files::poll_dialog),
+                    ),
                     (jump_on_demo_load, forget_aims)
                         .run_if(resource_exists_and_changed::<DemoTimeline>)
                         .after(playback::reset_on_new_demo)
@@ -88,7 +97,13 @@ impl Plugin for EditorPlugin {
 
 /// The project read for `--project`, handed over by `main`.
 #[derive(Resource, Default)]
-pub struct StartupProject(pub Option<ProjectFile>);
+pub struct StartupProject {
+    pub project: Option<ProjectFile>,
+    /// It asks for more than its cameras, so it waits for the player's word
+    /// (`asks`). It comes this way and not in [`ProjectState`], which
+    /// [`EditorPlugin`] makes anew.
+    pub question: Option<Question>,
+}
 
 #[derive(Message, Clone, Debug)]
 pub struct OpenProject(pub PathBuf);
@@ -210,6 +225,27 @@ impl Selection {
         } else if let Some(t) = self.others.pop_last() {
             self.key = keys.iter().position(|k| key_tick(k) == t);
         }
+    }
+
+    /// The same path, keys and shot in `after`, wherever they are there now.
+    /// What is gone drops out as in [`Selection::clamp`].
+    pub fn carried(&self, before: &Document, after: &Document) -> Self {
+        let path = self.active(before);
+        let shot = self.active_shot(before);
+        let found = path.and_then(|p| after.paths.iter().position(|q| q.id == p.id));
+        let mut new = Self {
+            path: found.unwrap_or(self.path),
+            shot: shot.and_then(|s| after.shots.iter().position(|q| q.id == s.id)),
+            ..Self::default()
+        };
+        if let (Some(i), Some(p)) = (found, path) {
+            new.others = self.selected_ticks(before);
+            let active = self.key.and_then(|k| p.keys().get(k)).map(key_tick);
+            let keys = after.paths[i].keys();
+            new.key = active.and_then(|t| keys.iter().position(|k| key_tick(k) == t));
+        }
+        new.clamp(after);
+        new
     }
 
     pub fn active<'a>(&self, doc: &'a Document) -> Option<&'a CameraPath> {
@@ -417,6 +453,9 @@ pub struct KeySnapshot {
     /// tick (it can be fewer than `selected`: a whole-path edit).
     sel_active: Option<i64>,
     sel_ticks: BTreeSet<i64>,
+    /// What the path was as an impact shot: a drag back to where it began
+    /// is one again.
+    impact: Option<Impact>,
 }
 
 impl KeySnapshot {
@@ -433,12 +472,14 @@ impl KeySnapshot {
             sel_active: sel.key.and_then(|k| path.keys().get(k)).map(key_tick),
             sel_ticks: selected.clone(),
             selected,
+            impact: path.impact().copied(),
         })
     }
 
     /// Every key of path `path` moves; the selection stays what it is.
     pub fn whole_path(doc: &Document, sel: &Selection, path: usize) -> Option<Self> {
-        let keys = doc.paths.get(path)?.keys().to_vec();
+        let impact = doc.paths.get(path)?.impact().copied();
+        let keys = doc.paths[path].keys().to_vec();
         if keys.is_empty() {
             return None;
         }
@@ -455,6 +496,7 @@ impl KeySnapshot {
                 BTreeSet::new()
             },
             keys,
+            impact,
         })
     }
 
@@ -566,6 +608,7 @@ pub fn retime(
     if clash {
         if path.keys() != snap.keys.as_slice() {
             set_keys(path, &snap.keys);
+            path.restore_impact(snap.impact);
         }
         if sel.path == snap.path {
             sel.set_ticks(doc, snap.sel_active, &snap.sel_ticks);
@@ -575,6 +618,9 @@ pub fn retime(
     keys.sort_by(|a, b| a.tick.0.total_cmp(&b.tick.0));
     if path.keys() != keys.as_slice() {
         set_keys(path, &keys);
+        if keys == snap.keys {
+            path.restore_impact(snap.impact);
+        }
     }
     if sel.path == snap.path {
         let ticks = snap.sel_ticks.iter().map(|t| follow(*t)).collect();
@@ -1003,6 +1049,9 @@ pub struct ProjectState {
     /// loaded (project v2 `view`).
     pub pending_view: Option<ViewState>,
     pub trial: Option<CameraTrial>,
+    /// A project that isn't open yet: it asks for more than its cameras,
+    /// and the player hasn't answered (`asks`).
+    pub question: Option<Question>,
     /// The shot list's collapsed folders (project v5 `view.collapsed`): a
     /// view setting, so it never marks the project unsaved.
     pub collapsed: BTreeSet<u32>,
@@ -1012,6 +1061,14 @@ pub struct ProjectState {
 }
 
 impl ProjectState {
+    /// The state of a session that starts with `doc`, not marked unsaved.
+    fn of(doc: &Document) -> Self {
+        Self {
+            saved: doc.clone(),
+            ..Self::default()
+        }
+    }
+
     pub fn is_dirty(&self, doc: &Document) -> bool {
         self.saved != *doc
     }
@@ -1059,12 +1116,77 @@ pub enum PathPreview {
     NotAlive,
 }
 
+/// How far the mouse moves before a press on a key or a handle is a drag,
+/// logical pixels.
+const DRAG_START: f32 = 3.0;
+
+/// A press on a path in the viewport that may become a drag. A click changes
+/// nothing: a key's position doesn't survive the way to the screen and back
+/// exactly, and an impact shot is one only with its own keys.
+#[derive(Debug, Clone)]
+pub struct Press {
+    at: Vec2,
+    /// The free camera then. Flying with a key held carries it along; a glide
+    /// of the view on screen isn't flying.
+    fly: FlyCam,
+    dragging: bool,
+    /// The path when the button went down.
+    before: CameraPath,
+    /// The path as this drag last left it.
+    left: CameraPath,
+    /// Something else changed the path since (an undo), so `before` is old.
+    outside: bool,
+}
+
+impl Press {
+    pub fn new(at: Vec2, fly: &FlyCam, path: &CameraPath) -> Self {
+        Self {
+            at,
+            fly: fly.clone(),
+            dragging: false,
+            before: path.clone(),
+            left: path.clone(),
+            outside: false,
+        }
+    }
+
+    /// Do the drag's `edit` for the mouse at `c`, or nothing while it's still
+    /// a click. Back where it began, the path is what it was.
+    pub fn drag(
+        &mut self,
+        c: Vec2,
+        fly: &FlyCam,
+        path: &mut CameraPath,
+        edit: impl FnOnce(&mut CameraPath),
+    ) {
+        let pose = |f: &FlyCam| (f.pos, f.pitch, f.yaw, f.fov);
+        let flown = pose(fly) != pose(&self.fly);
+        self.dragging |= flown || c.distance(self.at) >= DRAG_START;
+        if !self.dragging {
+            return;
+        }
+        if *path != self.left {
+            self.outside = *path != self.before;
+        }
+        if c == self.at && !flown && !self.outside {
+            path.clone_from(&self.before);
+        } else {
+            edit(path);
+            if !self.outside && path.keys() == self.before.keys() {
+                path.restore_impact(self.before.impact().copied());
+            }
+        }
+        self.left.clone_from(path);
+    }
+}
+
 /// A keyframe being dragged in the viewport.
 #[derive(Resource, Default, Debug)]
 pub struct KeyDrag(Option<Drag>);
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Drag {
+    press: Press,
     path: usize,
     key: usize,
     /// Plane the key moves in (renderer space).
@@ -1183,7 +1305,7 @@ pub fn edit_key(doc: &mut Document, sel: &mut Selection, key: CameraKey) -> bool
 pub const SHOT_SECONDS: f64 = 5.0;
 
 /// A name like "`prefix` 3" not used by any shot yet.
-fn unique_name(doc: &Document, prefix: &str) -> String {
+pub(crate) fn unique_name(doc: &Document, prefix: &str) -> String {
     (1..)
         .map(|n| format!("{prefix} {n}"))
         .find(|name| doc.shots.iter().all(|s| &s.name != name))
@@ -1249,17 +1371,19 @@ type AimAt<'a> = dyn FnMut(&FollowCamera, Tick) -> Option<(f64, f64)> + 'a;
 /// the capture ends. Without a capture of this death (or before its first
 /// frame) the eye stays where it was at the last alive tick. `None`
 /// while the player is alive, or for a shot that doesn't stay on the body.
+/// `life` is the shot's, from [`body_life`].
 fn body_view(
     tl: &Timeline,
     bodies: Option<&Bodies>,
     shot: &PovShot,
     player: u16,
+    life: Option<sightline_demo::Life>,
     tick: Tick,
     aim_at: &mut AimAt,
 ) -> Option<CamPose> {
     let cam = shot.follow.as_ref()?;
     let mount = cam.body?;
-    let life = tl.life_at(player, shot.start)?;
+    let life = life?;
     let death = life.death?;
     if tick.0 <= f64::from(life.end) || tick.0 > f64::from(body_end(tl, death)) {
         return None;
@@ -1279,6 +1403,15 @@ fn body_view(
     Some(follow_view(cam, at, aim, shot.fov.unwrap_or(PLAYER_FOV)))
 }
 
+/// The life [`body_view`] needs: only of a shot that stays on the body.
+fn body_life(
+    shot: &PovShot,
+    life_at: impl FnOnce(Tick) -> Option<sightline_demo::Life>,
+) -> Option<sightline_demo::Life> {
+    shot.follow.as_ref()?.body?;
+    life_at(shot.start)
+}
+
 /// [`body_view`] with the aim smoothed from scratch (tests).
 #[cfg(test)]
 pub fn body_pose(
@@ -1288,7 +1421,8 @@ pub fn body_pose(
     player: u16,
     tick: Tick,
 ) -> Option<CamPose> {
-    body_view(tl, bodies, shot, player, tick, &mut |cam, at| {
+    let life = body_life(shot, |at| tl.life_at(player, at));
+    body_view(tl, bodies, shot, player, life, tick, &mut |cam, at| {
         crate::follow_aim::aim_from_scratch(tl, player, shot.start, cam.smoothing, at)
     })
 }
@@ -1330,10 +1464,11 @@ fn shot_view(
     bodies: Option<&Bodies>,
     shot: &PovShot,
     player: u16,
+    life: Option<sightline_demo::Life>,
     tick: Tick,
     aim_at: &mut AimAt,
 ) -> Option<CamPose> {
-    if let Some(p) = body_view(tl, bodies, shot, player, tick, aim_at) {
+    if let Some(p) = body_view(tl, bodies, shot, player, life, tick, aim_at) {
         return Some(p);
     }
     let fov = shot.fov.unwrap_or(PLAYER_FOV);
@@ -1351,7 +1486,8 @@ fn shot_view(
 /// views use [`shot_pose_with`].
 #[cfg(test)]
 pub fn shot_pose(tl: &Timeline, shot: &PovShot, player: u16, tick: Tick) -> Option<CamPose> {
-    shot_view(tl, None, shot, player, tick, &mut |cam, at| {
+    let life = body_life(shot, |at| tl.life_at(player, at));
+    shot_view(tl, None, shot, player, life, tick, &mut |cam, at| {
         crate::follow_aim::aim_from_scratch(tl, player, shot.start, cam.smoothing, at)
     })
 }
@@ -1370,7 +1506,8 @@ pub fn shot_pose_with(
     player: u16,
     tick: Tick,
 ) -> Option<CamPose> {
-    shot_view(tl, bodies, shot, player, tick, &mut |cam, at| {
+    let life = body_life(shot, |at| aims.life(tl, player, at));
+    shot_view(tl, bodies, shot, player, life, tick, &mut |cam, at| {
         aims.aim(tl, player, shot.start, cam.smoothing, at)
     })
 }
@@ -1960,13 +2097,19 @@ fn load_startup_project(
     mut view: ResMut<PathView>,
     mut sel: ResMut<Selection>,
     mut events: MessageWriter<ProjectEvent>,
+    user: Res<UserSettingsFile>,
 ) {
     view.wanted = cfg.0.path_camera;
     view.next = CameraMove::Cut;
-    let Some(project) = startup.0.take() else {
+    if let Some(q) = startup.question.take() {
+        state.question = Some(q);
+    }
+    let Some(project) = startup.project.take() else {
         return;
     };
     *doc = Document::from_project(&project);
+    let presets = user.settings.all_visual_presets();
+    doc.note_origins(&presets);
     history.reset(&doc);
     state.opened(cfg.0.project.clone(), &doc);
     // The command line wins over the saved view.
@@ -1979,7 +2122,8 @@ fn load_startup_project(
     state.collapsed = v.collapsed.iter().copied().collect();
     state.pending_view = Some(v);
     if let Some(f) = &cfg.0.project {
-        state.info(format!("Opened {}", short_name(f)));
+        let news = opened_note(&waiting(doc.looks(), &presets));
+        state.info(format!("Opened {}.{news}", short_name(f)));
         events.write(ProjectEvent::Opened(recent_entry(
             f,
             project.map.as_deref(),
@@ -2008,28 +2152,70 @@ fn open_project(
     mut open_demo: MessageWriter<OpenDemo>,
     mut events: MessageWriter<ProjectEvent>,
     mut clip: ResMut<Clipboard>,
+    mut user: ResMut<UserSettingsFile>,
 ) {
-    let Some(OpenProject(file)) = requests.read().last().cloned() else {
-        return;
+    let asked = requests.read().last().cloned();
+    // An answer waits for a demo that is still loading.
+    let ready =
+        !demo_status.is_loading() && (state.question.as_ref()).is_some_and(|q| q.answer.is_some());
+    let answered = ready.then(|| state.question.take()).flatten();
+    // A newer request takes the place of a question.
+    let (file, answered) = match (asked, answered) {
+        (Some(OpenProject(file)), _) => {
+            state.question = None;
+            (file, None)
+        }
+        (None, Some(q)) => (q.file.clone(), Some(q)),
+        (None, None) => return,
     };
     if demo_status.is_loading() {
         state.error("Wait for the demo to finish loading, then open the project.");
         return;
     }
     let file = with_extension(&file);
-    let project = match ProjectFile::read(&file) {
-        Ok(p) => p,
-        Err(e) => {
-            state.error(format!("{e:#}"));
-            return;
-        }
+    let mut without = "";
+    let project = match answered {
+        // What was read when the question was asked, not the file again: it
+        // may say something else by now.
+        Some(q) => match q.answer {
+            Some(Answer::Open) => {
+                asks::allow(&mut user.settings, q.new);
+                q.project
+            }
+            Some(Answer::WithoutCommands) => {
+                without = " without its commands";
+                q.project
+            }
+            Some(Answer::DontOpen) | None => return,
+        },
+        None => match ProjectFile::read(&file) {
+            Ok(p) => {
+                state.question = Question::about(&file, &p, &user.settings);
+                if state.question.is_some() {
+                    return;
+                }
+                p
+            }
+            Err(e) => {
+                state.error(format!("{e:#}"));
+                return;
+            }
+        },
     };
     *doc = Document::from_project(&project);
+    let presets = user.settings.all_visual_presets();
+    doc.note_origins(&presets);
+    state.opened(Some(file.clone()), &doc);
+    if !without.is_empty() {
+        // After `opened`, so the project shows as changed: a save would
+        // take them out of the file too.
+        doc.render.commands.clear();
+        doc.render.configs.clear();
+    }
     clip.pending = None; // a "Replace those keys?" about the old document
     history.reset(&doc);
     let v = view_to_restore(project.view.as_ref(), &doc);
     apply_selection(&v, &doc, &mut sel, &mut view);
-    state.opened(Some(file.clone()), &doc);
     state.collapsed = v.collapsed.iter().copied().collect();
     let mut note = String::new();
 
@@ -2061,7 +2247,11 @@ fn open_project(
             apply_pose(&v, range, &mut playback, &mut cam);
         }
     }
-    state.info(format!("Opened {}.{note}", short_name(&file)));
+    let news = opened_note(&waiting(doc.looks(), &presets));
+    state.info(format!(
+        "Opened {}{without}.{note}{news}",
+        short_name(&file)
+    ));
     events.write(ProjectEvent::Opened(recent_entry(
         &file,
         project.map.as_deref(),
@@ -2081,7 +2271,7 @@ fn new_project(
         return;
     }
     clip.pending = None;
-    *doc = Document::default();
+    *doc = Document::new_project();
     history.reset(&doc);
     *sel = Selection::default();
     state.opened(None, &doc);
@@ -2115,6 +2305,7 @@ fn save_project(
     sel: Res<Selection>,
     mut state: ResMut<ProjectState>,
     mut events: MessageWriter<ProjectEvent>,
+    mut user: ResMut<UserSettingsFile>,
 ) {
     let Some(SaveProject(file)) = requests.read().last().cloned() else {
         return;
@@ -2140,6 +2331,9 @@ fn save_project(
     project.view = Some(v);
     match project.write(&file) {
         Ok(()) => {
+            // What the player saves is theirs (`files` writes the settings
+            // at `Saved`).
+            asks::allow(&mut user.settings, asks::wants(&project, &file));
             state.saved_to(Some(file.clone()), &doc);
             state.info(format!("Saved {}", short_name(&file)));
             events.write(ProjectEvent::Saved(entry));
@@ -2185,7 +2379,8 @@ fn hotkeys(
 ) {
     // The "Replace those keys?" prompt is modal: nothing edits the document
     // behind it (a delete or nudge would make its question stale).
-    if clip.pending.is_some() {
+    // The same while a project waits for a yes: it takes the document's place.
+    if clip.pending.is_some() || state.question.is_some() {
         invoked.clear();
         return;
     }
@@ -2525,7 +2720,7 @@ fn pick_and_drag(
     rect: Res<ViewportRect>,
     view: Res<PathView>,
     window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Camera, &GlobalTransform), With<ViewportCamera>>,
+    camera: Single<(&Camera, &GlobalTransform, &FlyCam), With<ViewportCamera>>,
     gizmo: Res<KeyGizmo>,
     hover: Res<CurveHover>,
     mut drag: ResMut<KeyDrag>,
@@ -2542,13 +2737,13 @@ fn pick_and_drag(
         drag.0 = None;
         return;
     }
-    let (camera, gt) = *camera;
+    let (camera, gt, fly) = *camera;
     let cursor = window.cursor_position();
     if !buttons.pressed(MouseButton::Left) {
         drag.0 = None;
     }
 
-    if let (Some(d), Some(c)) = (drag.0, cursor) {
+    if let (Some(d), Some(c)) = (&mut drag.0, cursor) {
         let Ok(ray) = camera.viewport_to_world(gt, c) else {
             return;
         };
@@ -2564,7 +2759,10 @@ fn pick_and_drag(
             .copied()
             && key.pos != pos
         {
-            doc.paths[d.path].replace(d.key, CameraKey { pos, ..key });
+            let i = d.key;
+            d.press.drag(c, fly, &mut doc.paths[d.path], |path| {
+                path.replace(i, CameraKey { pos, ..key });
+            });
         }
         return;
     }
@@ -2638,6 +2836,7 @@ fn pick_and_drag(
         return;
     };
     drag.0 = Some(Drag {
+        press: Press::new(c, fly, &doc.paths[path]),
         path,
         key,
         point: w,
@@ -2662,7 +2861,14 @@ pub(crate) fn settle_history(
     mut state: ResMut<ProjectState>,
     mut anchor: Local<Option<crate::project::ListItem>>,
 ) {
-    if doc.bypass_change_detection().tidy(*anchor) {
+    let ids = |d: &Document| -> Vec<u32> {
+        let paths = d.paths.iter().map(|p| p.id);
+        paths.chain(d.shots.iter().map(|s| s.id)).collect()
+    };
+    let was = ids(&doc);
+    let tidied = doc.bypass_change_detection().tidy(*anchor);
+    history.number_new(doc.bypass_change_detection());
+    if tidied || was != ids(&doc) {
         doc.set_changed();
     }
     // A folder that went (deleted, or its creation undone) is no longer
@@ -2688,14 +2894,14 @@ fn forget_aims(mut aims: ResMut<crate::follow_aim::FollowAims>) {
 
 /// Cached evaluator for the active path.
 #[derive(Default)]
-struct EvalCache {
+pub(crate) struct EvalCache {
     path: Option<CameraPath>,
     rate: Option<TickRate>,
     eval: Option<PathEvaluator>,
 }
 
 #[allow(clippy::too_many_arguments)] // Bevy system parameters
-fn update_path_view(
+pub(crate) fn update_path_view(
     demo: Option<Res<DemoTimeline>>,
     doc: Res<Document>,
     sel: Res<Selection>,
@@ -2776,6 +2982,132 @@ fn short_name(p: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An app with just `open_project`, and the demos it was told to load.
+    fn opener() -> App {
+        let mut app = App::new();
+        app.insert_resource(AppConfig(crate::config::Config::default()))
+            .insert_resource(UserSettingsFile::load(None))
+            .init_resource::<DemoStatus>()
+            .init_resource::<Document>()
+            .init_resource::<History>()
+            .init_resource::<Selection>()
+            .init_resource::<ProjectState>()
+            .init_resource::<Playback>()
+            .init_resource::<PathView>()
+            .init_resource::<Clipboard>()
+            .add_message::<OpenProject>()
+            .add_message::<OpenDemo>()
+            .add_message::<ProjectEvent>()
+            .add_systems(Update, open_project);
+        app.world_mut().spawn(FlyCam::default());
+        app
+    }
+
+    fn demos(app: &mut App) -> Vec<PathBuf> {
+        let mut m = app.world_mut().resource_mut::<Messages<OpenDemo>>();
+        m.drain().map(|d| d.0).collect()
+    }
+
+    #[test]
+    fn a_project_that_asks_for_more_waits_for_the_answer() {
+        let dir = crate::test_dir::TestDir::new("project-asks");
+        let file = dir.join("clip.sightline");
+        let demo = PathBuf::from(r"\\sightline-test.invalid\demos\a.dem");
+        let mut p = ProjectFile::new(Some(demo.clone()), None, Vec::new());
+        p.render.commands = vec!["echo a".into()];
+        p.write(&file).unwrap();
+
+        let mut app = opener();
+        let ask = |app: &mut App| {
+            app.world_mut().write_message(OpenProject(file.clone()));
+            app.update();
+            let state = app.world().resource::<ProjectState>();
+            assert!(state.question.is_some() && state.file.is_none());
+            assert!(
+                app.world()
+                    .resource::<Document>()
+                    .render
+                    .commands
+                    .is_empty()
+            );
+            assert_eq!(app.world().resource::<AppConfig>().0.demo, None);
+            assert!(demos(app).is_empty(), "opened before the answer");
+        };
+        let answer = |app: &mut App, a: Answer| {
+            let mut state = app.world_mut().resource_mut::<ProjectState>();
+            state.question.as_mut().unwrap().answer = Some(a);
+            app.update();
+            assert!(app.world().resource::<ProjectState>().question.is_none());
+        };
+
+        ask(&mut app);
+        answer(&mut app, Answer::DontOpen);
+        assert!(demos(&mut app).is_empty());
+        assert!(app.world().resource::<ProjectState>().file.is_none());
+        // A no isn't remembered as a yes.
+        ask(&mut app);
+        // The file changes while the question is open: what was asked about
+        // is what opens.
+        let mut other = p.clone();
+        other.render.commands = vec!["echo b".into()];
+        other.write(&file).unwrap();
+        answer(&mut app, Answer::Open);
+        assert_eq!(demos(&mut app), std::slice::from_ref(&demo));
+        let doc = app.world().resource::<Document>();
+        assert_eq!(doc.render.commands, ["echo a"]);
+
+        // The same project again: no question.
+        p.write(&file).unwrap();
+        app.world_mut().write_message(OpenProject(file.clone()));
+        app.update();
+        let state = app.world().resource::<ProjectState>();
+        assert!(state.question.is_none() && state.file.is_some());
+    }
+
+    #[test]
+    fn a_question_from_the_start_is_asked() {
+        let mut p = ProjectFile::new(None, None, Vec::new());
+        p.render.commands = vec!["echo a".into()];
+        let user = crate::settings::UserSettings::default();
+        let question = Question::about(Path::new("clip.sightline"), &p, &user);
+        assert!(question.is_some());
+        let mut app = opener();
+        // In the order `main` has them: what it hands over, then the plugin.
+        app.insert_resource(StartupProject {
+            project: None,
+            question,
+        })
+        .insert_resource(ProjectState::of(&Document::new_project()))
+        .add_systems(Startup, load_startup_project);
+        app.update();
+        assert!(app.world().resource::<ProjectState>().question.is_some());
+    }
+
+    #[test]
+    fn a_project_can_open_without_its_commands() {
+        let dir = crate::test_dir::TestDir::new("project-asks-less");
+        let file = dir.join("clip.sightline");
+        let mut p = ProjectFile::new(None, None, Vec::new());
+        p.render.commands = vec!["echo a".into()];
+        p.render.configs = vec![dir.join("a.cfg")];
+        p.write(&file).unwrap();
+        let mut app = opener();
+        app.world_mut().write_message(OpenProject(file.clone()));
+        app.update();
+        let mut state = app.world_mut().resource_mut::<ProjectState>();
+        state.question.as_mut().unwrap().answer = Some(Answer::WithoutCommands);
+        app.update();
+        let (doc, state) = (
+            app.world().resource::<Document>(),
+            app.world().resource::<ProjectState>(),
+        );
+        assert!(doc.render.commands.is_empty() && doc.render.configs.is_empty());
+        assert_eq!(state.file.as_ref(), Some(&file));
+        assert!(state.is_dirty(doc), "a save would change the file");
+        let user = app.world().resource::<UserSettingsFile>();
+        assert!(user.settings.allowed.is_empty());
+    }
 
     fn key(tick: i32, x: f64) -> CameraKey {
         CameraKey::from_euler(
@@ -3127,6 +3459,28 @@ mod tests {
     }
 
     #[test]
+    fn a_carried_selection_stays_on_its_own_items() {
+        let (mut before, _) = path_doc(&[0, 10, 20, 30]);
+        before.paths.insert(0, CameraPath::new("first"));
+        (before.paths[0].id, before.paths[1].id) = (1, 2);
+        let mut sel = Selection::path_key(1, Some(3));
+        sel.toggle(&before, 1, 1);
+        assert_eq!((sel.key, selected(&before, &sel)), (Some(1), vec![10, 30]));
+        // The path before it goes, and so does its first key.
+        let mut after = before.clone();
+        after.paths.remove(0);
+        after.paths[0].remove(0);
+        let now = sel.carried(&before, &after);
+        assert_eq!((now.path, now.key), (0, Some(0)));
+        assert_eq!(selected(&after, &now), vec![10, 30]);
+        assert_eq!(now.carried(&after, &before), sel);
+        // The active key goes: another selected one takes its place.
+        after.paths[0].remove(0);
+        let now = sel.carried(&before, &after);
+        assert_eq!((now.key, selected(&after, &now)), (Some(1), vec![30]));
+    }
+
+    #[test]
     fn deleting_several_keys_is_one_edit() {
         let (mut doc, mut sel) = path_doc(&[0, 10, 20, 30]);
         let mut history = History::default();
@@ -3194,6 +3548,286 @@ mod tests {
         // The keys carry their data with them (x was the original index).
         let xs: Vec<f64> = doc.paths[0].keys().iter().map(|k| k.pos[0]).collect();
         assert_eq!(xs, vec![0.0, 3.0, 1.0, 2.0]);
+    }
+
+    #[test]
+    fn a_drag_back_to_where_it_began_is_an_impact_shot_again() {
+        use sightline_core::impact::{Framing, Side};
+        let (mut doc, mut sel) = path_doc(&[0, 10, 20, 30]);
+        let keys = doc.paths[0].keys().to_vec();
+        let impact = Impact {
+            kill: 10,
+            victim: 1,
+            camera: Framing {
+                side: Side::Left,
+                angle: 90.0,
+                distance: 100.0,
+                height: 24.0,
+                fov: 60.0,
+                before: 0.5,
+                after: 1.75,
+            },
+        };
+        doc.paths[0].set_impact(impact, &keys);
+        let before = doc.clone();
+        sel.select_only(0, 1);
+        for snap in [
+            KeySnapshot::take(&doc, &sel).unwrap(),
+            KeySnapshot::whole_path(&doc, &sel, 0).unwrap(),
+        ] {
+            assert!(retime(&mut doc, &mut sel, &snap, |t| t + 3.0));
+            assert_eq!(doc.paths[0].impact(), None, "moved by hand");
+            assert!(retime(&mut doc, &mut sel, &snap, |t| t));
+            assert_eq!(doc, before, "nothing to undo");
+        }
+        // A refused frame puts the keys back too.
+        let snap = KeySnapshot::take(&doc, &sel).unwrap();
+        assert!(retime(&mut doc, &mut sel, &snap, |t| t + 3.0));
+        assert!(!retime(&mut doc, &mut sel, &snap, |t| t + 10.0));
+        assert_eq!(doc, before);
+    }
+
+    #[test]
+    fn a_click_on_a_key_leaves_an_impact_shot_alone() {
+        use sightline_core::impact::{Framing, Side};
+        let (mut doc, _) = path_doc(&[0, 10, 20, 30]);
+        let mut keys = doc.paths[0].keys().to_vec();
+        // Like a placed camera's: not a number an f32 can hold.
+        keys[1].pos = [1000.1, -200.7, 64.3];
+        let camera = Framing {
+            side: Side::Left,
+            angle: 90.0,
+            distance: 100.0,
+            height: 24.0,
+            fov: 60.0,
+            before: 0.5,
+            after: 1.75,
+        };
+        let impact = Impact {
+            kill: 10,
+            victim: 1,
+            camera,
+        };
+        doc.paths[0].set_impact(impact, &keys);
+        let before = doc.paths[0].clone();
+        let path = &mut doc.paths[0];
+        let at = Vec2::new(200.0, 100.0);
+        // What a drag by `by` makes of the key, the way the viewport does it.
+        let moved = |by: f32| {
+            let w = world_pos(keys[1].pos) + Vec3::X * by;
+            let pos = coords::world_to_source([f64::from(w.x), f64::from(w.y), f64::from(w.z)]);
+            CameraKey { pos, ..keys[1] }
+        };
+        assert_ne!(moved(0.0), keys[1], "or this shows nothing");
+        let view = FlyCam::default();
+        let mut press = Press::new(at, &view, path);
+        for by in [0.0, 1.0, 2.0, 0.0] {
+            press.drag(at + Vec2::X * by, &view, path, |p| {
+                p.replace(1, moved(by));
+            });
+            assert_eq!(*path, before, "still a click");
+        }
+        press.drag(at + Vec2::X * 8.0, &view, path, |p| {
+            p.replace(1, moved(8.0));
+        });
+        assert_eq!(path.impact(), None, "moved by hand");
+        // A drag may end on less than what started it.
+        press.drag(at + Vec2::X, &view, path, |p| {
+            p.replace(1, moved(1.0));
+        });
+        assert_eq!(path.keys()[1], moved(1.0));
+        press.drag(at, &view, path, |p| {
+            p.replace(1, moved(0.0));
+        });
+        assert_eq!(*path, before, "back where it began");
+        // A turn that snaps back to nothing does the same.
+        press.drag(at + Vec2::X * 9.0, &view, path, |p| {
+            p.replace(1, keys[1]);
+        });
+        assert_eq!(*path, before);
+        // The wheel changes the fly speed only.
+        let faster = FlyCam {
+            speed: view.speed * 2.0,
+            ..view.clone()
+        };
+        let mut press = Press::new(at, &view, path);
+        press.drag(at, &faster, path, |p| {
+            p.replace(1, moved(0.0));
+        });
+        assert_eq!(*path, before);
+        // Flying with the button held carries the key along.
+        let flown = FlyCam {
+            yaw: view.yaw + 1.0,
+            ..view.clone()
+        };
+        let mut press = Press::new(at, &view, path);
+        press.drag(at, &flown, path, |p| {
+            p.replace(1, moved(1.0));
+        });
+        assert_eq!(path.keys()[1], moved(1.0));
+        press.drag(at, &view, path, |p| {
+            p.replace(1, moved(0.0));
+        });
+        assert_eq!(*path, before);
+        // An undo in the middle of a drag isn't undone by its end.
+        press.drag(at + Vec2::X * 5.0, &view, path, |p| {
+            p.replace(1, moved(5.0));
+        });
+        *path = before.clone();
+        press.drag(at, &view, path, |p| {
+            p.replace(1, moved(0.0));
+        });
+        assert_eq!(*path, before);
+        path.remove(3);
+        press.drag(at, &view, path, |p| {
+            p.replace(1, moved(0.0));
+        });
+        assert_eq!(path.keys().len(), 3);
+    }
+
+    /// The viewport with a click held on a key while the view on screen still
+    /// glides to where the free camera already is.
+    #[test]
+    fn a_press_while_the_view_glides_is_still_a_click() {
+        use bevy::camera::{CameraProjection, RenderTargetInfo};
+        use std::time::Duration;
+
+        use crate::camera::{CameraMove, Glide, apply_transform};
+        use sightline_core::impact::{Framing, Side};
+
+        /// One frame at mouse place `at`: the view moves on, then the press.
+        fn frame(app: &mut App, at: Vec2) {
+            let mut windows = app.world_mut().query::<&mut Window>();
+            let mut window = windows.single_mut(app.world_mut()).unwrap();
+            window.set_cursor_position(Some(at));
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(50));
+            app.update();
+            app.world_mut()
+                .resource_mut::<ButtonInput<MouseButton>>()
+                .clear();
+        }
+        fn on_screen(app: &mut App) -> Transform {
+            let mut views = app
+                .world_mut()
+                .query_filtered::<&Transform, With<ViewportCamera>>();
+            *views.single(app.world()).unwrap()
+        }
+
+        let size = Vec2::new(800.0, 600.0);
+        let mut camera = Camera::default();
+        camera.computed.target_info = Some(RenderTargetInfo {
+            physical_size: size.as_uvec2(),
+            scale_factor: 1.0,
+        });
+        let mut lens = PerspectiveProjection::default();
+        lens.update(size.x, size.y);
+        camera.computed.clip_from_view = lens.get_clip_from_view();
+
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<EguiWantsInput>()
+            .init_resource::<PathView>()
+            .init_resource::<KeyGizmo>()
+            .init_resource::<CurveHover>()
+            .init_resource::<KeyDrag>()
+            .init_resource::<Document>()
+            .init_resource::<Selection>()
+            .init_resource::<Playback>()
+            .init_resource::<crate::player_pick::PlayerMenu>()
+            .init_resource::<Glide>()
+            .init_resource::<Time<Real>>()
+            .insert_resource(ViewportRect {
+                min: Vec2::ZERO,
+                max: size,
+                covered: false,
+            })
+            .add_systems(
+                Update,
+                (
+                    apply_transform,
+                    |mut q: Query<(&Transform, &mut GlobalTransform)>| {
+                        for (t, mut g) in &mut q {
+                            *g = GlobalTransform::from(*t);
+                        }
+                    },
+                    pick_and_drag,
+                )
+                    .chain(),
+            );
+        let mut window = Window::default();
+        window.resolution.set(size.x, size.y);
+        app.world_mut().spawn((window, PrimaryWindow));
+        let start = FlyCam {
+            pos: [0.0; 3],
+            pitch: 0.0,
+            yaw: 0.0,
+            ..FlyCam::default()
+        };
+        app.world_mut().spawn((
+            camera,
+            Projection::Perspective(lens),
+            Transform::default(),
+            GlobalTransform::default(),
+            ViewportCamera,
+            start.clone(),
+        ));
+
+        // An impact shot with one key straight ahead.
+        let key = |tick, pos| {
+            CameraKey::from_euler(Tick::from_int(tick), pos, QEulerAngles::default(), 90.0)
+        };
+        let mut path = CameraPath::new("a");
+        let impact = Impact {
+            kill: 10,
+            victim: 1,
+            camera: Framing {
+                side: Side::Left,
+                angle: 90.0,
+                distance: 100.0,
+                height: 24.0,
+                fov: 60.0,
+                before: 0.5,
+                after: 1.75,
+            },
+        };
+        let keys = [key(0, [300.1, 0.0, 0.0]), key(20, [300.1, 900.0, 0.0])];
+        path.set_impact(impact, &keys);
+        app.world_mut()
+            .resource_mut::<Document>()
+            .paths
+            .push(path.clone());
+
+        let middle = size / 2.0;
+        frame(&mut app, middle);
+        // A new view: the free camera is there at once, the screen glides.
+        let there = FlyCam {
+            pos: [0.0, 40.0, 0.0],
+            ..start
+        };
+        let mut cams = app.world_mut().query::<&mut FlyCam>();
+        *cams.single_mut(app.world_mut()).unwrap() = there;
+        app.world_mut().resource_mut::<PathView>().next = CameraMove::Glide;
+        app.world_mut()
+            .resource_mut::<ButtonInput<MouseButton>>()
+            .press(MouseButton::Left);
+        frame(&mut app, middle);
+        assert!(app.world().resource::<KeyDrag>().0.is_some(), "on the key");
+        let pressed = on_screen(&mut app);
+        for by in [0.0, 1.0, 0.0] {
+            frame(&mut app, middle + Vec2::X * by);
+            let paths = &app.world().resource::<Document>().paths;
+            assert_eq!(paths[0], path, "still a click");
+        }
+        let gone = on_screen(&mut app).translation - pressed.translation;
+        assert!(gone.length() > 0.1, "or no view glided: {gone}");
+        // Moving the mouse does drag the key, and that ends the impact shot.
+        frame(&mut app, middle + Vec2::X * 30.0);
+        let now = &app.world().resource::<Document>().paths[0];
+        assert_ne!(now.keys()[0].pos, keys[0].pos);
+        assert_eq!(now.impact(), None);
     }
 
     #[test]

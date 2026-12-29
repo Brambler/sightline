@@ -772,8 +772,8 @@ fn write_project(
 
 fn own(settings: VisualSettings) -> Visuals {
     Visuals {
-        preset: None,
         settings,
+        ..Visuals::default()
     }
 }
 

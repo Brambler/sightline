@@ -19,8 +19,8 @@ use bevy::window::PrimaryWindow;
 use bevy_egui::input::EguiWantsInput;
 use sightline_core::{CameraKey, Quaternion, coords};
 
-use crate::camera::{PathView, ViewportCamera, ViewportRect};
-use crate::editor::{Selection, key_tick, move_keys_by, ray_plane};
+use crate::camera::{FlyCam, PathView, ViewportCamera, ViewportRect};
+use crate::editor::{Press, Selection, key_tick, move_keys_by, ray_plane};
 use crate::project::Document;
 use crate::scene::world_pos;
 
@@ -100,6 +100,8 @@ impl GizmoMode {
 pub struct KeyGizmo {
     pub mode: GizmoMode,
     grab: Option<Grab>,
+    /// The press `grab` began with.
+    press: Option<Press>,
     hover: Option<Handle>,
     /// With several keys selected, an arrow drag moves them all: the other
     /// selected keys' ticks and Source positions when the drag began.
@@ -245,13 +247,13 @@ pub fn key_gizmo(
     rect: Res<ViewportRect>,
     view: Res<PathView>,
     window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Camera, &GlobalTransform), With<ViewportCamera>>,
+    camera: Single<(&Camera, &GlobalTransform, &FlyCam), With<ViewportCamera>>,
     sel: Res<Selection>,
     mut doc: ResMut<Document>,
     mut state: ResMut<KeyGizmo>,
     mut gizmos: Gizmos<KeyGizmos>,
 ) {
-    let (camera, gt) = *camera;
+    let (camera, gt, fly) = *camera;
     let cursor = window.cursor_position();
     if !buttons.pressed(MouseButton::Left) {
         state.grab = None;
@@ -296,25 +298,34 @@ pub fn key_gizmo(
                     let snap = SNAP_DEG.to_radians();
                     angle = (angle / snap).round() * snap;
                 }
-                CameraKey {
-                    rot: turn(g.start.rot, g.axis, angle),
-                    ..key
-                }
+                // No turn is the rotation itself, not one a rounding off.
+                let rot = if angle == 0.0 {
+                    g.start.rot
+                } else {
+                    turn(g.start.rot, g.axis, angle)
+                };
+                CameraKey { rot, ..key }
             }
         };
-        if new != key {
-            doc.paths[g.path].replace(g.key, new);
-            if matches!(g.handle, Handle::Move(_)) {
-                // The same Source-space step for every other selected key.
-                let step = [
-                    new.pos[0] - g.start.pos[0],
-                    new.pos[1] - g.start.pos[1],
-                    new.pos[2] - g.start.pos[2],
-                ];
-                move_keys_by(&mut doc.paths[g.path], &state.group, step);
-            }
+        let KeyGizmo { press, group, .. } = &mut *state;
+        if new != key
+            && let Some(press) = press
+        {
+            press.drag(c, fly, &mut doc.paths[g.path], |path| {
+                path.replace(g.key, new);
+                if matches!(g.handle, Handle::Move(_)) {
+                    // The same Source-space step for every other selected key.
+                    let step = [
+                        new.pos[0] - g.start.pos[0],
+                        new.pos[1] - g.start.pos[1],
+                        new.pos[2] - g.start.pos[2],
+                    ];
+                    move_keys_by(path, group, step);
+                }
+            });
         }
-        draw(&mut gizmos, gt, &new, Some(g.handle), state.mode);
+        let shown = doc.paths[g.path].keys()[g.key];
+        draw(&mut gizmos, gt, &shown, Some(g.handle), state.mode);
         return;
     }
 
@@ -395,6 +406,7 @@ pub fn key_gizmo(
                     .filter(|(t, _)| *t != own)
                     .collect();
             }
+            state.press = doc.paths.get(sel.path).map(|p| Press::new(c, fly, p));
             state.grab = Some(Grab {
                 handle,
                 path: sel.path,

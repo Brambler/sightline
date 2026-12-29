@@ -35,7 +35,7 @@ use bevy::prelude::{
 use bevy::time::Real;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, EguiTextureHandle, egui};
 use sightline_core::Tick;
-use sightline_core::visuals::VisualSettings;
+use sightline_core::visuals::{TakeKind, VisualSettings};
 use sightline_hlae::look_test::PREVIEW_DIR;
 use sightline_hlae::render::{BatchReport, RenderSettings, RenderState, ShotKind};
 
@@ -513,7 +513,7 @@ fn pair_takes(
                 kind: strip(&takes[i]),
                 window: *window,
                 size: (settings.width, settings.height),
-                look: takes[i].visuals_in(settings).clone(),
+                look: takes[i].visuals_in(settings).into_owned(),
                 demo: demo.to_path_buf(),
                 fps: take_fps(&takes[i], settings),
             },
@@ -541,8 +541,13 @@ pub fn since(doc: &Document, frozen: &Frozen) -> Since {
         return Since::ShotChanged;
     };
     let look = match item {
-        Item::Path(i) => doc.render.visuals_of(doc.paths[i].visuals.as_ref()),
-        Item::Shot(i) => doc.render.visuals_of(doc.shots[i].visuals.as_ref()),
+        Item::Path(i) => doc
+            .render
+            .visuals_of(doc.paths[i].visuals.as_ref(), TakeKind::Path),
+        Item::Shot(i) => {
+            let s = &doc.shots[i];
+            doc.render.visuals_of(s.visuals.as_ref(), s.take_kind())
+        }
     };
     if *look == frozen.look {
         Since::Same
@@ -580,9 +585,13 @@ pub fn frame_at(clock: f64, fps: f64, frames: usize) -> usize {
 
 /// Decode a preview PNG into an RGBA8 sRGB image kept in the main world.
 fn decode(path: &Path) -> Option<Image> {
-    let bytes = std::fs::read(path).ok()?;
+    decode_png(&std::fs::read(path).ok()?)
+}
+
+/// The same from a PNG's bytes.
+pub fn decode_png(bytes: &[u8]) -> Option<Image> {
     let image = Image::from_buffer(
-        &bytes,
+        bytes,
         ImageType::Extension("png"),
         CompressedImageFormats::NONE,
         true,
@@ -1373,6 +1382,33 @@ mod tests {
         doc.paths.clear();
         assert_eq!(since(&doc, &f), Since::ShotChanged);
         assert_eq!(find(&doc, &f), None);
+    }
+
+    #[test]
+    fn show_on_counts_as_a_changed_look_only_where_it_changes_one() {
+        use sightline_core::visuals::{HudMode, ShowOn, Visuals};
+        let mut doc = Document::default();
+        doc.paths.push(path());
+        doc.shots.push(shot(10.0, 400.0));
+        let feed = |k: ShotKind, window| {
+            let mut f = frozen(&k, window);
+            f.look.hud = HudMode::KillFeed;
+            f
+        };
+        let on_path = feed(ShotKind::Path(doc.paths[0].clone()), (100.0, 228.0));
+        let on_shot = feed(ShotKind::Pov(doc.shots[0].clone()), (10.0, 138.0));
+        doc.render.visuals.settings.hud = HudMode::KillFeed;
+        assert_eq!(since(&doc, &on_path), Since::Same);
+        // Paths off: the path's look changed, the POV shot's didn't.
+        doc.render.visuals.show_on = ShowOn::NEW_PROJECT;
+        assert_eq!(since(&doc, &on_path), Since::LookChanged);
+        assert_eq!(since(&doc, &on_shot), Since::Same);
+        // With its own look the path doesn't follow the switch.
+        doc.paths[0].visuals = Some(Visuals {
+            settings: doc.render.visuals.settings.clone(),
+            ..Visuals::default()
+        });
+        assert_eq!(since(&doc, &on_path), Since::Same);
     }
 
     #[test]
