@@ -21,6 +21,12 @@
 - [Checking shots in CS2](check-in-cs2.md)
 - [Rendering in CS2](rendering.md)
 
+# Add-ons
+
+- [Add-ons](add-ons.md)
+- [Render in Blender](render-in-blender.md)
+- [Sightline Assistant](sightline-assistant.md)
+
 # Reference
 
 - [Maps and player models](maps.md)

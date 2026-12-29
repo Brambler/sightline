@@ -10,8 +10,11 @@
 | Maps and collision files | `%LOCALAPPDATA%\Sightline\maps` |
 | Player models | `%LOCALAPPDATA%\Sightline\models` |
 | Tools (Source2Viewer-CLI, ReShade) | `%LOCALAPPDATA%\Sightline\tools` |
+| Add-ons | `%LOCALAPPDATA%\Sightline\addons` |
+| Your choices for add-ons that render | `%APPDATA%\Sightline\renderers.json` |
 | Log files, the newest 10 | `%LOCALAPPDATA%\Sightline\logs` |
 | Renders, if no folder is set | `%TEMP%\Sightline\renders` |
+| Renders of an add-on, if no folder is set | `Videos\Sightline` |
 
 If you delete the cache, Sightline reads a demo again the next time you open it.
 If the demo itself is gone, though, the saved copy is all that is left of the
@@ -27,18 +30,39 @@ A `.sightline` project is a plain-text file. It points to the demo and the map
 rather than copying them. POV and follow shots store the player's SteamID,
 because the render finds the player by it.
 
-Sightline 0.1.9 opens projects from every earlier version. Projects saved in
-0.1.7, 0.1.8 or 0.1.9 open in all three, but not in 0.1.6 or earlier.
+Sightline 0.2.0 opens projects from every earlier version as they are.
+
+**A project saved with 0.2.0 can't be opened with 0.1.10 or older.** If you may go back
+to an older version, keep a copy of the project, or save it under another name.
+
+### "This project asks for more than its cameras"
+
+A project from somebody else can point to a shared folder on another computer, or bring
+its own console commands and config files for CS2. Sightline then asks before it opens
+the project, and lists what the project wants to use.
+
+- **Open it** if you made it, or trust whoever did.
+- **Open without its commands** opens the shots and leaves the commands and config files
+  out. It is there when commands and config files are all the project asks for.
+- **Don't open** leaves it closed.
+
+Sightline doesn't touch any of it before you answer, and asks only once. Your own older
+projects may ask once too.
 
 ## Privacy
 
 - **Demos contain player names and SteamIDs.** Sightline's caches of them stay on
   your machine.
-- **Nothing is uploaded.** Sightline goes online to check for and download HLAE
-  and Sightline releases, from GitHub. If you install ReShade for depth of field,
+- **Sightline uploads nothing.** It goes online to check for and download HLAE
+  and Sightline releases, from GitHub. The list of add-ons and the add-ons themselves
+  come from GitHub too: Sightline gets the list when you open **Settings > Add-ons**, and
+  every few hours while an add-on is installed. If you install ReShade for depth of field,
   that comes from reshade.me and GitHub. The daily update check can be turned off
   in **Settings > Interface**; downloads only happen when you click Install or
   Update.
+- **Add-ons are programs of their own.** What an assistant sees through
+  [Sightline Assistant](sightline-assistant.md) goes to the company behind it. See
+  [What an add-on may do](add-ons.md#what-an-add-on-may-do).
 - **Log files stay on your machine.** They don't name players, but they can hold the
   paths and names of your demos, projects and shots. Read one before you send it.
 - **Rendered frames show what CS2 shows.** The default look hides names over

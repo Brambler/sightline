@@ -23,10 +23,11 @@ out of the game.
   [Your first shot](first-shot.md).
 - The app has a getting started tour. The Library offers it the first time;
   **Help > Getting started tour** starts it again.
+- Want to render in Blender, or let an AI assistant help? See [Add-ons](add-ons.md).
 - Looking for a key? See [Keyboard and mouse](controls.md), or click
   **? Controls** over the viewport.
 
-This guide is for Sightline **0.1.9**, the latest release. If something here
+This guide is for Sightline **0.2.0**, the latest release. If something here
 doesn't match your copy, update with **Help > Check for updates**.
 
 > **Sightline is vibe-coded.** Almost all of its code was written by an AI
