@@ -985,7 +985,7 @@ impl LoadingUi {
             Ok(()) => {
                 toasts.push(format!("Copied the map. Loading {}.", c.map), false);
                 self.reload_seen = Some((c.map, Instant::now()));
-                reload.write(ReloadMap);
+                reload.write(ReloadMap::Added);
             }
             Err(e) => {
                 toasts.push(e.clone(), true);

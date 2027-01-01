@@ -56,11 +56,13 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use bevy::asset::LoadState;
 use bevy::gltf::{Gltf, GltfMeshName};
+use bevy::mesh::VertexAttributeValues;
+use bevy::mesh::skinning::SkinnedMesh;
 use bevy::prelude::{
     AnimationClip, AnimationGraph, AnimationGraphHandle, AnimationNodeIndex, AnimationPlayer, App,
     AssetServer, Assets, ChildOf, Children, Commands, Component, DetectChanges, Entity, Handle,
-    IntoScheduleConfigs, Local, Mesh3d, MeshMaterial3d, Name, On, Plugin, Quat, Query, Res, ResMut,
-    Resource, StandardMaterial, Transform, Update, Visibility, With, Without, WorldAssetRoot, info,
+    Has, IntoScheduleConfigs, Local, Mesh, Mesh3d, Name, On, Plugin, Quat, Query, Res, ResMut,
+    Resource, Transform, Update, Vec3, Visibility, With, Without, WorldAssetRoot, info,
     resource_exists, resource_exists_and_changed, warn,
 };
 use bevy::world_serialization::WorldInstanceReady;
@@ -69,14 +71,15 @@ use sightline_core::quat::{QEulerAngles, Quaternion};
 use sightline_demo::{PlayerPose, Team};
 use sightline_hlae::launch::Installs;
 use sightline_source2::items::{self, Agents, KNIFE_CT, KNIFE_T, Side, Weapons};
-use sightline_source2::model::{MeshKind, Model};
+use sightline_source2::model::{Hitbox, MeshKind, Model};
 use sightline_source2::vpk::Vpk;
 
 use crate::demo::{AppConfig, DemoTimeline};
 use crate::locomotion::{self, Clip, Motion};
 use crate::map_import::{self, Shared};
+use crate::map_look::{Rod, Throws, rods_of};
 use crate::playback::Playback;
-use crate::scene::{Assets3d, PlayerBody, team_material, world_pos};
+use crate::scene::{Assets3d, HULL_HEIGHT, HULL_RADIUS, PlayerBody, team_material, world_pos};
 
 /// Names the clip list ([`locomotion::clip_list`], research §19) in the
 /// build folder's name: changing the list means a new one.
@@ -143,6 +146,8 @@ pub struct AgentModels {
     /// Weapon model stems whose mesh groups couldn't be read: every mesh
     /// of theirs is drawn.
     pub draw_all: BTreeSet<String>,
+    /// What each agent's model is made of, for its shadow.
+    pub hitboxes: BTreeMap<String, Vec<Hitbox>>,
 }
 
 impl AgentModels {
@@ -391,6 +396,18 @@ impl ExportJob {
                     warn!("player models: {model}: {e:#}; drawing all its meshes");
                     out.draw_all.insert(model_stem(model).to_string());
                 }
+            }
+        }
+
+        for (model, rel) in &wanted {
+            let Some(rel) = rel.as_ref().filter(|_| !weapon_models.contains(model)) else {
+                continue;
+            };
+            match read_model(&vpk, model) {
+                Ok(m) => {
+                    out.hitboxes.insert(asset_path(rel), m.hitboxes);
+                }
+                Err(e) => warn!("player models: {model}: {e:#}; a plain shadow"),
             }
         }
 
@@ -646,15 +663,19 @@ fn export_each<T>(
     Ok(())
 }
 
-/// The glb mesh names (`<stem>.<mesh>`) of a weapon model's embedded
-/// meshes that Source2Viewer exports and that are in the default mesh
-/// groups.
-fn weapon_meshes(vpk: &Vpk, model: &str) -> Result<Vec<String>> {
+fn read_model(vpk: &Vpk, model: &str) -> Result<Model> {
     let bytes = vpk
         .read(&format!("{model}_c"))
         .with_context(|| format!("reading {model}_c"))?
         .with_context(|| format!("{model}_c is not in pak01_dir.vpk"))?;
-    let parsed = Model::parse(&bytes).with_context(|| format!("reading {model}_c"))?;
+    Model::parse(&bytes).with_context(|| format!("reading {model}_c"))
+}
+
+/// The glb mesh names (`<stem>.<mesh>`) of a weapon model's embedded
+/// meshes that Source2Viewer exports and that are in the default mesh
+/// groups.
+fn weapon_meshes(vpk: &Vpk, model: &str) -> Result<Vec<String>> {
+    let parsed = read_model(vpk, model)?;
     let stem = model_stem(model);
     Ok(parsed
         .exported_meshes()
@@ -1023,7 +1044,6 @@ type MeshParts = (
     Option<&'static GltfMeshName>,
     Option<&'static crate::model_textures::ModelPrimitive>,
     &'static mut Visibility,
-    &'static mut MeshMaterial3d<StandardMaterial>,
 );
 
 /// A model's scene has spawned: hide all but the body and gloves, paint
@@ -1036,6 +1056,7 @@ fn rig_model(
     assets: Res<Assets3d>,
     textures: Res<crate::model_textures::ModelTextures>,
     view: Res<crate::scene::SceneView>,
+    player_models: Res<PlayerModels>,
     mut models: Query<&mut PlayerModel>,
     children: Query<&Children>,
     mut meshes: Query<MeshParts, With<Mesh3d>>,
@@ -1053,23 +1074,29 @@ fn rig_model(
     let paint = team_material(&assets, model.team);
     let mut players = Vec::new();
     let mut wpn = None;
+    let mut bones = HashMap::new();
     for e in children.iter_descendants(root) {
+        if let Ok(name) = names.get(e) {
+            // The agent's own skeleton comes before those of what it can hold.
+            bones.entry(name.to_ascii_lowercase()).or_insert(e);
+        }
         if wpn.is_none() && names.get(e).is_ok_and(|n| n.as_str() == WPN_BONE) {
             wpn = Some(e);
         }
-        if let Ok((name, prim, mut vis, mut mat)) = meshes.get_mut(e) {
+        if let Ok((name, prim, mut vis)) = meshes.get_mut(e) {
             if let Some(name) = name.filter(|n| keep_mesh(&n.0)) {
-                mat.0 = crate::model_textures::chosen(
+                crate::model_textures::chosen(
                     view.textures,
                     &textures,
                     &name.0,
                     prim.map(|p| p.primitive),
                     &paint,
                 )
-                .clone();
-                commands
-                    .entity(e)
-                    .try_insert(crate::model_textures::TeamPaint(paint.clone()));
+                .put_on(&mut commands, e);
+                commands.entity(e).try_insert((
+                    crate::model_textures::TeamPaint(paint.clone()),
+                    crate::model_textures::LitWith(root),
+                ));
             } else {
                 *vis = Visibility::Hidden;
             }
@@ -1087,11 +1114,41 @@ fn rig_model(
             model.path
         );
     }
+    let hitboxes = match &player_models.state {
+        ModelsState::Ready(agents) => agents.hitboxes.get(&model.path),
+        _ => None,
+    };
+    let thrown = body_rods(hitboxes.map_or(&[], Vec::as_slice), root, &bones);
+    commands.entity(root).try_insert(thrown);
     model.rig = Rig::Ready {
         clips,
         players,
         wpn,
     };
+}
+
+/// What of a player throws a shadow: the hitboxes on the model's bones, or
+/// the hull where the model has none. `bones` are by their names in small
+/// letters, as a hitbox writes `arm_upper_l` for the bone `arm_upper_L`.
+/// Source2Viewer writes a bone's space as it is in the game, in metres.
+fn body_rods(hitboxes: &[Hitbox], root: Entity, bones: &HashMap<String, Entity>) -> Throws {
+    let len = |units: f64| coords::source_len_to_world(units) as f32;
+    let rods: Vec<_> = hitboxes
+        .iter()
+        .filter_map(|h| {
+            let rod = Rod {
+                ends: h.ends.map(|e| Vec3::from_array(e.map(|c| len(c.into())))),
+                radius: len(h.radius.into()),
+            };
+            Some((*bones.get(&h.bone.to_ascii_lowercase())?, rod))
+        })
+        .collect();
+    if !rods.is_empty() {
+        return Throws(rods);
+    }
+    let radius = len(HULL_RADIUS);
+    let ends = [radius, len(HULL_HEIGHT) - radius].map(|y| Vec3::Y * y);
+    Throws(vec![(root, Rod { ends, radius })])
 }
 
 /// The player model's bone the weapon is held by, and the weapon model's
@@ -1105,6 +1162,8 @@ const WEAPON_NODE: &str = "weapon";
 struct WeaponModel {
     path: String,
     team: Team,
+    /// The player model holding it.
+    held_by: Entity,
     gltf: Handle<Gltf>,
     /// The scene has been asked for.
     spawning: bool,
@@ -1122,7 +1181,7 @@ fn sync_weapons(
     asset_server: Res<AssetServer>,
     gltfs: Res<Assets<Gltf>>,
     mut poses: Local<Vec<PlayerPose>>,
-    mut players: Query<&mut PlayerModel>,
+    mut players: Query<(Entity, &mut PlayerModel)>,
     mut weapons: Query<(Entity, &mut WeaponModel)>,
 ) {
     let ModelsState::Ready(agents) = &models.state else {
@@ -1136,7 +1195,7 @@ fn sync_weapons(
     // finished loading).
     let mut dropped = Vec::new();
     demo.0.players_at(playback.tick, &mut poses);
-    for mut model in &mut players {
+    for (held_by, mut model) in &mut players {
         let Rig::Ready {
             wpn: Some(bone), ..
         } = model.rig
@@ -1169,6 +1228,7 @@ fn sync_weapons(
                 WeaponModel {
                     path: path.to_string(),
                     team: model.team,
+                    held_by,
                     gltf,
                     spawning: false,
                 },
@@ -1214,12 +1274,13 @@ fn sync_weapons(
     models.pending += pending;
 }
 
-/// What `rig_weapon` changes on each mesh of a spawned weapon.
+/// What `rig_weapon` reads and changes on each mesh of a spawned weapon.
 type WeaponParts = (
+    &'static Mesh3d,
+    Has<SkinnedMesh>,
     Option<&'static GltfMeshName>,
     Option<&'static crate::model_textures::ModelPrimitive>,
     &'static mut Visibility,
-    &'static mut MeshMaterial3d<StandardMaterial>,
 );
 
 /// A weapon's scene has spawned: hide the meshes outside its default mesh
@@ -1237,6 +1298,7 @@ fn rig_weapon(
     children: Query<&Children>,
     mut meshes: Query<WeaponParts, (With<Mesh3d>, Without<WeaponModel>)>,
     nodes: Query<(&Transform, &ChildOf, Option<&Name>), Without<WeaponModel>>,
+    shapes: Res<Assets<Mesh>>,
 ) {
     let root = ready.entity;
     let Ok((weapon, mut root_transform, mut root_vis)) = weapons.get_mut(root) else {
@@ -1246,6 +1308,18 @@ fn rig_weapon(
         return;
     };
     let paint = team_material(&assets, weapon.team);
+    // A node relative to the root: its transform and its parents', up to (not
+    // including) the root.
+    let relative = |mut at: Entity| {
+        let mut relative = Transform::IDENTITY;
+        while at != root {
+            let (t, parent, _) = nodes.get(at).ok()?;
+            relative = t.mul_transform(relative);
+            at = parent.parent();
+        }
+        Some(relative.to_matrix())
+    };
+    let mut corners = Vec::new();
     let mut node = None;
     for e in children.iter_descendants(root) {
         if node.is_none()
@@ -1255,22 +1329,31 @@ fn rig_weapon(
         {
             node = Some(e);
         }
-        let Ok((name, prim, mut vis, mut mat)) = meshes.get_mut(e) else {
+        let Ok((shape, skinned, name, prim, mut vis)) = meshes.get_mut(e) else {
             continue;
         };
         match name.filter(|n| agents.draws(&n.0)) {
             Some(name) => {
-                mat.0 = crate::model_textures::chosen(
+                // A mesh with bones is in the root's space, wherever its node is.
+                let at = if skinned { None } else { relative(e) }.unwrap_or_default();
+                if let Some(VertexAttributeValues::Float32x3(all)) = shapes
+                    .get(&shape.0)
+                    .and_then(|m| m.attribute(Mesh::ATTRIBUTE_POSITION))
+                {
+                    corners.extend(all.iter().map(|p| at.transform_point3((*p).into())));
+                }
+                crate::model_textures::chosen(
                     view.textures,
                     &textures,
                     &name.0,
                     prim.map(|p| p.primitive),
                     &paint,
                 )
-                .clone();
-                commands
-                    .entity(e)
-                    .try_insert(crate::model_textures::TeamPaint(paint.clone()));
+                .put_on(&mut commands, e);
+                commands.entity(e).try_insert((
+                    crate::model_textures::TeamPaint(paint.clone()),
+                    crate::model_textures::LitWith(weapon.held_by),
+                ));
             }
             None => *vis = Visibility::Hidden,
         }
@@ -1282,19 +1365,13 @@ fn rig_weapon(
         );
         return;
     };
-    // The `weapon` node relative to the root: its transform and its
-    // parents', up to (not including) the root.
-    let mut relative = Transform::IDENTITY;
-    let mut at = node;
-    while at != root {
-        let Ok((t, parent, _)) = nodes.get(at) else {
-            warn!("player models: {} has an odd node tree", weapon.path);
-            return;
-        };
-        relative = t.mul_transform(relative);
-        at = parent.parent();
-    }
-    *root_transform = Transform::from_matrix(relative.to_matrix().inverse());
+    let Some(relative) = relative(node) else {
+        warn!("player models: {} has an odd node tree", weapon.path);
+        return;
+    };
+    let rods = rods_of(&corners).into_iter().map(|r| (root, r));
+    commands.entity(root).try_insert(Throws(rods.collect()));
+    *root_transform = Transform::from_matrix(relative.inverse());
     *root_vis = Visibility::Inherited;
 }
 
@@ -1583,6 +1660,29 @@ struct CapsuleLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_players_shadow_is_their_hitboxes_or_their_hull() {
+        let mut world = bevy::prelude::World::new();
+        let [root, leg] = [(); 2].map(|_| world.spawn_empty().id());
+        let on = |bone: &str| Hitbox {
+            bone: bone.into(),
+            ends: [[0.0; 3], [100.0, 0.0, 0.0]],
+            radius: 10.0,
+        };
+        let bones = HashMap::from([("leg_l".to_string(), leg)]);
+        let Throws(rods) = body_rods(&[on("leg_L"), on("tail")], root, &bones);
+        assert_eq!(rods.len(), 1);
+        let (space, rod) = rods[0];
+        assert_eq!(space, leg);
+        assert!((rod.ends[1].x - 2.54).abs() < 1e-5 && (rod.radius - 0.254).abs() < 1e-5);
+        // Feet on the floor, as tall as a player.
+        let Throws(hull) = body_rods(&[on("tail")], root, &bones);
+        let (space, rod) = hull[0];
+        assert_eq!((hull.len(), space), (1, root));
+        assert!((rod.ends[0].y - rod.radius).abs() < 1e-5);
+        assert!((rod.ends[1].y + rod.radius - 72.0 * 0.0254).abs() < 1e-4);
+    }
     use crate::test_dir::TestDir;
 
     #[test]

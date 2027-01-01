@@ -902,7 +902,7 @@ pub struct AddonPage {
 }
 
 impl AddonPage {
-    fn new(engine: Engine) -> Self {
+    pub(crate) fn new(engine: Engine) -> Self {
         Self {
             engine: Arc::new(engine),
             shared: Arc::default(),

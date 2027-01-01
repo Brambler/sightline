@@ -6,6 +6,8 @@
 //! - [`zstd`]: the zstd decoder that world nodes' KV3 uses.
 //! - [`vpk`]: VPK packages (the directory tree, reading a file).
 //! - [`resource`]: compiled resources' header and block table.
+//! - [`environment`]: how a map is lit and shown: sun, light probes, sky, fog,
+//!   exposure, tone curve and colour lookup table.
 //! - [`items`]: CS2's item list (KeyValues 1 text) and its agents (Phase 8).
 //! - [`kv3`]: binary KeyValues3, the format of materials, models, meshes and
 //!   world nodes.
@@ -13,13 +15,15 @@
 //! - [`model`]: a model's meshes, LODs, skins and draw-call materials.
 //! - [`mesh_names`]: a map glb's mesh names back to their materials.
 //! - [`texture`]: a texture's header and one mip level's (BC) bytes.
-//! - [`world`]: a map's world nodes and which draw call each aggregate
-//!   fragment draws.
+//! - [`world`]: a map's world nodes: which draw call each aggregate fragment
+//!   draws, and every placed object's tint and light probe volume.
 
 use std::fmt;
 
+pub mod environment;
 pub mod items;
 pub mod kv3;
+pub mod look;
 pub mod lz4;
 pub mod material;
 pub mod mesh_names;

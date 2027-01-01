@@ -286,7 +286,9 @@ pub fn column(ui: &mut egui::Ui, r: &mut Renderers, shot: &Shot<'_>) -> Option<D
     egui::Panel::bottom("renderer-footer")
         .resizable(false)
         .show(ui, |ui| out = footer(ui, r, shot));
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    // Never over the footer in a small window (egui's least height is 64).
+    let rest = egui::ScrollArea::vertical().min_scrolled_height(0.);
+    rest.show(ui, |ui| {
         result(ui, r);
         let Some(l) = r.looks() else {
             return;

@@ -108,11 +108,17 @@ impl Vpk {
 
     /// Reads `name` whole. `Ok(None)` if the package doesn't have it.
     pub fn read(&self, name: &str) -> Result<Option<Vec<u8>>, Error> {
+        self.read_start(name, usize::MAX)
+    }
+
+    /// Reads at least the first `most` bytes of `name`, all if it has fewer.
+    pub fn read_start(&self, name: &str, most: usize) -> Result<Option<Vec<u8>>, Error> {
         let Some(entry) = self.entries.get(&normalise(name)) else {
             return Ok(None);
         };
         let start = entry.preload_start as usize;
-        let mut out = Vec::with_capacity(usize::from(entry.preload_len) + entry.length as usize);
+        let length = (entry.length as usize).min(most);
+        let mut out = Vec::with_capacity(usize::from(entry.preload_len) + length);
         out.extend_from_slice(&self.tree[start..start + usize::from(entry.preload_len)]);
         if entry.length > 0 {
             let (mut file, offset) = if entry.archive == IN_DIR_FILE {
@@ -128,7 +134,7 @@ impl Vpk {
             };
             file.seek(SeekFrom::Start(offset))?;
             let have = out.len();
-            out.resize(have + entry.length as usize, 0);
+            out.resize(have + length, 0);
             file.read_exact(&mut out[have..])?;
         }
         Ok(Some(out))
@@ -345,5 +351,21 @@ mod tests {
         let path = write_temp(&bytes, "de_test.vpk");
         let vpk = Vpk::open(&path).unwrap();
         assert!(vpk.archive_path(0).is_err());
+    }
+
+    #[test]
+    fn the_start_of_a_file_is_enough_for_its_header() {
+        let bytes = build(&[("vtex_c", "a", "b", b"pre", b"body and more")]);
+        let path = write_temp(&bytes, "start_of_a_file.vpk");
+        let vpk = Vpk::open(&path).unwrap();
+        assert_eq!(
+            vpk.read_start("a/b.vtex_c", 4).unwrap().unwrap(),
+            b"prebody"
+        );
+        // What lies in the list of files always comes along; never past the end.
+        assert_eq!(vpk.read_start("a/b.vtex_c", 1).unwrap().unwrap(), b"preb");
+        let all = vpk.read_start("a/b.vtex_c", 1000).unwrap().unwrap();
+        assert_eq!(all, b"prebody and more");
+        assert!(vpk.read_start("a/c.vtex_c", 7).unwrap().is_none());
     }
 }

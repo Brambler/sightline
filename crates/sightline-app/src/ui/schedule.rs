@@ -417,14 +417,16 @@ pub(super) fn neighbours(doc: &Document, sel: &Selection) -> Option<(Option<Item
     })
 }
 
-/// Width of a row's number column, which is also its drag grip.
-const GRIP_W: f32 = 30.0;
 const ROW_H: f32 = 52.0;
 const FOLDER_H: f32 = 30.0;
 /// How far items in a folder are indented.
 const INDENT: f32 = 12.0;
 
-/// What a grip is dragging.
+/// How close to the list's top or bottom edge a drag scrolls it, and how far
+/// beside the list a drop still counts.
+const DRAG_EDGE: f32 = 24.0;
+
+/// The row being dragged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Dragged {
     Item(Item),
@@ -441,10 +443,11 @@ struct Drop {
     into: Option<Rect>,
 }
 
-/// The drop for a grip dragged to height `y` over the drawn rows. An item
-/// dropped on the middle of a folder row goes in at the end; otherwise it
-/// goes before the first row whose middle is below `y` (inside a folder if
-/// that row is). A folder only moves among the top-level rows.
+/// The drop for a row dragged to height `y` over the drawn rows. An item
+/// dropped on the middle of a folder row goes in at the end, and so does one
+/// on the lower half of the folder's last item; otherwise it goes before the
+/// first row whose middle is below `y` (inside a folder if that row is). A
+/// folder only moves among the top-level rows.
 fn drop_at(doc: &Document, drawn: &[(Rect, Row)], y: f32, what: Dragged) -> Option<Drop> {
     let (first, last) = (drawn.first()?.0, drawn.last()?.0);
     if let Dragged::Item(_) = what
@@ -468,6 +471,26 @@ fn drop_at(doc: &Document, drawn: &[(Rect, Row)], y: f32, what: Dragged) -> Opti
         .iter()
         .position(|(r, _)| y < r.center().y)
         .unwrap_or(drawn.len());
+    if let Dragged::Item(_) = what
+        && let Some(&(
+            rect,
+            Row::Item {
+                folder: Some(f), ..
+            },
+        )) = before.checked_sub(1).and_then(|i| drawn.get(i))
+        && y <= rect.bottom()
+        && !matches!(drawn.get(before), Some((_, Row::Item { folder: Some(x), .. })) if *x == f)
+    {
+        return Some(Drop {
+            slot: Slot {
+                folder: Some(f),
+                index: doc.folder(f).map_or(0, |f| f.items.len()),
+            },
+            y: rect.bottom() + 1.0,
+            indent: true,
+            into: None,
+        });
+    }
     let end = Drop {
         slot: Slot {
             folder: None,
@@ -539,6 +562,24 @@ fn top_index(doc: &Document, folder: u32) -> usize {
         .unwrap_or(doc.list.len())
 }
 
+/// The dragged row's name, beside the pointer.
+fn drag_label(ui: &egui::Ui, pos: egui::Pos2, name: &str) {
+    let layer = egui::LayerId::new(egui::Order::Tooltip, ui.id().with("drag-label"));
+    let paint = ui.ctx().layer_painter(layer);
+    let mut job = runs(ui, &[(name, ui.visuals().text_color())]);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(200.0);
+    let text = paint.layout_job(job);
+    let rect = Rect::from_min_size(pos + vec2(14.0, 10.0), text.size() + vec2(16.0, 10.0));
+    paint.rect(
+        rect,
+        5.0,
+        theme::egui_rgb(theme::S3),
+        Stroke::new(1.0, theme::egui_rgb(theme::ACCENT)),
+        egui::StrokeKind::Inside,
+    );
+    paint.galley(rect.min + vec2(8.0, 5.0), text, Color32::PLACEHOLDER);
+}
+
 /// The six-dot grip, painted where a row's number was.
 fn grip_dots(paint: &egui::Painter, c: egui::Pos2, colour: Color32) {
     for dx in [-3.0, 3.0] {
@@ -549,7 +590,7 @@ fn grip_dots(paint: &egui::Painter, c: egui::Pos2, colour: Color32) {
 }
 
 /// A folder's header row: chevron, name (or the rename field), item count.
-/// Click to collapse or expand; right-click to rename or delete.
+/// Click to collapse or expand, drag to move; right-click to rename or delete.
 #[allow(clippy::too_many_arguments)]
 fn folder_row(
     ui: &mut egui::Ui,
@@ -568,21 +609,16 @@ fn folder_row(
         .map_or_else(String::new, |f| f.name.clone());
     let (rect, response) = ui
         .push_id(("folder", id), |ui| {
-            ui.allocate_exact_size(vec2(ui.available_width(), FOLDER_H), Sense::click())
+            ui.allocate_exact_size(
+                vec2(ui.available_width(), FOLDER_H),
+                Sense::click_and_drag(),
+            )
         })
         .inner;
     drawn.push((rect, Row::Folder { id, len }));
-    let grip = ui
-        .interact(
-            Rect::from_min_size(rect.min, vec2(GRIP_W, rect.height())),
-            ui.id().with(("folder-grip", id)),
-            Sense::drag(),
-        )
-        .on_hover_cursor(egui::CursorIcon::Grab)
-        .on_hover_text("Drag to move the folder");
     let muted = theme::egui_rgb(theme::MUTED);
     let paint = ui.painter();
-    let hovered = response.hovered() || grip.hovered();
+    let hovered = response.hovered();
     paint.rect_filled(
         rect,
         5.0,
@@ -600,7 +636,7 @@ fn folder_row(
             egui::StrokeKind::Inside,
         );
     }
-    if grip.hovered() || grip.dragged() {
+    if dragging == Some(Dragged::Folder(id)) {
         grip_dots(paint, rect.min + vec2(18.0, rect.height() * 0.5), muted);
     } else {
         crate::timeline::expander(
@@ -658,10 +694,10 @@ fn folder_row(
             );
         }
     }
-    if grip.drag_started() {
+    if response.drag_started_by(egui::PointerButton::Primary) {
         *act = Some(FolderAct::DragStart(id));
     }
-    if grip.drag_stopped() {
+    if response.drag_stopped_by(egui::PointerButton::Primary) {
         *act = Some(FolderAct::Dropped);
     }
     if response.clicked() {
@@ -761,7 +797,7 @@ pub(super) fn show(
         ui.add_space(8.0);
         ui.strong("No shots yet");
         ui.weak(format!(
-            "Choose a player from Add shot, or press {} to start a camera path.",
+            "Choose a player from + Shot above, or press {} to start a camera path.",
             bindings.chords_label(Action::AddKeyframe)
         ));
         ui.data_mut(|d| match renaming {
@@ -851,7 +887,7 @@ pub(super) fn show(
         let active = item == selected;
         let (full, response) = ui
             .push_id(item, |ui| {
-                ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click())
+                ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click_and_drag())
             })
             .inner;
         let rect = if folder.is_some() {
@@ -860,23 +896,11 @@ pub(super) fn show(
             full
         };
         drawn.push((rect, *row));
-        let grip_rect = Rect::from_min_size(rect.min, vec2(GRIP_W, rect.height()));
-        let grip = ui
-            .interact(grip_rect, ui.id().with(("grip", item)), Sense::drag())
-            .on_hover_cursor(egui::CursorIcon::Grab)
-            .on_hover_text(format!(
-                "Drag to reorder, or onto a folder · {} / {}",
-                bindings.chords_label(Action::MoveItemUp),
-                bindings.chords_label(Action::MoveItemDown)
-            ));
-        if grip.drag_started() {
+        if response.drag_started_by(egui::PointerButton::Primary) {
             dragging = Some(Dragged::Item(item));
             ui.data_mut(|d| d.insert_temp(drag_id, Dragged::Item(item)));
         }
-        if grip.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        }
-        if grip.drag_stopped() {
+        if response.drag_stopped_by(egui::PointerButton::Primary) {
             dropped = true;
         }
         if active && changed {
@@ -927,7 +951,7 @@ pub(super) fn show(
         let paint = ui.painter();
         let fill = if active {
             theme::tint(theme::ACCENT, 36)
-        } else if response.hovered() || grip.hovered() {
+        } else if response.hovered() {
             theme::egui_rgb(theme::S3)
         } else {
             theme::egui_rgb(theme::S2)
@@ -948,14 +972,15 @@ pub(super) fn show(
                 accent,
             );
         }
-        if grip.hovered() || grip.dragged() {
+        let showing = cs2.showing == Some(id);
+        if (response.hovered() && !showing) || dragging == Some(Dragged::Item(item)) {
             grip_dots(
                 paint,
                 rect.min + vec2(18.0, 22.0),
                 if active { accent } else { muted },
             );
         } else {
-            if cs2.showing == Some(id) {
+            if showing {
                 playing_mark(paint, rect.min + vec2(18.0, 16.0));
             } else {
                 paint.text(
@@ -1063,9 +1088,42 @@ pub(super) fn show(
             }
         });
     }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        // Escape puts the row back.
+        dragging = None;
+        ui.data_mut(|d| d.remove::<Dragged>(drag_id));
+    }
+    let list = ui.clip_rect();
     if let Some(what) = dragging
         && let Some(pos) = ui.ctx().pointer_latest_pos()
-        && let Some(drop) = drop_at(&ed.doc, &drawn, pos.y, what)
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let name = match what {
+            Dragged::Item(Item::Path(i)) => ed.doc.paths.get(i).map(|p| &p.name),
+            Dragged::Item(Item::Shot(i)) => ed.doc.shots.get(i).map(|s| &s.name),
+            Dragged::Folder(id) => ed.doc.folder(id).map(|f| &f.name),
+        };
+        if let Some(name) = name {
+            drag_label(ui, pos, name);
+        }
+        // Held at an edge, the list scrolls on.
+        let past = (list.top() + DRAG_EDGE - pos.y).max(0.0)
+            - (pos.y - list.bottom() + DRAG_EDGE).max(0.0);
+        if past != 0.0 && !dropped {
+            let step = (past * 0.4).clamp(-12.0, 12.0);
+            ui.scroll_with_delta_animation(vec2(0.0, step), egui::style::ScrollAnimation::none());
+        }
+    }
+    // Let go over the picture or another panel, the row stays where it was.
+    if let Some(what) = dragging
+        && let Some(pos) = ui.ctx().pointer_latest_pos()
+        && list.x_range().expand(DRAG_EDGE).contains(pos.x)
+        && let Some(drop) = drop_at(
+            &ed.doc,
+            &drawn,
+            pos.y.clamp(list.top(), list.bottom()),
+            what,
+        )
     {
         let x = drawn[0].0.x_range();
         let paint = ui.painter();
@@ -1439,14 +1497,13 @@ mod tests {
         }
 
         fn row(&self, name: &str) -> Rect {
-            let found = self.texts.iter().find(|(t, _)| t == name);
+            let found = self.texts.iter().find(|(t, _)| t.trim() == name);
             found.unwrap_or_else(|| panic!("no row {name:?}")).1
         }
     }
 
-    /// Two paths and a shot in a list this wide.
-    fn drawn(width: f32, cs2: &Cs2View) -> Drawn {
-        use bevy::ecs::system::RunSystemOnce;
+    /// Two paths and a shot in a world with the editor resources.
+    fn editor_world() -> World {
         let mut doc = Document::default();
         for name in ["Smoke flank", "Long"] {
             let mut path = CameraPath::new(name);
@@ -1473,6 +1530,12 @@ mod tests {
         world.init_resource::<Sequence>();
         world.init_resource::<crate::editor::Clipboard>();
         world.init_resource::<crate::impact::Impacts>();
+        world
+    }
+
+    fn drawn(width: f32, cs2: &Cs2View) -> Drawn {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = editor_world();
         let cs2 = cs2.clone();
         let list = move |mut ed: Editor| {
             let ctx = egui::Context::default();
@@ -1494,6 +1557,149 @@ mod tests {
             drawn
         };
         world.run_system_once(list).unwrap()
+    }
+
+    #[test]
+    fn shot_tools_and_transport_fit_short_windows_with_a_tall_saved_timeline() {
+        use bevy::ecs::system::RunSystemOnce;
+        use sightline_demo::{DemoInfo, Player, PlayerSample, Team};
+        let mut world = editor_world();
+        world.init_resource::<Messages<Invoke>>();
+        world.init_resource::<Messages<AppCommand>>();
+        let draw = |mut ed: Editor,
+                    mut invoke: MessageWriter<Invoke>,
+                    mut commands: MessageWriter<AppCommand>| {
+            let player = Player {
+                name: "A".into(),
+                steamid: Some(1),
+                crosshair: None,
+            };
+            let sample = PlayerSample {
+                player: 0,
+                team: Team::T,
+                alive: true,
+                pos: [0.; 3],
+                pitch: 0.,
+                yaw: 0.,
+                body_yaw: 0.,
+                agent: sightline_demo::NO_AGENT,
+                weapon: sightline_demo::weapon::NO_WEAPON,
+                crouched: false,
+                airborne: false,
+                eye_height: sightline_demo::STANDING_EYE,
+            };
+            let tl = Timeline::new(
+                DemoInfo::default(),
+                vec![player],
+                (0..=300).map(|t| (t, sample)).collect(),
+                vec![],
+                vec![],
+                vec![],
+            );
+            let cfg = AppConfig(Default::default());
+            ed.sel.select_shot(0);
+            let mut playback = Playback {
+                tick: Tick::from_int(150),
+                ..Default::default()
+            };
+            for (width, height, trial) in [
+                (1280., 720., false),
+                (1280., 540., true),
+                (1024., 560., false),
+            ] {
+                let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(width, height));
+                let ctx = egui::Context::default();
+                theme::apply(&ctx);
+                let mut view = crate::timeline::TimelineView::default();
+                ed.project.trial = trial.then(|| {
+                    editor::CameraTrial::new(0, &ed.doc.shots[0], Some(FollowCamera::default()))
+                });
+                let mut drawn = Drawn::default();
+                let mut viewport = Rect::NOTHING;
+                for _ in 0..3 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        // Reserve the menu and file toolbar above the real shot controls.
+                        ui.add_space(70.);
+                        egui::Panel::top("tools").show(ui, |ui| {
+                            shot_tools::tools(
+                                ui,
+                                &mut ed,
+                                Some(&tl),
+                                &mut playback,
+                                &mut false,
+                                &mut LeftTab::Shots,
+                            );
+                        });
+                        egui::Panel::bottom("status").show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                status_chips(
+                                    ui,
+                                    Some(&tl),
+                                    (&DemoStatus::default(), &PlayerModels::default()),
+                                    (
+                                        &MapStatus::default(),
+                                        &mut SceneView::default(),
+                                        &MapTextures::default(),
+                                    ),
+                                    &cfg,
+                                    &mut MapImport::default(),
+                                    &DemoScan::default(),
+                                    &mut Windows::default(),
+                                );
+                            });
+                        });
+                        egui::Panel::bottom("destination").show(ui, |ui| {
+                            shot_tools::destination(ui, &cfg, &ed.doc, &mut commands)
+                        });
+                        let h = timeline_height(Some(650.), height, ui.available_height(), false)
+                            .unwrap();
+                        egui::Panel::bottom("timeline")
+                            .exact_size(h)
+                            .show(ui, |ui| {
+                                crate::timeline::timeline_panel(
+                                    ui,
+                                    Some(&tl),
+                                    &mut playback,
+                                    &Bindings::default(),
+                                    &mut invoke,
+                                    &mut ed,
+                                    &FlyCam::default(),
+                                    &mut view,
+                                    true,
+                                );
+                            });
+                        viewport = ui.available_rect_before_wrap();
+                    });
+                    out.textures_delta.clear();
+                    drawn = Drawn::default();
+                    out.shapes.iter().for_each(|s| drawn.add(&s.shape));
+                }
+                let tools = drawn.row(if trial {
+                    "Save as another shot"
+                } else {
+                    "Set Out"
+                });
+                let key = drawn.row("Add key");
+                let fit = drawn.row("Fit");
+                let destination = drawn.row("Shared output");
+                assert!(viewport.height() >= 175., "{screen:?} {viewport:?}");
+                assert!(
+                    tools.bottom() < key.top()
+                        && key.bottom() < fit.top()
+                        && fit.bottom() < destination.top()
+                );
+                let map = drawn.row("Map");
+                assert!(destination.bottom() < map.top());
+                for r in [tools, key, fit, destination, map, drawn.row("HLAE")] {
+                    assert!(screen.contains_rect(r), "{r:?} outside {screen:?}");
+                }
+            }
+        };
+        world.run_system_once(draw).unwrap();
     }
 
     #[test]
@@ -1528,5 +1734,116 @@ mod tests {
         cs2.marks.insert(Id::Path(1), Mark::Changed);
         let seen = drawn(300.0, &cs2);
         assert_eq!((seen.dots.len(), seen.triangles.len()), (3, 1));
+    }
+
+    /// Rows are dragged by any part of them, with the real pointer events.
+    #[test]
+    fn a_row_dragged_by_its_name_goes_into_and_out_of_a_folder() {
+        use bevy::ecs::system::RunSystemOnce;
+        let mut world = editor_world();
+        let run = |mut ed: Editor| {
+            let folder = ed.doc.new_folder(None);
+            ed.doc.rename_folder(folder, "Round 3");
+            let ctx = egui::Context::default();
+            let pass = |ed: &mut Editor, events: Vec<egui::Event>| {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(900.0, 500.0))),
+                    events,
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(input, |ui| {
+                    egui::Panel::left("list").exact_size(300.0).show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let (mut playback, keys) =
+                                    (Playback::default(), Bindings::default());
+                                show(ui, None, &mut playback, &keys, &Cs2View::default(), ed);
+                            });
+                    });
+                });
+                out.textures_delta.clear();
+                let mut drawn = Drawn::default();
+                out.shapes.iter().for_each(|s| drawn.add(&s.shape));
+                drawn
+            };
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let drag = |ed: &mut Editor, from: egui::Pos2, to: egui::Pos2, esc: bool| {
+                pass(ed, vec![egui::Event::PointerMoved(from)]);
+                pass(ed, vec![button(from, true)]);
+                for k in 1..=4 {
+                    let at = from + (to - from) * (k as f32 / 4.0);
+                    pass(ed, vec![egui::Event::PointerMoved(at)]);
+                }
+                if esc {
+                    let key = egui::Key::Escape;
+                    pass(
+                        ed,
+                        vec![egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }],
+                    );
+                }
+                pass(ed, vec![button(to, false)]);
+                pass(ed, vec![]);
+            };
+            let at = |ed: &mut Editor, name: &str| {
+                pass(ed, vec![]);
+                pass(ed, vec![]).row(name).center()
+            };
+            let path = ed.doc.id_of(Path(0)).unwrap();
+            let shot = ed.doc.id_of(Shot(0)).unwrap();
+            let items = |ed: &Editor| ed.doc.folder(folder).unwrap().items.clone();
+
+            // A click still only selects.
+            let entry = at(&mut ed, "Entry");
+            let before = ed.doc.list.clone();
+            drag(&mut ed, entry, entry, false);
+            assert_eq!(ed.sel.shot, Some(0));
+            assert_eq!(ed.doc.list, before);
+
+            // Let go over the picture, or after Escape: nothing moves.
+            let onto = at(&mut ed, "Round 3");
+            drag(&mut ed, entry, egui::pos2(700.0, onto.y), false);
+            drag(&mut ed, entry, onto, true);
+            assert_eq!(ed.doc.list, before);
+
+            // A shot and a path, by their names, onto the folder's name.
+            drag(&mut ed, entry, onto, false);
+            assert_eq!(items(&ed), [shot]);
+            let (from, onto) = (at(&mut ed, "Smoke flank"), at(&mut ed, "Round 3"));
+            drag(&mut ed, from, onto, false);
+            assert_eq!(items(&ed), [shot, path]);
+            // The drag neither selected the path nor folded the folder.
+            assert_eq!(ed.sel.shot, Some(0));
+            assert!(ed.project.collapsed.is_empty());
+
+            // The lower half of the folder's last row is still the folder.
+            let (from, last) = (at(&mut ed, "Entry"), at(&mut ed, "Smoke flank"));
+            drag(&mut ed, from, last + vec2(0.0, 25.0), false);
+            assert_eq!(items(&ed), [path, shot]);
+
+            // Below the whole list: out of the folder, at the end.
+            let from = at(&mut ed, "Entry");
+            drag(&mut ed, from, egui::pos2(from.x, 440.0), false);
+            assert_eq!(items(&ed), [path]);
+            assert_eq!(ed.doc.slot_of(shot).unwrap().folder, None);
+            assert_eq!(ed.doc.ordered().last(), Some(&Shot(0)));
+
+            // A folder moves by its name too.
+            let (from, top) = (at(&mut ed, "Round 3"), at(&mut ed, "Long"));
+            drag(&mut ed, from, top - vec2(0.0, 12.0), false);
+            assert!(matches!(&ed.doc.list[0], ListRow::Folder(f) if f.id == folder));
+        };
+        world.run_system_once(run).unwrap();
     }
 }

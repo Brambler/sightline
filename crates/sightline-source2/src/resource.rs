@@ -104,7 +104,7 @@ impl<'a> Resource<'a> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A resource with the given blocks laid out after the table.

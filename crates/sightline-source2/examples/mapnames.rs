@@ -32,10 +32,10 @@ fn main() {
     for (name, prims) in &lines {
         prims_all += prims;
         match r.resolve(name, *prims) {
-            Resolved::Materials(m) => {
+            Resolved::Draws(m) => {
                 ok += 1;
                 prims_ok += prims;
-                materials.extend(m);
+                materials.extend(m.into_iter().map(|c| c.material));
             }
             Resolved::Ambiguous(c) => {
                 amb += 1;

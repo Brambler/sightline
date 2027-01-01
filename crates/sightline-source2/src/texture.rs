@@ -13,6 +13,9 @@
 //! - Each extra-data entry is `type u32, offset u32, size u32`. Type 4
 //!   (`COMPRESSED_MIP_SIZE`) is `method u32` (0 none, 1 LZ4, 2 zstd),
 //!   `offset u32`, `count u32`, then an `i32` stored size per mip.
+//! - Extra type 5 (`CUBEMAP_RADIANCE_SH`) is `offset u32`, `count u32`, then
+//!   `f32`s: for each cube of an array the light it holds as spherical
+//!   harmonics, nine numbers for red, nine for green, nine for blue.
 //! - Pixel data starts right after the `DATA` block. Mips are stored
 //!   smallest first; each takes `min(uncompressed, stored)` bytes. A mip whose
 //!   stored size is at least its uncompressed size is raw; otherwise it is
@@ -31,12 +34,14 @@ use crate::{Error, lz4};
 const CUBE_TEXTURE: u16 = 1 << 4;
 const VOLUME_TEXTURE: u16 = 1 << 5;
 const COMPRESSED_MIP_SIZE: u32 = 4;
+const CUBEMAP_RADIANCE_SH: u32 = 5;
 
 /// VRF's `VTexFormat` numbers for the formats Sightline names.
 pub mod format {
     pub const DXT1: u8 = 1;
     pub const DXT5: u8 = 2;
     pub const RGBA8888: u8 = 4;
+    pub const RGBA16161616F: u8 = 10;
     pub const BC6H: u8 = 19;
     pub const BC7: u8 = 20;
     pub const ATI2N: u8 = 21;
@@ -69,6 +74,12 @@ pub struct Texture<'a> {
     /// The texture compiler stored colour as YCoCg (VRF
     /// `RetrieveCodecFromResourceEditInfo`), so its bytes aren't RGB.
     pub ycocg: bool,
+    /// The header's reflectivity: the texture's average colour, linear.
+    pub average: [f32; 3],
+    /// Its fourth number: the average alpha.
+    pub average_alpha: f32,
+    /// The light each cube of an array holds, 27 numbers a cube.
+    pub radiance: Vec<f32>,
 }
 
 impl<'a> Texture<'a> {
@@ -98,12 +109,21 @@ impl<'a> Texture<'a> {
 
         let mut compression = MipCompression::None;
         let mut stored = None;
+        let mut radiance = Vec::new();
         for i in 0..extra_count {
             let e = extra_at + i * 12;
-            if r.u32(e)? != COMPRESSED_MIP_SIZE {
+            let kind = r.u32(e)?;
+            let at = e + 4 + r.u32(e + 4)? as usize;
+            if kind == CUBEMAP_RADIANCE_SH {
+                let numbers_at = at + r.u32(at)? as usize;
+                let count = r.u32(at + 4)? as usize;
+                radiance = (0..count)
+                    .map(|j| r.f32(numbers_at + j * 4))
+                    .collect::<Result<_, _>>()?;
+            }
+            if kind != COMPRESSED_MIP_SIZE {
                 continue;
             }
-            let at = e + 4 + r.u32(e + 4)? as usize;
             compression = match r.u32(at)? {
                 0 => MipCompression::None,
                 1 => MipCompression::Lz4,
@@ -140,6 +160,9 @@ impl<'a> Texture<'a> {
             compression,
             stored,
             ycocg,
+            average: [r.f32(4)?, r.f32(8)?, r.f32(12)?],
+            average_alpha: r.f32(16)?,
+            radiance,
         };
         if t.block_size().is_none() {
             return Err(Error::unsupported(format!("texture format {format}")));
@@ -160,6 +183,14 @@ impl<'a> Texture<'a> {
             13 => 12,
             _ => 1,
         })
+    }
+
+    pub fn is_volume(&self) -> bool {
+        self.flags & VOLUME_TEXTURE != 0
+    }
+
+    pub fn is_cube(&self) -> bool {
+        self.flags & CUBE_TEXTURE != 0
     }
 
     pub fn is_block_compressed(&self) -> bool {
@@ -261,6 +292,9 @@ impl Reader<'_> {
     fn u32(&self, at: usize) -> Result<u32, Error> {
         Ok(u32::from_le_bytes(self.bytes(at)?))
     }
+    fn f32(&self, at: usize) -> Result<f32, Error> {
+        Ok(f32::from_le_bytes(self.bytes(at)?))
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +314,9 @@ mod tests {
             compression: MipCompression::None,
             stored: None,
             ycocg: false,
+            average: [0.0; 3],
+            average_alpha: 0.0,
+            radiance: Vec::new(),
         }
     }
 
@@ -325,5 +362,42 @@ mod tests {
         t.stored = Some(vec![block.len() as i32]);
         t.file = Box::leak(block.into_boxed_slice());
         assert_eq!(t.read_mip(0).unwrap(), vec![0u8; 32]);
+    }
+
+    /// The header of a small BC6H cube map array: averages, then one extra
+    /// entry of type 5 with `light`.
+    fn header(light: &[f32], count: u32) -> Vec<u8> {
+        let mut d = Vec::new();
+        d.extend(1u16.to_le_bytes());
+        d.extend(0u16.to_le_bytes());
+        for v in [0.1f32, 0.2, 0.3, 0.4] {
+            d.extend(v.to_le_bytes());
+        }
+        for v in [4u16, 4, 1] {
+            d.extend(v.to_le_bytes());
+        }
+        d.extend([format::BC6H, 1]);
+        d.extend(0u32.to_le_bytes());
+        // The entries begin 8 bytes on, and there is one.
+        d.extend(8u32.to_le_bytes());
+        d.extend(1u32.to_le_bytes());
+        // Its kind, how far on it lies, its size.
+        for v in [CUBEMAP_RADIANCE_SH, 8, 0, 8, count] {
+            d.extend(v.to_le_bytes());
+        }
+        d.extend(light.iter().flat_map(|v| v.to_le_bytes()));
+        crate::resource::tests::build(&[(b"DATA", &d)])
+    }
+
+    #[test]
+    fn the_header_has_the_averages_and_the_light_of_cube_maps() {
+        let light: Vec<f32> = (0..27).map(|i| i as f32).collect();
+        let file = header(&light, 27);
+        let t = Texture::parse(&file).unwrap();
+        assert_eq!((t.average, t.average_alpha), ([0.1, 0.2, 0.3], 0.4));
+        assert_eq!(t.radiance, light);
+        // More numbers promised than there are: an error, not a panic.
+        assert!(Texture::parse(&header(&light, 28)).is_err());
+        assert!(Texture::parse(&header(&light, u32::MAX)).is_err());
     }
 }

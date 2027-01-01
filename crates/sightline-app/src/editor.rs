@@ -1031,6 +1031,39 @@ impl CameraTrial {
         edit_shot(doc, self.index, self.preview, past_end, ShotDrag::Trim)
     }
 
+    /// Keep a second angle alongside the original. Never shorten the new
+    /// take silently (e.g. when leaving a body camera after death).
+    pub fn save_angle(
+        &self,
+        sel: &mut Selection,
+        doc: &mut Document,
+        tl: &Timeline,
+    ) -> Result<(), &'static str> {
+        let mut shot = self
+            .current(sel, doc)
+            .ok_or("The original shot changed. Try that angle again.")?
+            .clone();
+        let bounds =
+            shot_bounds(tl, &shot).ok_or("This camera needs a living player at the start.")?;
+        if shot.start.0 < f64::from(bounds.lo)
+            || shot.start.0 > f64::from(bounds.last_start)
+            || shot.end.0 > f64::from(bounds.hi)
+            || shot.end <= shot.start
+        {
+            return Err(
+                "This angle can't cover the original range. Trim the shot or choose a body camera.",
+            );
+        }
+        shot.name = unique_name(doc, &format!("{} · angle", shot.name));
+        shot.left_out = true;
+        shot.id = 0;
+        let index = doc.shots.len();
+        doc.shots.push(shot);
+        doc.place_after(Item::Shot(index), Item::Shot(self.index));
+        sel.select_shot(index);
+        Ok(())
+    }
+
     /// Whether the auditioned camera differs from the shot's.
     pub fn changes_camera(&self) -> bool {
         (self.preview.follow, self.preview.fov) != (self.original.follow, self.original.fov)
@@ -1088,7 +1121,7 @@ impl ProjectState {
         self.saved_to(file, doc);
     }
 
-    fn saved_to(&mut self, file: Option<PathBuf>, doc: &Document) {
+    pub(crate) fn saved_to(&mut self, file: Option<PathBuf>, doc: &Document) {
         self.file = file;
         self.saved = doc.clone();
     }
@@ -2259,18 +2292,22 @@ fn open_project(
     )));
 }
 
-fn new_project(
+pub(crate) fn new_project(
     mut requests: MessageReader<NewProject>,
     mut doc: ResMut<Document>,
     mut history: ResMut<History>,
     mut sel: ResMut<Selection>,
     mut state: ResMut<ProjectState>,
     mut clip: ResMut<Clipboard>,
+    mut view: ResMut<PathView>,
 ) {
     if requests.read().last().is_none() {
         return;
     }
     clip.pending = None;
+    // The last project's: its path or player, and where it was looking.
+    view.set_path(false);
+    state.pending_view = None;
     *doc = Document::new_project();
     history.reset(&doc);
     *sel = Selection::default();
@@ -5077,6 +5114,34 @@ mod tests {
             assert!(history.undo(&mut doc));
             assert_eq!(doc, before);
             assert!(!history.undo(&mut doc));
+        }
+
+        #[test]
+        fn alternate_keeps_timing_and_original_queue_in_one_undo_step() {
+            let tl = demo();
+            let (mut doc, mut sel) = (Document::default(), Selection::default());
+            let i = shot_from_here(&mut doc, &mut sel, &tl, BOB, Tick::from_int(500)).unwrap();
+            doc.tidy(None);
+            let original = doc.clone();
+            let mut history = History::default();
+            history.reset(&doc);
+            let mut trial = CameraTrial::new(i, &doc.shots[i], Some(FollowCamera::default()));
+            *trial.camera().1 = Some(73.0);
+            trial.save_angle(&mut sel, &mut doc, &tl).unwrap();
+            let angle = sel.active_shot(&doc).unwrap();
+            assert!(angle.left_out && angle.is_follow());
+            assert_eq!(angle.fov, Some(73.0));
+            assert_eq!(
+                (angle.start, angle.end),
+                (doc.shots[i].start, doc.shots[i].end)
+            );
+            assert_ne!(angle.id, doc.shots[i].id);
+            assert_eq!(doc.shots[i], original.shots[i]);
+            assert_eq!(doc.ordered(), [Item::Shot(0), Item::Shot(1)]);
+            assert!(trial.save_angle(&mut sel, &mut doc, &tl).is_err());
+            assert!(history.commit(&doc));
+            assert!(history.undo(&mut doc));
+            assert_eq!(doc, original);
         }
 
         #[test]

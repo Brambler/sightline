@@ -15,8 +15,8 @@
 //! - The card is an `Area` at `Order::Tooltip`, above the start screen's
 //!   modal, so it can be clicked while the modal is open. The ring is
 //!   painted only and never takes input. Hidden while a render runs.
-//! - The tour never launches CS2: the Record step only points at Start
-//!   render in CS2 and Export campath.
+//! - The tour never launches CS2: the Record step only points at the
+//!   recording controls.
 
 use bevy::prelude::{
     App, IntoScheduleConfigs, Plugin, Query, Res, ResMut, Resource, resource_exists,
@@ -212,9 +212,9 @@ pub enum Anchor {
     ViewMode,
     /// The viewport bar's Add key.
     AddKey,
-    /// The toolbar's Render… button.
+    /// The toolbar's Record… button.
     RenderButton,
-    /// The Render workspace's footer (Start render in CS2).
+    /// The Render workspace's footer (Record in CS2).
     RenderFooter,
 }
 
@@ -450,32 +450,32 @@ fn body(step: Step, s: &Signals, b: &Bindings) -> String {
              install with Source2Viewer-CLI. Until then, players move on a grid."
             .into(),
         Step::FindMoment => format!(
-            "Drag on the ruler to scrub, click a round to jump to it, or press {play} to \
-             play. Turn on Kills for markers, or open Match for highlights."
+            "Drag the ruler to scrub or press {play} to play. Scroll through tracks, Shift+wheel \
+             to pan, Alt+wheel to zoom. Highlights finds clips; Match shows rounds and players."
         ),
         Step::Fly => "Hold the right mouse button to look around, and use WASD to fly (Q and E \
              for down and up). Hold Shift to go faster; scroll to change the fly speed."
             .into(),
         Step::PlaceKeys => format!(
-            "Frame the shot and press Add key{}. Move the playhead, frame the next view and \
-             add another. Two keys make a path; Cubic smoothing needs four.",
+            "Frame the shot and press Add key{}. Move the playhead before adding another key. \
+             At an existing key, Update key replaces its view.",
             or_key(b, Action::AddKeyframe)
         ),
         Step::Preview => format!(
-            "Switch to Path{} and press {play}: you see what CS2 will record. The Path \
-             card's Smoothing picks Linear or Cubic.",
+            "Cubic needs four keys. With two or three, add more or choose Use Linear. \
+             Switch to Path{} and press {play} to preview the camera move.",
             or_key(b, Action::ToggleCamera)
         ),
-        Step::Record if s.render_workspace => "Start render in CS2 records every ticked shot \
-             through HLAE, then checks the frames. Export campath only writes the path for \
-             HLAE. The tour never starts CS2 for you."
+        Step::Record if s.render_workspace => "For CS2, choose Selected shot or Queue. The queue \
+             records checked shots in list order. Check the output folder before recording. \
+             The tour never starts CS2."
             .into(),
-        Step::Record => "Render… opens the Render workspace: the queue, the output and look \
-             settings, and Start render in CS2."
+        Step::Record => "Record… opens the Render workspace. Choose your shots, look and output \
+             there. Opening the workspace doesn't start recording."
             .into(),
-        Step::Done => "Try + Add shot in the shot list for a POV or follow shot. Compare angles \
-             in the strip or grid at the same tick. Pick one to preview it, then choose \
-             Assign camera or Keep original. Set In and Out to trim the shot."
+        Step::Done => "Use + Shot to add a POV or follow shot. Trim with Set In and Set Out. \
+             Try an angle in the strip or grid. Assign camera replaces the original; Save as \
+             another shot keeps both."
             .into(),
     }
 }

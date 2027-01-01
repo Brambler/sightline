@@ -17,19 +17,27 @@
 //!
 //! - only the vertices that primitive's indices reference, with the indices
 //!   rewritten to match;
-//! - only POSITION, NORMAL and TEXCOORD_0. Maps are exported without
-//!   materials (no `--gltf_export_materials`); `map_textures` puts the colour
-//!   textures back from CS2's VPKs, which needs the first UV set. Tangents,
-//!   the other UV sets and vertex colours would only cost memory.
+//! - only POSITION, NORMAL, TEXCOORD_0, the last TEXCOORD (the lightmap's,
+//!   [`lightmap_set`]), the painted colour and the layer blend. Maps are
+//!   exported without materials (no `--gltf_export_materials`);
+//!   `map_textures` puts the textures and the light back from CS2's VPKs,
+//!   which needs these. Tangents and the other UV sets would only cost memory.
 //!
 //! The same handler tags each spawned map primitive with [`MapPrimitive`]
 //! (`on_spawn_mesh_and_material`), so `map_textures` can find it, and each
 //! player or weapon model primitive (`models://`) with
 //! `model_textures::ModelPrimitive`.
 //!
-//! It applies only to assets from the `map://` source. It leaves a
-//! primitive to bevy_gltf in these cases: skinned, morph targets, not a
-//! triangle list, no indices, or an index out of range.
+//! That applies only to assets from the `map://` source. It leaves a
+//! primitive to bevy_gltf in these cases: morph targets, not a triangle list,
+//! no indices, or an index out of range.
+//!
+//! What hangs on a skeleton, players and weapons above all, keeps its
+//! vertices and loses what isn't drawn ([`skinned`]).
+//!
+//! **One vertex layout for the map and one for skeletons.** Bevy draws what
+//! has the same layout and kind of material in one go, and every further
+//! group costs the processor time in every view and frame (research §41.10).
 //!
 //! Vertex positions are copied as stored. Source2Viewer has already
 //! converted them to metres with Y up (research §3), and the loader's
@@ -40,11 +48,14 @@ use bevy::asset::{LoadContext, RenderAssetUsages};
 use bevy::gltf::extensions::{
     ErasedGltfExtensionHandler, GltfExtensionHandler, GltfExtensionHandlers,
 };
-use bevy::gltf::gltf::{self, Semantic, mesh::Mode};
-use bevy::mesh::{Indices, MeshVertexAttribute, PrimitiveTopology};
-use bevy::platform::collections::HashMap;
+use bevy::gltf::gltf::{self, Semantic, mesh::Mode, mesh::util::ReadIndices};
+use bevy::mesh::morph::MeshMorphWeights;
+use bevy::mesh::{Indices, MeshVertexAttribute, PrimitiveTopology, VertexAttributeValues};
+use bevy::platform::collections::{HashMap, HashSet};
 use bevy::prelude::*;
 use bevy::tasks::ConditionalSendFuture;
+
+use crate::map_look::{ATTRIBUTE_BLEND, ATTRIBUTE_PAINT};
 
 /// Asset source the map is loaded from (`map://`, see `config`).
 pub const MAP_SOURCE: &str = "map";
@@ -72,8 +83,13 @@ pub struct CompactPrimitives {
     positions: HashMap<usize, Vec<[f32; 3]>>,
     /// Decoded NORMAL accessors, by accessor index.
     normals: HashMap<usize, Vec<[f32; 3]>>,
-    /// Decoded TEXCOORD_0 accessors, by accessor index.
+    /// Decoded TEXCOORD accessors, by accessor index.
     uvs: HashMap<usize, Vec<[f32; 2]>>,
+    /// Decoded COLOR_0 and `_TEXCOORD_4` accessors, by accessor index.
+    paints: HashMap<usize, Vec<[u8; 4]>>,
+    /// The mesh and primitive indices of what [`skinned`] built without the
+    /// face shapes the file has.
+    shapeless: HashSet<(usize, usize)>,
     /// `compact`'s old-to-new vertex table, reused for every primitive of
     /// the file. All `u32::MAX` between calls.
     scratch: Vec<u32>,
@@ -98,7 +114,7 @@ impl GltfExtensionHandler for CompactPrimitives {
         &mut self,
         load_context: &mut LoadContext<'_>,
         _gltf_document: &gltf::Gltf,
-        _gltf_mesh: &gltf::Mesh,
+        gltf_mesh: &gltf::Mesh,
         gltf_primitive: &gltf::Primitive,
         buffer_data: &[Vec<u8>],
         _custom_vertex_attributes: &HashMap<Box<str>, MeshVertexAttribute>,
@@ -106,9 +122,22 @@ impl GltfExtensionHandler for CompactPrimitives {
         _gltf_mesh_on_non_skinned_nodes: bool,
         user_mesh: &mut Option<Mesh>,
     ) -> impl ConditionalSendFuture<Output = ()> {
-        let is_map = load_context.path().source().as_str() == Some(MAP_SOURCE);
-        if is_map && user_mesh.is_none() && !gltf_mesh_on_skinned_nodes {
-            *user_mesh = self.build(gltf_primitive, buffer_data);
+        let source = load_context.path().source().as_str();
+        let is_map = source == Some(MAP_SOURCE);
+        let is_model = source == Some(crate::player_models::ASSET_SOURCE);
+        if user_mesh.is_none() && (is_map || is_model) {
+            *user_mesh = match gltf_mesh_on_skinned_nodes {
+                // `player_models` measures the weapons in the main world.
+                true => {
+                    let usage = match is_model {
+                        true => RenderAssetUsages::default(),
+                        false => RenderAssetUsages::RENDER_WORLD,
+                    };
+                    self.on_skeleton(gltf_mesh, gltf_primitive, buffer_data, usage)
+                }
+                false if is_map => self.build(gltf_primitive, buffer_data),
+                false => None,
+            };
         }
         async {}
     }
@@ -123,6 +152,11 @@ impl GltfExtensionHandler for CompactPrimitives {
         _material_label: &str,
     ) {
         let source = load_context.path().source().as_str();
+        // The weights go only with the shapes: a mesh that bevy_gltf built has
+        // its shapes and can't be drawn without them.
+        if self.shapeless.contains(&(mesh.index(), primitive.index())) {
+            entity.remove::<MeshMorphWeights>();
+        }
         if source == Some(MAP_SOURCE) {
             entity.insert(MapPrimitive {
                 mesh: mesh.index() as u32,
@@ -136,7 +170,46 @@ impl GltfExtensionHandler for CompactPrimitives {
     }
 }
 
+/// Which `TEXCOORD_n` a map primitive's second set of coordinates is taken
+/// from: the last, if there are several. It is the lightmap's on every mesh
+/// that has one (research §41.3).
+pub fn lightmap_set(primitive: &gltf::Primitive) -> Option<u32> {
+    primitive
+        .attributes()
+        .filter_map(|(s, _)| match s {
+            Semantic::TexCoords(n) if n > 0 => Some(n),
+            _ => None,
+        })
+        .max()
+}
+
+/// The layer blend's accessor: Source2Viewer writes `TEXCOORD4` under a name
+/// of its own.
+fn blend_semantic() -> Semantic {
+    Semantic::Extras("TEXCOORD_4".into())
+}
+
+/// `v` in 0 to 1 as a byte.
+fn byte(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 impl CompactPrimitives {
+    /// [`skinned`], remembering whether face shapes were left out.
+    fn on_skeleton(
+        &mut self,
+        mesh: &gltf::Mesh,
+        primitive: &gltf::Primitive,
+        buffer_data: &[Vec<u8>],
+        usage: RenderAssetUsages,
+    ) -> Option<Mesh> {
+        let built = skinned(primitive, buffer_data, usage)?;
+        if primitive.morph_targets().len() > 0 {
+            self.shapeless.insert((mesh.index(), primitive.index()));
+        }
+        Some(built)
+    }
+
     /// The compact mesh for `primitive`, or `None` to leave it to bevy_gltf.
     fn build(&mut self, primitive: &gltf::Primitive, buffer_data: &[Vec<u8>]) -> Option<Mesh> {
         if primitive.mode() != Mode::Triangles || primitive.morph_targets().len() != 0 {
@@ -181,16 +254,54 @@ impl CompactPrimitives {
             }
         }
 
-        if let Some(acc) = primitive.get(&Semantic::TexCoords(0)) {
+        let sets = [
+            (Some(0), Mesh::ATTRIBUTE_UV_0),
+            (lightmap_set(primitive), Mesh::ATTRIBUTE_UV_1),
+        ];
+        for (set, attribute) in sets {
+            let Some(set) = set else { continue };
+            let Some(acc) = primitive.get(&Semantic::TexCoords(set)) else {
+                continue;
+            };
             let uvs = self.uvs.entry(acc.index()).or_insert_with(|| {
                 reader
-                    .read_tex_coords(0)
+                    .read_tex_coords(set)
                     .map(|t| t.into_f32().collect())
                     .unwrap_or_default()
             });
             if uvs.len() == vertex_count {
-                mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, pick(uvs, &used));
+                mesh.insert_attribute(attribute, pick(uvs, &used));
             }
+        }
+
+        // Every map mesh has these three, with zeros where the file has none:
+        // meshes of one layout are drawn together, and a map that mixes them
+        // costs the CPU half a millisecond a frame more.
+        if !mesh.contains_attribute(Mesh::ATTRIBUTE_UV_1) {
+            mesh.insert_attribute(Mesh::ATTRIBUTE_UV_1, vec![[0.0_f32; 2]; used.len()]);
+        }
+        let unpainted = VertexAttributeValues::Unorm8x4(vec![[0; 4]; used.len()]);
+        mesh.insert_attribute(ATTRIBUTE_PAINT, unpainted.clone());
+        mesh.insert_attribute(ATTRIBUTE_BLEND, unpainted);
+
+        if let Some(acc) = primitive.get(&Semantic::Colors(0)) {
+            let paint = self.paints.entry(acc.index()).or_insert_with(|| {
+                reader
+                    .read_colors(0)
+                    .map(|c| c.into_rgba_u8().collect())
+                    .unwrap_or_default()
+            });
+            insert_paint(&mut mesh, ATTRIBUTE_PAINT, paint, vertex_count, &used);
+        }
+        if let Some(acc) = primitive.get(&blend_semantic()) {
+            let paint = self.paints.entry(acc.index()).or_insert_with(|| {
+                gltf::accessor::Iter::<[f32; 4]>::new(acc, |b| {
+                    buffer_data.get(b.index()).map(Vec::as_slice)
+                })
+                .map(|i| i.map(|v| v.map(byte)).collect())
+                .unwrap_or_default()
+            });
+            insert_paint(&mut mesh, ATTRIBUTE_BLEND, paint, vertex_count, &used);
         }
 
         mesh.insert_indices(if used.len() <= usize::from(u16::MAX) + 1 {
@@ -198,8 +309,50 @@ impl CompactPrimitives {
         } else {
             Indices::U32(new_indices)
         });
+        // 16 bits a number, which Bevy's shaders and `map_look`'s unpack:
+        // 12 bytes a vertex less. Refused where there are none.
+        let _ = mesh.compress_normals();
+        let _ = mesh.compress_uv1();
         Some(mesh)
     }
+}
+
+/// A primitive on a skeleton with only what is drawn of it: no tangents, no
+/// second UV set, and no face shapes, which no clip moves. `None` leaves it to
+/// bevy_gltf.
+fn skinned(
+    primitive: &gltf::Primitive,
+    buffer_data: &[Vec<u8>],
+    usage: RenderAssetUsages,
+) -> Option<Mesh> {
+    if primitive.mode() != Mode::Triangles {
+        return None;
+    }
+    let reader = primitive.reader(|b| buffer_data.get(b.index()).map(Vec::as_slice));
+    let positions: Vec<_> = reader.read_positions()?.collect();
+    let normals: Vec<_> = reader.read_normals()?.collect();
+    let uvs: Vec<_> = reader.read_tex_coords(0)?.into_f32().collect();
+    let joints: Vec<_> = reader.read_joints(0)?.into_u16().collect();
+    let weights: Vec<_> = reader.read_weights(0)?.into_f32().collect();
+    let others = [normals.len(), uvs.len(), joints.len(), weights.len()];
+    if others != [positions.len(); 4] {
+        return None;
+    }
+    let indices = match reader.read_indices()? {
+        ReadIndices::U8(i) => Indices::U16(i.map(u16::from).collect()),
+        ReadIndices::U16(i) => Indices::U16(i.collect()),
+        ReadIndices::U32(i) => Indices::U32(i.collect()),
+    };
+    let joints = VertexAttributeValues::Uint16x4(joints);
+    Some(
+        Mesh::new(PrimitiveTopology::TriangleList, usage)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, joints)
+            .with_inserted_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, weights)
+            .with_inserted_indices(indices),
+    )
 }
 
 /// Keeps the vertices `indices` reference, in order of first use.
@@ -242,6 +395,23 @@ fn compact(
     in_range.then_some((used, remapped))
 }
 
+/// Adds the paint of the vertices `used`, unless none of them has any.
+fn insert_paint(
+    mesh: &mut Mesh,
+    attribute: MeshVertexAttribute,
+    paint: &[[u8; 4]],
+    vertex_count: usize,
+    used: &[u32],
+) {
+    if paint.len() != vertex_count {
+        return;
+    }
+    let paint = pick(paint, used);
+    if paint.iter().any(|p| *p != [0; 4]) {
+        mesh.insert_attribute(attribute, VertexAttributeValues::Unorm8x4(paint));
+    }
+}
+
 /// `values[i]` for each `i` in `used`.
 fn pick<T: Copy>(values: &[T], used: &[u32]) -> Vec<T> {
     used.iter().map(|&i| values[i as usize]).collect()
@@ -250,7 +420,6 @@ fn pick<T: Copy>(values: &[T], used: &[u32]) -> Vec<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bevy::mesh::VertexAttributeValues;
 
     #[test]
     fn compact_keeps_used_vertices_in_first_use_order() {
@@ -366,9 +535,81 @@ mod tests {
             assert!(mesh.attribute(Mesh::ATTRIBUTE_NORMAL).is_some());
             assert!(matches!(mesh.indices(), Some(Indices::U16(_))));
         }
+        // One layout for the whole map, painted and blended or not.
+        for a in [Mesh::ATTRIBUTE_UV_1, ATTRIBUTE_PAINT, ATTRIBUTE_BLEND] {
+            assert!(built.iter().all(|m| m.contains_attribute(a)), "{a:?}");
+        }
         // The shared accessor is decoded once for both primitives.
         assert_eq!(hook.positions.len(), 1);
         assert_eq!(hook.normals.len(), 1);
         assert_eq!(hook.uvs.len(), 1);
+    }
+
+    /// A triangle on a skeleton. `more` are attributes and face shapes that
+    /// only some exports have.
+    fn on_a_skeleton(more: &str) -> (gltf::Gltf, Vec<Vec<u8>>) {
+        let floats: Vec<f32> = (0..48).map(|i| i as f32).collect();
+        let data = buffer(&floats, &[2, 1, 0]);
+        let json = format!(
+            r#"{{
+              "asset": {{ "version": "2.0" }},
+              "buffers": [{{ "byteLength": {len} }}],
+              "bufferViews": [
+                {{ "buffer": 0, "byteLength": 192 }},
+                {{ "buffer": 0, "byteOffset": 192, "byteLength": 6 }}
+              ],
+              "accessors": [
+                {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3",
+                   "min": [0, 0, 0], "max": [8, 8, 8] }},
+                {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC2" }},
+                {{ "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC4" }},
+                {{ "bufferView": 0, "componentType": 5121, "count": 3, "type": "VEC4" }},
+                {{ "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" }}
+              ],
+              "meshes": [{{ "primitives": [{{ "indices": 4, "attributes": {{
+                "POSITION": 0, "NORMAL": 0, "JOINTS_0": 3, "WEIGHTS_0": 2{more}
+              ] }}]
+            }}"#,
+            len = data.len()
+        );
+        let doc = gltf::Gltf::from_slice_without_validation(json.as_bytes()).unwrap();
+        (doc, vec![data])
+    }
+
+    #[test]
+    fn everything_on_a_skeleton_has_one_layout() {
+        let build = |more| {
+            let (doc, buffers) = on_a_skeleton(more);
+            let mesh = doc.meshes().next().unwrap();
+            let primitive = mesh.primitives().next().unwrap();
+            let mut hook = CompactPrimitives::default();
+            let built = hook.on_skeleton(&mesh, &primitive, &buffers, RenderAssetUsages::default());
+            (built, hook.shapeless.len())
+        };
+        let (lean, left_out) = build(r#", "TEXCOORD_0": 1 } }"#);
+        assert_eq!(left_out, 0);
+        let lean = lean.unwrap();
+        let full = r#", "TEXCOORD_0": 1, "TEXCOORD_1": 1, "TANGENT": 2 }, "targets": [{ "POSITION": 0 }] }"#;
+        let (full, left_out) = build(full);
+        assert_eq!(left_out, 1);
+        let full = full.unwrap();
+        for mesh in [&lean, &full] {
+            let has: Vec<_> = mesh.attributes().map(|(a, _)| a.id).collect();
+            let want = [
+                Mesh::ATTRIBUTE_POSITION,
+                Mesh::ATTRIBUTE_NORMAL,
+                Mesh::ATTRIBUTE_UV_0,
+                Mesh::ATTRIBUTE_JOINT_WEIGHT,
+                Mesh::ATTRIBUTE_JOINT_INDEX,
+            ];
+            assert_eq!(has, want.map(|a| a.id));
+            assert!(!mesh.has_morph_targets());
+            assert_eq!(indices(mesh), [2, 1, 0]);
+            assert_eq!(positions(mesh)[1], [3.0, 4.0, 5.0]);
+        }
+        // Without texture coordinates it isn't ours to build, and the weights
+        // stay with bevy_gltf's shapes.
+        let (built, left_out) = build(r#" }, "targets": [{ "POSITION": 0 }] }"#);
+        assert!(built.is_none() && left_out == 0);
     }
 }

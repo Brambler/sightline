@@ -30,6 +30,7 @@
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{CameraOutputMode, Viewport};
 use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::light::cluster::{ClusterConfig, GlobalClusterSettings};
 use bevy::prelude::*;
 use bevy::render::render_resource::BlendState;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
@@ -52,6 +53,8 @@ impl Plugin for CameraPlugin {
             .init_resource::<PathView>()
             .init_resource::<Glide>()
             .add_systems(Startup, spawn_cameras)
+            .register_required_components_with::<Camera3d, _>(|| ClusterConfig::Single)
+            .add_systems(PreUpdate, no_light_grid)
             .add_systems(
                 Update,
                 (
@@ -269,6 +272,17 @@ pub fn fly_dir(angles: QEulerAngles, fwd: f64, right: f64, up: f64) -> [f64; 3] 
     }
 }
 
+/// Bevy sorts point and spot lights into a grid for every camera, on the GPU
+/// and every frame, also when a scene has none, as Sightline's. One cell each
+/// is enough, and costs next to nothing.
+fn no_light_grid(settings: Option<ResMut<GlobalClusterSettings>>) {
+    if let Some(mut s) = settings
+        && s.gpu_clustering.is_some()
+    {
+        s.gpu_clustering = None;
+    }
+}
+
 fn spawn_cameras(mut commands: Commands, mut egui_settings: ResMut<EguiGlobalSettings>) {
     // The egui context goes on its own overlay camera so the 3D camera's
     // viewport can shrink to the space between the panels.
@@ -290,6 +304,9 @@ fn spawn_cameras(mut commands: Commands, mut egui_settings: ResMut<EguiGlobalSet
     commands.spawn((
         PrimaryEguiContext,
         Camera2d,
+        // egui smooths its own edges. With the 3D camera's setting, the
+        // picture under it would be copied into this camera's first.
+        Msaa::Off,
         RenderLayers::none(),
         Camera {
             order: 1,
