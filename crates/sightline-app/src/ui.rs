@@ -8,6 +8,7 @@
 pub(crate) mod angles;
 mod highlights;
 pub(crate) mod schedule;
+mod shot_tools;
 
 use std::borrow::Cow;
 use std::path::PathBuf;
@@ -219,11 +220,17 @@ pub fn render_gates(rate: TickRate, demo_ready: bool, ed: &Editor, rec: &Recordi
         None
     };
     let why = blocked.clone().or_else(|| {
-        (!can_eval).then(|| "The active path needs at least two keys to render.".to_owned())
+        (!can_eval).then(|| match path {
+            Some(p) => format!(
+                "The active path needs {} keys with this smoothing.",
+                editor::keys_needed(p)
+            ),
+            None => "Select a path or shot first.".to_owned(),
+        })
     });
     let queue_why = blocked.or_else(|| {
         if queued == 0 {
-            Some("Tick a path or a POV shot in the queue.".to_owned())
+            Some("Check a path or shot in the queue.".to_owned())
         } else if !queue_eval {
             Some("Every ticked path needs enough keys to render.".to_owned())
         } else {
@@ -346,6 +353,8 @@ fn ui(
     let state = &mut *state;
     let tl = demo.as_ref().map(|d| d.0.as_ref());
     if demo.as_ref().is_some_and(|d| d.is_changed()) {
+        shell.windows.focus = false;
+        shell.windows.selected_only = false;
         state.highlights.clear();
         state.left = LeftTab::Shots;
         ed.project.trial = None;
@@ -409,7 +418,19 @@ fn ui(
             &mut shell.windows,
             &mut shell.commands,
             &mut shell.invoke,
-        )
+        );
+        if !shell.windows.rendering() {
+            let ready =
+                matches!(*status, DemoStatus::Ready { .. }) && ed.project.pending_view.is_none();
+            shot_tools::tools(
+                ui,
+                ed,
+                tl.filter(|_| ready),
+                &mut playback,
+                &mut shell.windows.focus,
+                &mut state.left,
+            );
+        }
     });
     crate::preview::panel(&mut root, &mut rec.preview);
     egui::Panel::bottom("status").show(&mut root, |ui| {
@@ -437,19 +458,34 @@ fn ui(
     });
     ed.sequence
         .workspace(shell.windows.rendering(), &mut playback);
-    if shell.windows.timeline {
+    let focused = shell.windows.focus && !shell.windows.rendering();
+    if !shell.windows.rendering() && !focused && tl.is_some() {
+        egui::Panel::bottom("destination")
+            .resizable(false)
+            .show(&mut root, |ui| {
+                shot_tools::destination(ui, &cfg, &ed.doc, &mut shell.commands);
+            });
+    }
+    // When a short exact-size bottom panel overflows, egui can move its
+    // reported top down past the actual transport. Don't paint the camera
+    // strip or inset on top of the playback buttons in that space.
+    let mut transport_top = f32::INFINITY;
+    if shell.windows.timeline && !focused {
         // The height the top edge was dragged to (this drag, else the saved
         // one), clamped to the window; none = fit the content.
         let window = ctx.content_rect().height();
-        let height = crate::timeline::clamp_height(
+        let height = timeline_height(
             state.timeline_drag.or(rec.user.settings.timeline_height),
             window,
+            root.available_height(),
+            shell.windows.rendering(),
         );
         let mut panel = egui::Panel::bottom("timeline").resizable(false);
         if let Some(h) = height.filter(|_| tl.is_some()) {
             panel = panel.exact_size(h);
         }
         let shown = panel.show(&mut root, |ui| {
+            transport_top = ui.cursor().min.y;
             crate::timeline::timeline_panel(
                 ui,
                 tl,
@@ -501,7 +537,7 @@ fn ui(
                     }
                 });
             });
-    } else if shell.windows.outliner {
+    } else if !focused && shell.windows.outliner {
         egui::Panel::left("outliner")
             .resizable(true)
             .default_size(240.0)
@@ -524,11 +560,11 @@ fn ui(
         let player = trial
             .current(&ed.sel, &ed.doc)
             .and_then(|shot| editor::player_index(tl?, shot.player));
-        if rendering || !shell.windows.properties || player.is_none() || ed.view.watch != player {
+        if rendering || player.is_none() || ed.view.watch != player {
             ed.project.trial = None;
         }
     }
-    if shell.windows.properties {
+    if !focused && shell.windows.properties {
         egui::Panel::right("properties")
             .resizable(true)
             .default_size(300.0)
@@ -552,10 +588,11 @@ fn ui(
     }
 
     let mut rest = root.available_rect_before_wrap();
+    rest.max.y = rest.max.y.min(transport_top).max(rest.min.y);
     let grid = angles::panel(
         &mut root,
         &mut rest,
-        tl.filter(|_| !rendering && shell.windows.properties),
+        tl.filter(|_| !rendering && !focused),
         playback.tick,
         ed,
         &scene_view.guides,
@@ -605,6 +642,7 @@ fn ui(
         render_view_label(&ctx, rest, ed);
     } else if let Some(tl) = tl
         && !grid
+        && !focused
     {
         viewport_toolbar(
             &ctx,
@@ -671,6 +709,7 @@ fn ui(
     crate::menu::drop_hint(&ctx, &shell.hover, ctx.viewport_rect());
     crate::menu::show_toasts(&ctx, &mut shell.toasts, rest);
     crate::menu::unsaved_prompt(&ctx, &mut shell, &ed.project);
+    crate::menu::same_match_prompt(&ctx, &mut shell);
     crate::menu::stop_prompt(&ctx, &mut shell);
     crate::asks::prompt(&ctx, &mut ed.project);
     crate::menu::paste_prompt(&ctx, ed, &mut rec.user, tl, &bindings);
@@ -736,7 +775,7 @@ fn pulse(ui: &egui::Ui, rect: Rect) {
 }
 
 /// File and edit actions with their shortcuts in the tooltips, then
-/// Export campath and Render… (pulsing while a render runs) on the right.
+/// Record… (pulsing while a render runs) on the right.
 #[allow(clippy::too_many_arguments)]
 fn toolbar(
     ui: &mut egui::Ui,
@@ -803,22 +842,24 @@ fn toolbar(
         }
         ui.separator();
         let mut space = windows.workspace;
-        if widgets::segmented(
-            ui,
-            &mut space,
-            &[
-                (
-                    Workspace::Edit,
-                    "Edit",
-                    "Place keys and POV shots, preview the camera",
-                ),
-                (
-                    Workspace::Render,
-                    "Render",
-                    "The render queue, its settings and Start render in CS2",
-                ),
-            ],
-        ) {
+        if windows.rendering()
+            && widgets::segmented(
+                ui,
+                &mut space,
+                &[
+                    (
+                        Workspace::Edit,
+                        "Edit",
+                        "Edit paths and shots, and preview the camera",
+                    ),
+                    (
+                        Workspace::Render,
+                        "Render",
+                        "Choose shots, output settings and a renderer",
+                    ),
+                ],
+            )
+        {
             match space {
                 Workspace::Edit => windows.open_inspector(),
                 Workspace::Render => windows.open_render(),
@@ -830,12 +871,16 @@ fn toolbar(
             let busy = rec.rec.busy();
             // In Render the panel has Start; the toolbar only shows progress.
             if busy || !windows.rendering() {
-                let r = theme::primary_button(ui, if busy { "Rendering…" } else { "Render…" })
-                    .on_hover_text(if busy {
-                        "A render is running: open the Render workspace to follow it"
-                    } else {
-                        "Open the Render workspace"
-                    });
+                let caption = if busy {
+                    "Rendering…".to_owned()
+                } else {
+                    format!("Record…  ·  {} queued", g.queued)
+                };
+                let r = theme::primary_button(ui, caption).on_hover_text(if busy {
+                    "A render is running: open the Render workspace to follow it"
+                } else {
+                    "Choose what to record and where to save it. This does not start recording."
+                });
                 if busy {
                     pulse(ui, r.rect);
                 }
@@ -843,14 +888,6 @@ fn toolbar(
                 if r.clicked() {
                     windows.open_render();
                 }
-            }
-            if ui
-                .add_enabled(g.export, button("Export campath"))
-                .on_hover_text("Write the active path as an HLAE campath file")
-                .on_disabled_hover_text("Add a camera path first")
-                .clicked()
-            {
-                rec.export.write(ExportCampath);
             }
             let others = if busy {
                 Some("A render is running")
@@ -865,6 +902,39 @@ fn toolbar(
         });
     });
     ui.add_space(3.0);
+}
+
+/// A saved height from a larger window must not cover the inspector or viewport.
+/// Limit automatic sizing only on short windows, without changing the saved value.
+/// The Render workspace keeps more above it: its column's buttons never scroll.
+fn timeline_height(
+    saved: Option<f32>,
+    window: f32,
+    available: f32,
+    rendering: bool,
+) -> Option<f32> {
+    let above = if rendering { 420. } else { 220. };
+    let limit = (available - above).max(crate::timeline::MIN_HEIGHT);
+    match crate::timeline::clamp_height(saved, window) {
+        Some(h) => Some(h.min(limit)),
+        None if limit < 290. => Some(limit),
+        None => None,
+    }
+}
+
+fn key_action(ed: &Editor, tick: Tick) -> (&'static str, &'static str) {
+    if ed.sel.active(&ed.doc).is_some_and(|p| {
+        p.keys()
+            .binary_search_by_key(&tick.round(), |k| k.tick.round())
+            .is_ok()
+    }) {
+        (
+            "Update key",
+            "Replace the key at the playhead with the current view",
+        )
+    } else {
+        ("Add key", "Add a key at the playhead from the current view")
+    }
 }
 
 /// The centred transport: round and tick steps, play, the keyframe
@@ -973,9 +1043,10 @@ pub(crate) fn transport(
             {
                 go = prev_key;
             }
+            let (label, help) = key_action(ed, playback.tick);
             if ui
-                .add(egui::Button::new("Add key").min_size(vec2(0.0, theme::BUTTON_HEIGHT)))
-                .on_hover_text(tip("Add a keyframe at the playhead", Action::AddKeyframe))
+                .add(egui::Button::new(label).min_size(vec2(0.0, theme::BUTTON_HEIGHT)))
+                .on_hover_text(tip(help, Action::AddKeyframe))
                 .clicked()
             {
                 invoke.write(Invoke(Action::AddKeyframe));
@@ -1096,41 +1167,45 @@ fn viewport_toolbar(
                             }
                         }
                         ui.separator();
+                        let compact = rest.width() < 760.;
                         if let Some((player, name, steamid)) = &watched {
-                            player_controls(ui, tl, playback, *player, name, *steamid, &players, invoke, ed);
+                            if compact {
+                                ui.menu_button("Player…", |ui| {
+                                    player_controls(ui, tl, playback, *player, name, *steamid, &players, invoke, ed);
+                                });
+                            } else {
+                                player_controls(ui, tl, playback, *player, name, *steamid, &players, invoke, ed);
+                            }
                             ui.separator();
                         }
-                        let add = theme::primary_button(ui, "Add key").on_hover_text(with_chord(
-                            "Add a keyframe at the playhead from this view",
-                            &add_key,
-                        ));
+                        let (label, help) = key_action(ed, playback.tick);
+                        let add = theme::primary_button(ui, label).on_hover_text(with_chord(help, &add_key));
                         onboarding::anchor(ui.ctx(), onboarding::Anchor::AddKey, add.rect);
                         if add.clicked() {
                             invoke.write(Invoke(Action::AddKeyframe));
                         }
                         if watched.is_none() {
-                        ui.separator();
-                        widgets::segmented(
-                            ui,
-                            &mut gizmo.mode,
-                            &[
-                                (
-                                    GizmoMode::Move,
-                                    "Move",
-                                    "Gizmo arrows only: move the key along X, Y, Z",
-                                ),
-                                (
-                                    GizmoMode::Turn,
-                                    "Turn",
-                                    "Gizmo rings only: yaw, pitch, roll. Ctrl snaps to 5°",
-                                ),
+                            ui.separator();
+                            let modes = [
+                                (GizmoMode::Move, "Move", "Move the key along X, Y, Z"),
+                                (GizmoMode::Turn, "Turn", "Yaw, pitch, roll. Ctrl snaps to 5°"),
                                 (GizmoMode::Both, "Both", "Arrows and rings"),
-                            ],
-                        );
+                            ];
+                            if compact {
+                                ui.menu_button("Gizmo", |ui| {
+                                    for (mode, name, tip) in modes {
+                                        if ui.selectable_value(&mut gizmo.mode, mode, name).on_hover_text(tip).clicked() {
+                                            ui.close();
+                                        }
+                                    }
+                                });
+                            } else {
+                                widgets::segmented(ui, &mut gizmo.mode, &modes);
+                            }
                         }
                         ui.separator();
                         show_menu(ui, scene_view, cam, &chord(Action::ToggleGuides));
-                        if theme::big_button(ui, "? Controls")
+                        if theme::big_button(ui, if compact { "?" } else { "? Controls" })
                             .on_hover_text("Mouse and keyboard controls")
                             .clicked()
                         {
@@ -1138,9 +1213,13 @@ fn viewport_toolbar(
                         }
                     });
                 });
+            if (rest.height() < 260. || rest.width() < 680.) && ed.hover.0.is_none()
+                && preview_text(&ed.preview, &add_key).is_none_or(|(_, ok)| ok) {
+                return;
+            }
             let (text, colour) = match preview_text(&ed.preview, &add_key) {
                 Some((_, true)) if let Some(trial) = ed.project.trial.as_ref().and_then(|t| t.current(&ed.sel, &ed.doc)) => (
-                    format!("Preview only · {} · Assign or keep the original in the inspector", camera_name(trial.follow)),
+                    format!("Preview only · {}", camera_name(trial.follow)),
                     WARN,
                 ),
                 Some((_, ok)) if let Some((_, name, _)) = &watched => {
@@ -1197,7 +1276,8 @@ fn viewport_toolbar(
             };
             ui.add_space(4.0);
             egui::Frame::new()
-                .fill(theme::tint(theme::S0, 200))
+                // Nearly solid: over a bright map more shows through than the number says.
+                .fill(theme::tint(theme::S0, 250))
                 .corner_radius(6)
                 .inner_margin(egui::Margin::symmetric(8, 3))
                 .show(ui, |ui| {
@@ -1299,27 +1379,13 @@ fn outliner(
 ) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        ui.selectable_value(tab, LeftTab::Shots, "Shot list");
-        let label = match tab {
-            LeftTab::Highlights => "Highlights",
-            _ => "Match",
-        };
-        ui.menu_button(label, |ui| {
-            for (page, title) in [
-                (LeftTab::Match, "Rounds & players"),
-                (LeftTab::Highlights, "Highlights"),
-            ] {
-                if ui.selectable_value(tab, page, title).clicked() {
-                    ui.close();
-                }
-            }
-        });
+        ui.spacing_mut().item_spacing.x = 2.;
+        ui.selectable_value(tab, LeftTab::Shots, "Shots");
+        ui.selectable_value(tab, LeftTab::Highlights, "Highlights");
+        ui.selectable_value(tab, LeftTab::Match, "Match");
     });
     ui.add_space(2.0);
     ui.separator();
-    if *tab == LeftTab::Shots {
-        ui.menu_button("+ Add shot", |ui| add_shot_menu(ui, tl, playback, ed));
-    }
     egui::ScrollArea::vertical()
         .id_salt(*tab as u8)
         .auto_shrink([false, false])
@@ -2073,7 +2139,7 @@ fn nothing_selected(ui: &mut egui::Ui, loaded: bool, bindings: &Bindings) {
         ui.add_space(4.0);
         ui.weak(if loaded {
             format!(
-                "Frame a shot and press {} to add a key, or pick a player in the Shots tab for a POV shot.",
+                "Frame a shot and press {} to add a key, or pick a player from + Shot for a POV shot.",
                 bindings.chords_label(Action::AddKeyframe)
             )
         } else {
@@ -2340,20 +2406,8 @@ fn shot_inspector(
                     {
                         *t = Tick::from_int(v);
                     }
-                    let mark =
-                        shot_bounds.and_then(|b| editor::mark_tick(&shot, playback.tick, b, out));
-                    if ui
-                        .add_enabled(mark.is_some(), egui::Button::new(format!("Set {label}")))
-                        .on_hover_text(format!("Mark {label} at tick {}", playback.tick.round()))
-                        .on_disabled_hover_text(
-                            "Choose a tick inside this player's life, with In before Out.",
-                        )
-                        .clicked()
-                        && let Some(tick) = mark
-                    {
+                    if let Some(tick) = shot_tools::mark(ui, &shot, playback, shot_bounds, out) {
                         *t = tick;
-                        playback.playing = false;
-                        playback.tick = tick;
                     }
                     ui.weak(shot_time(tl, rate, *t));
                 });
@@ -2979,16 +3033,29 @@ fn demo_info(ui: &mut egui::Ui, tl: Option<&Timeline>, status: &DemoStatus, mode
     player_models(ui, models);
 }
 
+/// The demo's map, for its chip and popover.
+#[derive(Clone, Copy)]
+struct ShownMap<'a> {
+    /// The demo's name for it; `None` without a demo.
+    name: Option<&'a str>,
+    status: &'a MapStatus,
+    textures: &'a MapTextures,
+}
+
 /// The Map chip's popover.
 fn map_info(
     ui: &mut egui::Ui,
-    map: &MapStatus,
+    shown: ShownMap,
     cfg: &AppConfig,
     import: &mut MapImport,
     windows: &mut Windows,
     scene_view: &mut SceneView,
-    textures: &MapTextures,
 ) {
+    let ShownMap {
+        name,
+        status: map,
+        textures,
+    } = shown;
     match map {
         MapStatus::NoDemo => {
             ui.weak("Waiting for a demo.");
@@ -3008,7 +3075,7 @@ fn map_info(
                     dir.display()
                 ));
             }
-            import_row(ui, import, cfg, map_name);
+            import_row(ui, import, cfg, map_name, false);
         }
         MapStatus::Loading { path, .. } => {
             ui.horizontal(|ui| {
@@ -3020,9 +3087,16 @@ fn map_info(
             ui.label(format!("Loaded {}", path.display()));
             ui.separator();
             map_textures(ui, scene_view, textures);
+            if let Some(name) = name {
+                ui.separator();
+                import_row(ui, import, cfg, name, true);
+            }
         }
         MapStatus::Failed { path, error } => {
             ui.colored_label(ERROR, format!("{} failed: {error}", path.display()));
+            if let Some(name) = name {
+                import_row(ui, import, cfg, name, true);
+            }
         }
     }
 }
@@ -3047,9 +3121,14 @@ fn status_chips(
         demo_info(ui, tl, status, models)
     });
     if tl.is_some() || !matches!(map, MapStatus::NoDemo) {
-        let (text, dot) = map_chip(map, tl);
+        let shown = ShownMap {
+            name: tl.map(|t| t.info.map_name.as_str()),
+            status: map,
+            textures,
+        };
+        let (text, dot) = map_chip(shown);
         let chip = widgets::chip_popover(ui, "map", &text, dot, open == Some(Chip::Map), |ui| {
-            map_info(ui, map, cfg, import, windows, scene_view, textures)
+            map_info(ui, shown, cfg, import, windows, scene_view)
         });
         onboarding::anchor(ui.ctx(), onboarding::Anchor::MapChip, chip);
     }
@@ -3110,12 +3189,15 @@ fn demo_chip(status: &DemoStatus, tl: Option<&Timeline>) -> (String, widgets::Do
 }
 
 /// The Map chip's text and dot.
-fn map_chip(map: &MapStatus, tl: Option<&Timeline>) -> (String, widgets::Dot) {
+fn map_chip(map: ShownMap) -> (String, widgets::Dot) {
     use widgets::Dot;
-    let name = tl.map_or("Map", |t| t.info.map_name.as_str());
-    match map {
+    let name = map.name.unwrap_or("Map");
+    match map.status {
         MapStatus::NoDemo => ("Map".to_owned(), Dot::Off),
         MapStatus::Loading { .. } => (format!("{name} · loading"), Dot::Busy),
+        MapStatus::Loaded { .. } if map.textures.is_outdated() => {
+            (format!("{name} · outdated"), Dot::Warn)
+        }
         MapStatus::Loaded { .. } => (name.to_owned(), Dot::Ok),
         MapStatus::NotFound { .. } | MapStatus::NotConfigured => {
             (format!("{name} · no map"), Dot::Warn)
@@ -3195,6 +3277,13 @@ fn map_textures(ui: &mut egui::Ui, scene_view: &mut SceneView, textures: &MapTex
                 c.bytes as f64 / 1048576.0,
                 c.seconds
             ));
+            if c.outdated {
+                ui.colored_label(WARN, "CS2 changed this map after it was imported")
+                    .on_hover_text(
+                        "Its light and some of its colours are less exact until you import it \
+                         again.",
+                    );
+            }
             if c.unresolved > 0 {
                 ui.weak(format!(
                     "{} surfaces whose material isn't known yet",
@@ -3845,7 +3934,7 @@ enum RenderTab {
     Advanced,
 }
 
-/// What "Start render" records: the ticked paths (indices) and POV shots.
+/// What recording the queue uses: the checked paths (indices) and player shots.
 /// The selected path or shot as a checklist's scope: what Test look and
 /// Render selected record (the selected shot, else the active path; ticked
 /// or not, `record::render_scope`).
@@ -4365,15 +4454,50 @@ fn render_panel(
     }
 
     let (scope, shots) = queued(&ed.doc);
+    let count = scope.len() + shots.len();
+    widgets::segmented(
+        ui,
+        &mut windows.selected_only,
+        &[
+            (
+                true,
+                "Selected shot",
+                "Record just the current take, without changing the queue",
+            ),
+            (
+                false,
+                &format!("Queue ({count})"),
+                "Record checked takes in shot-list order",
+            ),
+        ],
+    );
+    let single = windows.selected_only;
+    let (test_scope, test_shots) = selected_scope(&ed.doc, &ed.sel);
     let in_scope: Vec<CameraPath> = scope.iter().map(|&i| ed.doc.paths[i].clone()).collect();
-    let estimate = scope_estimate(&ed.doc.render, rate, &in_scope, &shots);
-    let seconds = queue_seconds(rate, &in_scope, &shots);
+    let one_path = test_scope
+        .first()
+        .map_or(&[][..], |&i| std::slice::from_ref(&ed.doc.paths[i]));
+    let queued_estimate = scope_estimate(&ed.doc.render, rate, &in_scope, &shots);
+    let one_estimate = scope_estimate(&ed.doc.render, rate, one_path, &test_shots);
+    let (estimate, seconds, counts) = if single {
+        (
+            one_estimate,
+            queue_seconds(rate, one_path, &test_shots),
+            (one_path.len(), test_shots.len()),
+        )
+    } else {
+        (
+            queued_estimate,
+            queue_seconds(rate, &in_scope, &shots),
+            (scope.len(), shots.len()),
+        )
+    };
     let reshade = match crate::reshade_setup::shown(ui.ctx()) {
         crate::reshade_setup::Status::Working => None,
         crate::reshade_setup::Status::Installed(_) => Some(true),
         crate::reshade_setup::Status::Missing(_) => Some(false),
     };
-    let check = |scope: &[usize], shots: &[PovShot]| {
+    let check = |scope: &[usize], shots: &[PovShot], estimate: Option<(u64, usize)>| {
         render_checklist(&CheckInput {
             rate,
             demo_ready,
@@ -4397,11 +4521,17 @@ fn render_panel(
             game_reshade_ini: rec.env.game_reshade_ini.as_deref(),
         })
     };
-    let mut items = check(&scope, &shots);
-    // Test look of the selection is checked for it alone: other paths and
-    // shots, ticked or not, never block it (`look_test::blocked_reason`).
-    let (test_scope, test_shots) = selected_scope(&ed.doc, &ed.sel);
-    let mut test_items = check(&test_scope, &test_shots);
+    let mut items = check(&scope, &shots, queued_estimate);
+    // Keep the two checklists separate: Test all looks always uses the queue.
+    let mut test_items = check(&test_scope, &test_shots, one_estimate);
+    if single {
+        test_items.extend(crate::wall_check::checklist(
+            &ed.wall,
+            &ed.doc.paths,
+            &test_scope,
+            rate,
+        ));
+    }
     items.extend(crate::wall_check::checklist(
         &ed.wall,
         &ed.doc.paths,
@@ -4422,13 +4552,17 @@ fn render_panel(
         test_items.push(line);
     }
 
+    // The buttons never scroll. A long list of problems does, so the tabs and
+    // settings keep some room.
+    let list = checks_height(ui.available_height());
     egui::Panel::bottom("render-footer")
         .resizable(false)
         .show(ui, |ui| {
             render_footer(
                 ui,
+                list,
                 (&items, &test_items),
-                (scope.len(), shots.len()),
+                counts,
                 seconds,
                 playback,
                 windows,
@@ -4469,7 +4603,10 @@ fn render_panel(
     );
     ui.data_mut(|d| d.insert_temp(id, tab));
     ui.add_space(6.0);
-    egui::ScrollArea::vertical().show(ui, |ui| {
+    // Never over the footer: egui's least height is 64, more than a small
+    // window leaves here.
+    let rest = egui::ScrollArea::vertical().min_scrolled_height(0.);
+    rest.show(ui, |ui| {
         let r = &mut ed.doc.render;
         match tab {
             RenderTab::Output => {
@@ -4520,12 +4657,33 @@ fn renderer_column(
     }
 }
 
+/// The most height the Record column's list of checks takes, of the `column`'s
+/// height below its switches: what the footer's buttons (about 160) and the
+/// tabs with a little of the settings (110) leave, but at least two lines. In a
+/// column too short for that the settings go first, then the second line.
+fn checks_height(column: f32) -> f32 {
+    (column - 270.).max((column - 170.).clamp(24., 48.))
+}
+
+/// `rows` as high as they are, scrolling only above `limit`. In a panel that
+/// is as high as what it holds, a plain `ScrollArea` takes the panel's last
+/// height as its limit, so neither would ever grow.
+fn checks_list(ui: &mut egui::Ui, limit: f32, rows: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt("record-checks")
+        .max_height(limit)
+        .min_scrolled_height(limit)
+        .show(ui, rows);
+}
+
 /// The sticky footer: one line that says whether the queue is ready (the
-/// checks open on demand), every problem with its Fix, Start and Export.
+/// checks open on demand), every problem with its Fix (at most `list` high,
+/// then they scroll), Start and Export.
 #[allow(clippy::too_many_arguments)]
 fn render_footer(
     ui: &mut egui::Ui,
-    (items, test_items): (&[CheckItem], &[CheckItem]),
+    list: f32,
+    (queue_items, test_items): (&[CheckItem], &[CheckItem]),
     (paths, shots): (usize, usize),
     seconds: f64,
     playback: &mut Playback,
@@ -4539,6 +4697,14 @@ fn render_footer(
     let dot_row = |ui: &mut egui::Ui, dot: widgets::Dot| {
         let (r, _) = ui.allocate_exact_size(vec2(10.0, 16.0), Sense::hover());
         ui.painter().circle_filled(r.center(), 3.5, dot.color());
+    };
+    let single = windows.selected_only;
+    let items = if single { test_items } else { queue_items };
+    let caption = if single {
+        "Record selected in CS2".to_string()
+    } else {
+        let n = paths + shots;
+        format!("Record {n} shot{} in CS2", if n == 1 { "" } else { "s" })
     };
     let blocked = items.iter().any(CheckItem::blocks);
     let warned = items.iter().any(|i| i.dot != widgets::Dot::Ok);
@@ -4580,40 +4746,46 @@ fn render_footer(
         },
     );
     ui.data_mut(|d| d.insert_temp(open_id, open));
-    if open && let Some(ok) = ok_summary(items) {
-        ui.horizontal(|ui| {
-            dot_row(ui, widgets::Dot::Ok);
-            ui.add(egui::Label::new(egui::RichText::new(ok).weak()).wrap());
+    let summary = if open { ok_summary(items) } else { None };
+    // Nothing to list: no empty line between the status and the button.
+    if warned || summary.is_some() {
+        checks_list(ui, list, |ui| {
+            if let Some(ok) = summary {
+                ui.horizontal(|ui| {
+                    dot_row(ui, widgets::Dot::Ok);
+                    ui.add(egui::Label::new(egui::RichText::new(ok).weak()).wrap());
+                });
+            }
+            // Problems always show, each with its Fix.
+            for item in items.iter().filter(|i| i.dot != widgets::Dot::Ok) {
+                egui::Sides::new().shrink_left().wrap().show(
+                    ui,
+                    |ui| {
+                        // A path short of keys breathes until it has enough.
+                        if matches!(item.fix, Some(Fix::ShowPath(_))) {
+                            let a = theme::breathe(ui);
+                            ui.scope(|ui| {
+                                ui.set_opacity(a);
+                                dot_row(ui, item.dot);
+                            });
+                        } else {
+                            dot_row(ui, item.dot);
+                        }
+                        let r = ui.label(&item.text);
+                        if let Some(t) = &item.tip {
+                            r.on_hover_text(t);
+                        }
+                    },
+                    |ui| {
+                        if let Some(f) = item.fix
+                            && ui.button(f.label()).clicked()
+                        {
+                            fix = Some(f);
+                        }
+                    },
+                );
+            }
         });
-    }
-    // Problems always show, each with its Fix.
-    for item in items.iter().filter(|i| i.dot != widgets::Dot::Ok) {
-        egui::Sides::new().shrink_left().wrap().show(
-            ui,
-            |ui| {
-                // A path short of keys breathes until it has enough.
-                if matches!(item.fix, Some(Fix::ShowPath(_))) {
-                    let a = theme::breathe(ui);
-                    ui.scope(|ui| {
-                        ui.set_opacity(a);
-                        dot_row(ui, item.dot);
-                    });
-                } else {
-                    dot_row(ui, item.dot);
-                }
-                let r = ui.label(&item.text);
-                if let Some(t) = &item.tip {
-                    r.on_hover_text(t);
-                }
-            },
-            |ui| {
-                if let Some(f) = item.fix
-                    && ui.button(f.label()).clicked()
-                {
-                    fix = Some(f);
-                }
-            },
-        );
     }
     match fix {
         Some(Fix::OpenDemo) => {
@@ -4654,26 +4826,31 @@ fn render_footer(
             let w = ui.available_width();
             theme::primary_button_sized(
                 ui,
-                egui::RichText::new("Start render in CS2").font(theme::semibold(15.0)),
+                egui::RichText::new(caption).font(theme::semibold(15.0)),
                 vec2(w, theme::BUTTON_HEIGHT + 8.0),
             )
         })
         .inner
-        .on_hover_text(format!(
-            "One CS2 launch through HLAE (windowed {size}, -insecure) records the ticked paths \
-             and POV shots in tick order, each into its own folder, and checks each one"
-        ))
+        .on_hover_text(if single {
+            format!("Record only the selection through HLAE (windowed {size}, -insecure). Queue ticks stay as they are.")
+        }else{
+            format!("One CS2 launch through HLAE (windowed {size}, -insecure) records the checked shots in shot-list order, each into its own folder, and checks each one")
+        })
         .on_disabled_hover_text("Fix the red lines above first");
     onboarding::anchor(ui.ctx(), onboarding::Anchor::RenderFooter, start.rect);
     if start.clicked() {
-        rec.request(RenderScope::Queued);
+        rec.request(if single {
+            RenderScope::Selected
+        } else {
+            RenderScope::Queued
+        });
     }
     if let Some(scope) = crate::look_test::buttons(
         ui,
-        (items, test_items),
+        (queue_items, test_items),
         rec.env.ffmpeg.is_some(),
         ed.sel.active_shot(&ed.doc).is_some() || ed.sel.active(&ed.doc).is_some(),
-        paths + shots > 0,
+        ed.doc.paths.iter().any(|p| !p.left_out) || ed.doc.shots.iter().any(|s| !s.left_out),
     ) {
         rec.tests.start(scope, &mut rec.start);
     }
@@ -5132,8 +5309,15 @@ fn preset_save_row(ui: &mut egui::Ui, user: &mut UserSettingsFile, r: &RenderSet
 }
 
 /// Export the demo's map from CS2 with Source2Viewer-CLI (`map_import`),
-/// with progress, Cancel and the last failure.
-fn import_row(ui: &mut egui::Ui, import: &mut MapImport, cfg: &AppConfig, map_name: &str) {
+/// with progress, Cancel and the last failure. `again`: the map folder has the
+/// map, and the new one takes its place.
+fn import_row(
+    ui: &mut egui::Ui,
+    import: &mut MapImport,
+    cfg: &AppConfig,
+    map_name: &str,
+    again: bool,
+) {
     if let Some(p) = import.progress() {
         ui.horizontal(|ui| {
             ui.spinner();
@@ -5171,20 +5355,39 @@ fn import_row(ui: &mut egui::Ui, import: &mut MapImport, cfg: &AppConfig, map_na
     }
     let label = if failed.is_some() {
         "Try again"
+    } else if again {
+        "Import again"
     } else {
         "Import from CS2"
+    };
+    let then = if again {
+        "then show it instead of this one, which stays in use until then"
+    } else {
+        "then load it"
     };
     if ui
         .button(label)
         .on_hover_text(format!(
             "Export {map_name}'s geometry from your CS2 install with Source2Viewer-CLI into \
-             the map folder, then load it. It takes a minute or two and is stopped above {} \
-             of memory.",
+             the map folder, {then}. It takes a minute or two and is stopped above {} of \
+             memory.",
             gib(MEMORY_CAP)
         ))
         .clicked()
     {
-        import.start(&cfg.0, map_name);
+        if again {
+            import.start_again(&cfg.0, map_name);
+        } else {
+            import.start(&cfg.0, map_name);
+        }
+    }
+    if let Some((_, kept)) = import.kept.as_ref().filter(|(m, _)| m == map_name) {
+        ui.weak(format!(
+            "Sightline can't tell where your earlier map file came from, so it is still in the \
+             map folder as {} ({:.0} MB)",
+            kept.file,
+            kept.bytes as f64 / 1e6
+        ));
     }
 }
 
@@ -6416,28 +6619,24 @@ fn render_prompt(ctx: &egui::Context, ed: &mut Editor, rec: &mut Recording) {
                 "Render all ({})",
                 scope_words(ed.doc.paths.len(), ed.doc.shots.len())
             ),
-            RenderScope::Selected => "Render in CS2".to_owned(),
+            RenderScope::Selected => "Record selected in CS2".to_owned(),
         });
-        ui.label(
-            "What the take shows besides the scene. Saved with the project; paths and \n shots with their own visuals keep theirs.",
-        );
+        ui.label("Shots with their own look keep it.");
         ui.add_space(4.0);
         let presets = rec.user.settings.all_visual_presets();
-        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
-            preset_chips(ui, &mut ed.doc.render.visuals, &presets);
-            ui.add_space(4.0);
-            visual_options(
-                ui,
-                &mut ed.doc.render.visuals,
-                "prompt",
-                LookFor::Project,
-            );
-        });
+        let max_height = (ctx.content_rect().height() - 200.).clamp(80., 420.);
+        egui::ScrollArea::vertical()
+            .max_height(max_height)
+            .show(ui, |ui| {
+                preset_chips(ui, &mut ed.doc.render.visuals, &presets);
+                ui.add_space(4.0);
+                visual_options(ui, &mut ed.doc.render.visuals, "prompt", LookFor::Project);
+            });
         ui.add_space(4.0);
         ui.checkbox(&mut ask, "Show these options before every render");
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if theme::primary_button(ui, "Render")
+            if theme::primary_button(ui, "Record in CS2")
                 .on_hover_text("Start CS2 through HLAE and record")
                 .clicked()
             {
@@ -6738,26 +6937,46 @@ fn key_inspector(
     let before = key.rot.to_euler();
     let mut angles = before;
     let mut fov = key.fov;
+    let compact = ui.available_width() >= 232.;
     egui::Grid::new("key-grid")
-        .num_columns(2)
+        .num_columns(if compact { 4 } else { 2 })
         .spacing([8.0, 4.0])
         .show(ui, |ui| {
+            let offset = format!("+{}", fmt_time(rate.seconds(key.tick - first.0)));
             ui.label("Tick");
-            ui.horizontal(|ui| {
-                ui.add(egui::DragValue::new(&mut tick).speed(0.5));
-                ui.weak(format!("+{}", fmt_time(rate.seconds(key.tick - first.0))));
-            });
-            ui.end_row();
-            for (label, v) in ["X", "Y", "Z"].into_iter().zip(&mut pos) {
-                ui.label(label);
-                ui.add(egui::DragValue::new(v).speed(1.0).max_decimals(2));
+            if compact {
+                ui.add(egui::DragValue::new(&mut tick).speed(0.5))
+                    .on_hover_text(offset);
+            } else {
+                ui.horizontal(|ui| {
+                    ui.add(egui::DragValue::new(&mut tick).speed(0.5));
+                    ui.weak(offset);
+                });
                 ui.end_row();
             }
-            for (label, v) in [
+            let mut lens = |ui: &mut egui::Ui| {
+                ui.label("FOV");
+                ui.add(
+                    egui::DragValue::new(&mut fov)
+                        .speed(0.25)
+                        .range(1.0..=179.0)
+                        .clamp_existing_to_range(false)
+                        .max_decimals(2)
+                        .suffix("°"),
+                );
+                ui.end_row();
+            };
+            let xyz = ["X", "Y", "Z"].into_iter().zip(&mut pos);
+            let turns = [
                 ("Pitch", &mut angles.pitch),
                 ("Yaw", &mut angles.yaw),
                 ("Roll", &mut angles.roll),
-            ] {
+            ];
+            let coordinate = |ui: &mut egui::Ui, (label, v): (&str, &mut f64)| {
+                ui.label(label);
+                ui.add(egui::DragValue::new(v).speed(1.0).max_decimals(2));
+            };
+            let rotation = |ui: &mut egui::Ui, (label, v): (&str, &mut f64)| {
                 ui.label(label);
                 ui.add(
                     egui::DragValue::new(v)
@@ -6766,17 +6985,23 @@ fn key_inspector(
                         .suffix("°"),
                 );
                 ui.end_row();
+            };
+            if compact {
+                lens(ui);
+                for (axis, turn) in xyz.zip(turns) {
+                    coordinate(ui, axis);
+                    rotation(ui, turn);
+                }
+            } else {
+                for axis in xyz {
+                    coordinate(ui, axis);
+                    ui.end_row();
+                }
+                for turn in turns {
+                    rotation(ui, turn);
+                }
+                lens(ui);
             }
-            ui.label("FOV");
-            ui.add(
-                egui::DragValue::new(&mut fov)
-                    .speed(0.25)
-                    .range(1.0..=179.0)
-                    .clamp_existing_to_range(false)
-                    .max_decimals(2)
-                    .suffix("°"),
-            );
-            ui.end_row();
         });
 
     let mut new = CameraKey { pos, fov, ..key };
@@ -7167,6 +7392,20 @@ pub fn controls(ui: &mut egui::Ui, bindings: &Bindings) {
         ("Fly faster", vec![format!("Hold {}", k(m.fast))]),
         ("Fly speed", vec!["Mouse wheel".into()]),
     ];
+    let timeline: Vec<(&str, Vec<String>)> = vec![
+        ("Scroll tracks", vec!["Mouse wheel".into()]),
+        (
+            "Pan in time",
+            vec!["Shift+wheel".into(), "Middle drag".into()],
+        ),
+        (
+            "Zoom at pointer",
+            vec!["Alt+wheel".into(), "Ctrl+wheel".into()],
+        ),
+        ("Scrub", vec!["Drag ruler".into()]),
+        ("Trim a shot", vec!["Drag either end".into()]),
+        ("Resize timeline", vec!["Drag top edge".into()]),
+    ];
     let keys: Vec<(&str, Vec<String>)> = vec![
         ("Select a keyframe", vec!["Click".into()]),
         (
@@ -7238,6 +7477,7 @@ pub fn controls(ui: &mut egui::Ui, bindings: &Bindings) {
             &keys,
             CONTROL_GROUPS[1].1,
         );
+        group(&mut right[0], "Timeline", &timeline, &[]);
         group(&mut right[0], CONTROL_GROUPS[2].0, &[], CONTROL_GROUPS[2].1);
         group(&mut right[0], CONTROL_GROUPS[3].0, &[], CONTROL_GROUPS[3].1);
     });
@@ -7269,6 +7509,76 @@ fn key_cap(ui: &mut egui::Ui, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Record column's buttons stay whole under any number of checks, and
+    /// the list grows back after it was short (a `ScrollArea` around all of it
+    /// kept the panel at its first height).
+    #[test]
+    fn the_record_buttons_never_scroll() {
+        const BUTTONS: f32 = 150.;
+        for column in [190., 260., 320., 480., 800.] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(300., column));
+            // From no checks to many and back, as problems come and go.
+            for rows in [0, 3, 100, 1, 0] {
+                let (mut footer, mut buttons, mut list) =
+                    (Rect::NOTHING, Rect::NOTHING, Rect::NOTHING);
+                for _ in 0..4 {
+                    let input = egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    };
+                    let mut out = ctx.run_ui(input, |ui| {
+                        let limit = checks_height(ui.available_height());
+                        let panel = egui::Panel::bottom("render-footer").resizable(false);
+                        footer = panel
+                            .show(ui, |ui| {
+                                list = Rect::NOTHING;
+                                if rows > 0 {
+                                    let shown = ui.scope(|ui| {
+                                        checks_list(ui, limit, |ui| {
+                                            for _ in 0..rows {
+                                                ui.label("A problem");
+                                            }
+                                        })
+                                    });
+                                    list = shown.response.rect;
+                                }
+                                let size = vec2(ui.available_width(), BUTTONS);
+                                buttons = ui.allocate_exact_size(size, Sense::hover()).0;
+                            })
+                            .response
+                            .rect;
+                    });
+                    out.textures_delta.clear();
+                }
+                let at = format!("{rows} rows in {column}: {footer:?} {buttons:?} {list:?}");
+                assert!(screen.contains_rect(buttons), "{at}");
+                assert!(footer.contains_rect(buttons), "{at}");
+                if rows > 0 {
+                    assert!(list.top() >= 0. && list.bottom() <= buttons.top(), "{at}");
+                    assert!(list.height() <= checks_height(column) + 1., "{at}");
+                }
+                if rows == 3 && column >= 480. {
+                    assert!(list.height() > 40., "{at}");
+                }
+                if rows == 100 {
+                    assert!(list.height() > checks_height(column) - 2., "{at}");
+                }
+            }
+        }
+    }
+
+    /// However tall the timeline was dragged, the Render column keeps room for
+    /// its buttons; the editor's own limit is unchanged.
+    #[test]
+    fn a_tall_timeline_leaves_the_render_column_its_buttons() {
+        assert_eq!(timeline_height(Some(900.), 1080., 960., true), Some(540.));
+        assert_eq!(timeline_height(Some(900.), 1080., 960., false), Some(740.));
+        assert_eq!(timeline_height(Some(200.), 1080., 960., true), Some(200.));
+        assert_eq!(timeline_height(None, 1080., 960., true), None);
+    }
 
     #[test]
     fn the_end_is_cut_only_when_the_body_is_turned_off() {

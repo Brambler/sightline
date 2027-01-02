@@ -34,6 +34,9 @@ pub struct Material {
     pub int_params: Vec<(String, i64)>,
     pub float_params: Vec<(String, f64)>,
     pub vector_params: Vec<(String, [f64; 4])>,
+    /// The `TEXCOORD` the shader reads the lightmap UV from, by the input
+    /// signature (`INSG`), research §41.3.
+    pub lightmap_semantic: Option<i64>,
 }
 
 /// How a material's surface is drawn, as VRF exports it to glTF.
@@ -74,7 +77,12 @@ impl Material {
         let data = res
             .block(b"DATA")
             .ok_or_else(|| Error::format("material has no DATA block"))?;
-        Ok(Self::from_kv3(&kv3::parse(data)?))
+        let mut out = Self::from_kv3(&kv3::parse(data)?);
+        out.lightmap_semantic = res
+            .block(b"INSG")
+            .and_then(|b| kv3::parse(b).ok())
+            .and_then(|v| lightmap_semantic(&v));
+        Ok(out)
     }
 
     pub fn from_kv3(data: &Value) -> Self {
@@ -113,7 +121,18 @@ impl Material {
                 .into_iter()
                 .filter_map(|(n, v)| Some((n, vector4(&v)?)))
                 .collect(),
+            lightmap_semantic: None,
         }
+    }
+
+    /// Whether it is drawn just in front of the surface it lies on: VRF's
+    /// `IsOverlay` and `hasDepthBias` (`RenderMaterial.cs`).
+    pub fn lies_on_a_surface(&self) -> bool {
+        self.int_attributes
+            .iter()
+            .any(|(n, v)| n == "overlay" && *v == 1)
+            || self.int_param("F_DEPTH_BIAS") == 1
+            || self.int_param("F_DEPTHBIAS") == 1
     }
 
     /// The texture bound to `param`, if any.
@@ -163,7 +182,7 @@ impl Material {
     }
 
     /// The shader's file name without `.vfx`.
-    fn shader_stem(&self) -> &str {
+    pub fn shader_stem(&self) -> &str {
         let file = self.shader.rsplit(['/', '\\']).next().unwrap_or("");
         file.strip_suffix(".vfx").unwrap_or(file)
     }
@@ -220,6 +239,17 @@ impl Material {
                 .map_or([1.0; 3], |v| [v[0], v[1], v[2]]),
         }
     }
+}
+
+/// The `TEXCOORD` index of `vLightmapUV` (or `vLightmapUVW`) in an input
+/// signature.
+fn lightmap_semantic(signature: &Value) -> Option<i64> {
+    signature.items("m_elems").iter().find_map(|e| {
+        let text = |k: &str| e.get(k).and_then(Value::as_str).unwrap_or_default();
+        (text("m_pName").starts_with("vLightmapUV")
+            && text("m_pD3DSemanticName").eq_ignore_ascii_case("TEXCOORD"))
+        .then(|| e.get("m_nD3DSemanticIndex")?.as_i64())?
+    })
 }
 
 /// A KV3 vector (`m_value`): an array of up to four numbers.
@@ -325,6 +355,25 @@ mod tests {
         let surface = m.surface();
         assert_eq!(surface.alpha, Alpha::Mask(0.25));
         assert_eq!(surface.tint, [0.5, 1.0, 0.25]);
+    }
+
+    #[test]
+    fn the_input_signature_names_the_lightmap_uv() {
+        let elem = |name: &str, semantic: &str, index: i64| {
+            obj(&[
+                ("m_pName", Value::String(name.into())),
+                ("m_pD3DSemanticName", Value::String(semantic.into())),
+                ("m_nD3DSemanticIndex", Value::Int(index)),
+            ])
+        };
+        let signature = |elems| obj(&[("m_elems", Value::Array(elems))]);
+        let both = signature(vec![
+            elem("vTexCoord", "TEXCOORD", 0),
+            elem("vLightmapUV", "TEXCOORD", 3),
+        ]);
+        assert_eq!(lightmap_semantic(&both), Some(3));
+        let none = signature(vec![elem("vTexCoord", "TEXCOORD", 0)]);
+        assert_eq!(lightmap_semantic(&none), None);
     }
 
     fn with_ints(shader: &str, ints: &[(&str, i64)]) -> Material {

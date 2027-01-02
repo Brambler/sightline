@@ -415,6 +415,62 @@ impl Timeline {
         ))
     }
 
+    /// The smallest match that [`Self::is_wingman`], for tests.
+    #[doc(hidden)]
+    pub fn two_against_two() -> Self {
+        let sample = |player: u16| PlayerSample {
+            player,
+            team: if player < 2 { Team::T } else { Team::Ct },
+            alive: true,
+            pos: [0.0; 3],
+            pitch: 0.0,
+            yaw: 0.0,
+            body_yaw: 0.0,
+            agent: NO_AGENT,
+            weapon: crate::weapon::NO_WEAPON,
+            crouched: false,
+            airborne: false,
+            eye_height: STANDING_EYE,
+        };
+        let player = |i| Player {
+            name: format!("Player {i}"),
+            steamid: None,
+            crosshair: None,
+        };
+        let round = RoundSpan {
+            num: 1,
+            start_tick: None,
+            freeze_end_tick: Some(1),
+            end_tick: 2,
+            official_end_tick: None,
+            winner: Team::T,
+        };
+        Self::new(
+            DemoInfo::default(),
+            (0..4).map(player).collect(),
+            (0..4).map(|p| (1, sample(p))).collect(),
+            vec![],
+            vec![],
+            vec![round],
+        )
+    }
+
+    /// Whether the match is two against two, as Wingman is: no side ever
+    /// starts a round with more. The demo's header doesn't name the mode.
+    pub fn is_wingman(&self) -> bool {
+        let mut poses = Vec::new();
+        let mut most = 0;
+        for r in &self.rounds {
+            let live = r.freeze_end_tick.or(r.start_tick).unwrap_or(r.end_tick);
+            self.players_at(Tick::from_int(live), &mut poses);
+            for team in [Team::T, Team::Ct] {
+                let n = poses.iter().filter(|p| p.alive && p.team == team).count();
+                most = most.max(n);
+            }
+        }
+        (1..=2).contains(&most)
+    }
+
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
@@ -769,6 +825,36 @@ mod tests {
             vec![],
             vec![],
         )
+    }
+
+    #[test]
+    fn two_against_two_is_wingman() {
+        let of = |each: u16| {
+            let mut rows = Vec::new();
+            for tick in [0, 100, 200] {
+                for p in 0..each * 2 {
+                    let mut row = s(p, 0.0, 0.0, tick < 200 || p == 0);
+                    row.team = if p < each { Team::T } else { Team::Ct };
+                    rows.push((tick, row));
+                }
+            }
+            // The first round's start isn't in the demo, and few are alive.
+            let round = |live, end| RoundSpan {
+                num: 1,
+                start_tick: None,
+                freeze_end_tick: live,
+                end_tick: end,
+                official_end_tick: None,
+                winner: Team::T,
+            };
+            let rounds = vec![round(None, 200), round(Some(100), 200)];
+            let names = players(usize::from(each) * 2);
+            Timeline::new(DemoInfo::default(), names, rows, vec![], vec![], rounds)
+        };
+        assert!(of(1).is_wingman() && of(2).is_wingman());
+        assert!(!of(3).is_wingman() && !of(5).is_wingman());
+        assert!(!timeline(vec![]).is_wingman(), "nothing known");
+        assert!(Timeline::two_against_two().is_wingman());
     }
 
     fn at(tl: &Timeline, t: f64) -> Vec<PlayerPose> {

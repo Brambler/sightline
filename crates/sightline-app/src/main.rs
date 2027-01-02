@@ -41,6 +41,7 @@ mod locomotion;
 mod log_file;
 mod look_test;
 mod map_import;
+mod map_look;
 mod map_mesh;
 mod map_textures;
 mod markdown;

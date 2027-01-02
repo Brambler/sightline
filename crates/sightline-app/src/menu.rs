@@ -64,6 +64,10 @@ pub struct Windows {
     pub outliner: bool,
     pub properties: bool,
     pub timeline: bool,
+    /// Temporarily hide editing panels without losing View menu choices.
+    pub focus: bool,
+    /// CS2 recording scope, independent of the queue checkboxes.
+    pub selected_only: bool,
     /// Edit (outliner and inspector) or Render (queue and settings).
     pub workspace: Workspace,
     /// A status chip whose popover should open on the next frame.
@@ -98,6 +102,8 @@ impl Default for Windows {
             outliner: true,
             properties: true,
             timeline: true,
+            focus: false,
+            selected_only: false,
             workspace: Workspace::Edit,
             open_chip: None,
             picked_lut: None,
@@ -120,12 +126,14 @@ impl Windows {
 
     /// Switch to the Render workspace.
     pub fn open_render(&mut self) {
+        self.focus = false;
         self.properties = true;
         self.workspace = Workspace::Render;
     }
 
     /// Switch to the Edit workspace.
     pub fn open_inspector(&mut self) {
+        self.focus = false;
         self.properties = true;
         self.workspace = Workspace::Edit;
     }
@@ -578,8 +586,16 @@ fn view_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
     }
     ui.separator();
     let w = &mut m.shell.windows;
-    ui.checkbox(&mut w.outliner, "Outliner");
-    ui.checkbox(&mut w.properties, "Properties");
+    if !w.rendering() {
+        ui.checkbox(&mut w.focus, "Focus");
+    }
+    let (left, right) = if w.rendering() {
+        ("Queue", "Render settings")
+    } else {
+        ("Shots panel", "Inspector")
+    };
+    ui.checkbox(&mut w.outliner, left);
+    ui.checkbox(&mut w.properties, right);
     ui.checkbox(&mut w.timeline, "Timeline");
     ui.separator();
     if ui
@@ -599,11 +615,19 @@ fn render_menu(ui: &mut egui::Ui, m: &mut MenuCtx) {
     if ui
         .add_enabled(
             g.one,
-            egui::Button::new(if g.shot {
-                "Render this POV shot"
-            } else {
-                "Render active path"
-            }),
+            egui::Button::new(
+                if m.ed
+                    .sel
+                    .active_shot(&m.ed.doc)
+                    .is_some_and(|s| s.is_follow())
+                {
+                    "Render this follow shot"
+                } else if g.shot {
+                    "Render this POV shot"
+                } else {
+                    "Render active path"
+                },
+            ),
         )
         .on_disabled_hover_text(g.why.clone().unwrap_or_default())
         .clicked()
@@ -871,6 +895,41 @@ pub fn unsaved_prompt(ctx: &egui::Context, shell: &mut Shell, project: &ProjectS
     }
     if let Some(a) = answer {
         shell.commands.write(AppCommand::Answer(a));
+    }
+}
+
+/// "Is this the same match?" when a demo opens for a project whose own demo
+/// can't be read.
+pub fn same_match_prompt(ctx: &egui::Context, shell: &mut Shell) {
+    if shell.guard.same_match.is_none() {
+        return;
+    }
+    let mut answer = None;
+    let modal = egui::Modal::new(Id::new("same-match")).show(ctx, |ui| {
+        ui.set_width(360.0);
+        ui.heading("Is this the same match?");
+        ui.label(
+            "Sightline can't read this project's demo. If this is a good copy of it, keep the \
+             project. For another match, start a new one.",
+        );
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if theme::primary_button(ui, "Keep the project").clicked() {
+                answer = Some(Some(true));
+            }
+            if ui.button("New project").clicked() {
+                answer = Some(Some(false));
+            }
+            if ui.button("Cancel").clicked() {
+                answer = Some(None);
+            }
+        });
+    });
+    if modal.should_close() && answer.is_none() {
+        answer = Some(None);
+    }
+    if let Some(a) = answer {
+        shell.commands.write(AppCommand::SameMatch(a));
     }
 }
 

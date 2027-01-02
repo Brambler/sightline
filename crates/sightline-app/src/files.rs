@@ -4,10 +4,14 @@
 //! Every way of asking for one of these (menu, toolbar, start screen,
 //! hotkeys, dropping a file, closing the window) sends an [`AppCommand`];
 //! [`run_commands`] is the only place that acts on them. Actions that would
-//! drop unsaved changes (New, Open, Exit) go through [`UnsavedGuard`]: the UI
+//! drop unsaved changes (New, Open, another demo, Exit) go through [`UnsavedGuard`]: the UI
 //! shows "Save changes?" and answers with [`AppCommand::Answer`]. Choosing
 //! Save writes the project and goes on only once the editor reports
 //! [`ProjectEvent::Saved`]; a failed or cancelled save drops the action.
+//!
+//! A project belongs to one match: opening another demo starts a new project
+//! ([`demo_for`]). Only when the project's own demo can't be read does
+//! Sightline ask whether the demo is a good copy of the same match.
 //!
 //! Dialogs are rfd's synchronous `FileDialog` (research §14), each run on
 //! its own thread so Bevy keeps drawing; the result comes back over a
@@ -40,7 +44,7 @@ use crate::map_import::MapImport;
 use crate::player_models::PlayerModels;
 use crate::project::{Document, with_extension};
 use crate::record::Recorder;
-use crate::settings::UserSettingsFile;
+use crate::settings::{UserSettingsFile, same_file};
 
 pub struct FilesPlugin;
 
@@ -102,6 +106,9 @@ pub enum AppCommand {
     Answer(Answer),
     /// The answer to "Stop it and close?".
     StopAndExit(bool),
+    /// The answer to "Is this the same match?": keep the project for the
+    /// demo, start a new one, or `None` to leave it all.
+    SameMatch(Option<bool>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,6 +306,8 @@ pub enum Then {
     New,
     Open(PathBuf),
     OpenDialog,
+    /// Open a demo of another match, in a new project.
+    OpenDemo(PathBuf),
     Exit,
     /// Close Sightline and run the downloaded update's installer.
     InstallUpdate,
@@ -309,7 +318,7 @@ impl Then {
     pub fn describe(&self) -> String {
         match self {
             Self::New => "starting a new project".into(),
-            Self::Open(p) => format!(
+            Self::Open(p) | Self::OpenDemo(p) => format!(
                 "opening {}",
                 p.file_stem()
                     .map_or_else(String::new, |s| s.to_string_lossy().into_owned())
@@ -333,6 +342,8 @@ pub struct UnsavedGuard {
     exit_as: Option<Document>,
     /// "A clip is being drawn. Stop it and close?" is open.
     pub stop: bool,
+    /// "Is this the same match?" is open, about this demo.
+    pub same_match: Option<PathBuf>,
     /// It was stopped, and Sightline closes once it has ended. The document
     /// as it was at that answer.
     stopping: Option<Document>,
@@ -341,7 +352,7 @@ pub struct UnsavedGuard {
 impl UnsavedGuard {
     /// A question about closing or saving is open.
     pub fn asks(&self) -> bool {
-        self.prompt.is_some() || self.stop
+        self.prompt.is_some() || self.stop || self.same_match.is_some()
     }
 }
 
@@ -441,6 +452,36 @@ fn file_hotkeys(
             _ => continue,
         };
         commands.write(cmd);
+    }
+}
+
+/// What opening a demo does to the open project.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DemoFor {
+    /// The project is for this demo, or had none yet: it stays.
+    Project,
+    /// The project's own demo can't be read, so this may be a good copy.
+    Ask,
+    /// Another match: a new project.
+    New,
+}
+
+/// What opening `demo` does to the project, which `holds` something (it has
+/// a file, or a camera), with `status` the demo that is open now.
+fn demo_for(status: &DemoStatus, holds: bool, demo: &Path) -> DemoFor {
+    let absolute = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    let (now, readable) = match status {
+        DemoStatus::NoDemo => return DemoFor::Project,
+        DemoStatus::Loading { path, .. } => (path, true),
+        DemoStatus::Ready { path, .. } => (path, status.recording_refusal().is_none()),
+        DemoStatus::Failed { path, .. } => (path, false),
+    };
+    if same_file(&absolute(now), &absolute(demo)) {
+        DemoFor::Project
+    } else if holds && !readable {
+        DemoFor::Ask
+    } else {
+        DemoFor::New
     }
 }
 
@@ -614,6 +655,19 @@ impl Doers<'_> {
                 self.windows.close_start_screen();
             }
             Then::OpenDialog => self.pick(PickFor::OpenProject),
+            Then::OpenDemo(p) => {
+                if self.demo_status.is_loading() {
+                    self.state.error("A demo is already loading.");
+                    return;
+                }
+                // An untouched new project already is one.
+                if self.state.file.is_some() || self.state.is_dirty(&self.doc) {
+                    self.new.write(NewProject);
+                }
+                // The last project's map; this demo's is found by its name.
+                self.cfg.0.map = None;
+                self.load_demo(p);
+            }
             Then::Exit => {
                 if self.guard.stopping.is_some() && self.exports.renderers.running() {
                     self.state.info(STOPPING);
@@ -775,6 +829,16 @@ impl Doers<'_> {
             self.state.error("A demo is already loading.");
             return;
         }
+        let holds =
+            self.state.file.is_some() || !self.doc.paths.is_empty() || !self.doc.shots.is_empty();
+        match demo_for(&self.demo_status, holds, &path) {
+            DemoFor::Project => self.load_demo(path),
+            DemoFor::Ask => self.guard.same_match = Some(path),
+            DemoFor::New => self.guarded(Then::OpenDemo(path)),
+        }
+    }
+
+    fn load_demo(&mut self, path: PathBuf) {
         self.demo.write(OpenDemo(path));
         self.windows.close_start_screen();
     }
@@ -836,6 +900,16 @@ fn run_commands(mut commands: MessageReader<AppCommand>, mut d: Doers) {
                     d.exports.renderers.stop();
                     d.guard.stopping = Some(d.doc.clone());
                     d.state.info(STOPPING);
+                }
+            }
+            AppCommand::SameMatch(keep) => {
+                let Some(demo) = d.guard.same_match.take() else {
+                    continue;
+                };
+                match keep {
+                    Some(true) => d.load_demo(demo),
+                    Some(false) => d.guarded(Then::OpenDemo(demo)),
+                    None => {}
                 }
             }
             AppCommand::InstallUpdate => d.guarded(Then::InstallUpdate),
@@ -962,6 +1036,221 @@ fn window_title(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sightline_core::CameraPath;
+    use sightline_demo::LoadSource;
+    use sightline_hlae::patch::PatchCheck;
+
+    fn ready(path: &str, source: LoadSource) -> DemoStatus {
+        DemoStatus::Ready {
+            path: path.into(),
+            source,
+            of: None,
+            seconds: 0.,
+            warning: None,
+            patch: PatchCheck::Current { patch: 1 },
+        }
+    }
+
+    fn failed(path: &str) -> DemoStatus {
+        DemoStatus::Failed {
+            path: path.into(),
+            error: "gone".into(),
+        }
+    }
+
+    /// The real file commands and New project; nothing reads a demo.
+    fn app(status: DemoStatus) -> App {
+        let nowhere = std::env::temp_dir().join("sightline-no-such-folder");
+        let engine = crate::addons::Engine::new(nowhere, None, None);
+        let mut app = App::new();
+        app.insert_resource(AppConfig(Config::default()))
+            .insert_resource(UserSettingsFile::load(None))
+            .insert_resource(crate::addons::AddonPage::new(engine))
+            .insert_resource(crate::renderer::tests::idle())
+            .insert_resource(status)
+            .init_resource::<FileDialogs>()
+            .init_resource::<UnsavedGuard>()
+            .init_resource::<ProjectState>()
+            .init_resource::<Document>()
+            .init_resource::<crate::project::History>()
+            .init_resource::<crate::editor::Selection>()
+            .init_resource::<crate::editor::Clipboard>()
+            .init_resource::<crate::camera::PathView>()
+            .init_resource::<Recorder>()
+            .init_resource::<MapImport>()
+            .init_resource::<CollisionImport>()
+            .init_resource::<PlayerModels>()
+            .init_resource::<crate::preview::Preview>()
+            .init_resource::<crate::bodies::CaptureJob>()
+            .init_resource::<crate::menu::Windows>()
+            .add_message::<AppCommand>()
+            .add_message::<ProjectEvent>()
+            .add_message::<OpenProject>()
+            .add_message::<NewProject>()
+            .add_message::<SaveProject>()
+            .add_message::<OpenDemo>()
+            .add_message::<AppExit>()
+            .add_systems(
+                Update,
+                (project_events, run_commands, crate::editor::new_project).chain(),
+            );
+        app.world_mut().write_message(NewProject);
+        app.update();
+        app.world_mut().resource_mut::<AppConfig>().0.map = Some("de_a.glb".into());
+        app
+    }
+
+    /// One camera path, saved as `file` or not saved at all.
+    fn with_path(app: &mut App, file: Option<&str>) {
+        let mut doc = app.world_mut().resource_mut::<Document>();
+        doc.paths.push(CameraPath::new("Path 1"));
+        let doc = doc.clone();
+        if let Some(f) = file {
+            let mut state = app.world_mut().resource_mut::<ProjectState>();
+            state.saved_to(Some(f.into()), &doc);
+        }
+    }
+
+    fn send(app: &mut App, c: AppCommand) {
+        app.world_mut().write_message(c);
+        app.update();
+    }
+
+    /// The demos asked for since the last look.
+    fn demos(app: &mut App) -> Vec<PathBuf> {
+        let mut m = app.world_mut().resource_mut::<Messages<OpenDemo>>();
+        m.drain().map(|d| d.0).collect()
+    }
+
+    /// Paths in the project, its file, and the map it asks for.
+    fn project(app: &App) -> (usize, Option<PathBuf>, bool) {
+        let w = app.world();
+        (
+            w.resource::<Document>().paths.len(),
+            w.resource::<ProjectState>().file.clone(),
+            w.resource::<AppConfig>().0.map.is_some(),
+        )
+    }
+
+    const A: &str = "C:/demos/a.dem";
+    const B: &str = "C:/demos/b.dem";
+
+    #[test]
+    fn a_demo_belongs_to_the_project_unless_it_is_another_match() {
+        let b = Path::new(B);
+        let ok = || ready(A, LoadSource::Cache);
+        for holds in [false, true] {
+            assert_eq!(demo_for(&DemoStatus::NoDemo, holds, b), DemoFor::Project);
+            assert_eq!(demo_for(&ok(), holds, b), DemoFor::New);
+            for same in [A, "C:/DEMOS/A.dem", "C:/demos/./a.dem"] {
+                if cfg!(windows) || same == A {
+                    let same = Path::new(same);
+                    assert_eq!(demo_for(&ok(), holds, same), DemoFor::Project);
+                    assert_eq!(demo_for(&failed(A), holds, same), DemoFor::Project);
+                }
+            }
+        }
+        for lost in [failed(A), ready(A, LoadSource::Salvaged)] {
+            assert_eq!(demo_for(&lost, true, b), DemoFor::Ask);
+            assert_eq!(demo_for(&lost, false, b), DemoFor::New);
+        }
+    }
+
+    #[test]
+    fn another_demo_starts_a_new_project() {
+        // Saved: at once, and the old project's map goes with it.
+        let mut a = app(ready(A, LoadSource::Cache));
+        with_path(&mut a, Some("a.sightline"));
+        send(&mut a, AppCommand::OpenDemo(B.into()));
+        assert_eq!(demos(&mut a), [PathBuf::from(B)]);
+        assert_eq!(project(&a), (0, None, false));
+
+        // The same demo again: the project stays.
+        let mut a = app(ready(A, LoadSource::Cache));
+        with_path(&mut a, Some("a.sightline"));
+        send(&mut a, AppCommand::OpenDemo(A.into()));
+        assert_eq!(demos(&mut a), [PathBuf::from(A)]);
+        assert_eq!(project(&a), (1, Some("a.sightline".into()), true));
+    }
+
+    #[test]
+    fn unsaved_changes_are_asked_about_before_another_demo() {
+        let open = |file| {
+            let mut a = app(ready(A, LoadSource::Cache));
+            with_path(&mut a, file);
+            a.world_mut().resource_mut::<Document>().paths[0].name = "Changed".into();
+            send(&mut a, AppCommand::OpenDemo(B.into()));
+            let asks = a.world().resource::<UnsavedGuard>().prompt.clone();
+            assert_eq!(asks, Some(Then::OpenDemo(B.into())));
+            assert!(demos(&mut a).is_empty(), "loaded before the answer");
+            assert_eq!(project(&a).0, 1);
+            a
+        };
+        let mut a = open(None);
+        send(&mut a, AppCommand::Answer(Answer::Cancel));
+        assert!(demos(&mut a).is_empty());
+        assert_eq!(project(&a), (1, None, true));
+
+        let mut a = open(None);
+        send(&mut a, AppCommand::Answer(Answer::DontSave));
+        assert_eq!(demos(&mut a), [PathBuf::from(B)]);
+        assert_eq!(project(&a), (0, None, false));
+
+        // Save: the project is written first, and only then gives way.
+        let saved = |a: &mut App, e: ProjectEvent| {
+            send(a, AppCommand::Answer(Answer::Save));
+            let n = a.world_mut().resource_mut::<Messages<SaveProject>>();
+            assert_eq!(n.len(), 1);
+            assert!(demos(a).is_empty());
+            assert_eq!(project(a).0, 1, "gone before it was saved");
+            a.world_mut().write_message(e);
+            a.update();
+        };
+        let mut a = open(Some("a.sightline"));
+        let entry = crate::settings::RecentProject {
+            path: "a.sightline".into(),
+            map: None,
+            paths: 1,
+            opened: 0,
+        };
+        saved(&mut a, ProjectEvent::Saved(entry));
+        assert_eq!(demos(&mut a), [PathBuf::from(B)]);
+        assert_eq!(project(&a), (0, None, false));
+
+        let mut a = open(Some("a.sightline"));
+        saved(&mut a, ProjectEvent::SaveFailed);
+        assert!(demos(&mut a).is_empty());
+        assert_eq!(project(&a).0, 1);
+    }
+
+    #[test]
+    fn a_good_copy_of_a_lost_demo_keeps_the_project() {
+        for lost in [|| failed(A), || ready(A, LoadSource::Salvaged)] {
+            let open = || {
+                let mut a = app(lost());
+                with_path(&mut a, Some("a.sightline"));
+                send(&mut a, AppCommand::OpenDemo(B.into()));
+                assert!(a.world().resource::<UnsavedGuard>().asks());
+                assert!(demos(&mut a).is_empty());
+                a
+            };
+            let mut a = open();
+            send(&mut a, AppCommand::SameMatch(Some(true)));
+            assert_eq!(demos(&mut a), [PathBuf::from(B)]);
+            assert_eq!(project(&a), (1, Some("a.sightline".into()), true));
+
+            let mut a = open();
+            send(&mut a, AppCommand::SameMatch(Some(false)));
+            assert_eq!(demos(&mut a), [PathBuf::from(B)]);
+            assert_eq!(project(&a), (0, None, false));
+
+            let mut a = open();
+            send(&mut a, AppCommand::SameMatch(None));
+            assert!(demos(&mut a).is_empty());
+            assert!(!a.world().resource::<UnsavedGuard>().asks());
+            assert_eq!(project(&a).0, 1);
+        }
+    }
 
     #[test]
     fn an_exit_after_cs2_closed_asks_again_only_about_new_changes() {

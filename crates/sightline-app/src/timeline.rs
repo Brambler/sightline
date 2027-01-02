@@ -2,7 +2,7 @@
 //! track per camera path, all on one tick axis that zooms and pans.
 //!
 //! - The view is a tick span inside the demo (`TimelineView`). The wheel
-//!   (or Ctrl+wheel, or a pinch) zooms about the pointer and a sideways
+//!   scrolls tracks; Alt+wheel, Ctrl+wheel or pinch zoom. Shift+wheel or a sideways
 //!   scroll pans. Fit demo, Fit round and Fit path frame those spans. When
 //!   the playhead moves out of the view (playing, jumping to a round), the
 //!   view pages along.
@@ -76,7 +76,7 @@ const RULER_H: f32 = 50.0;
 const TRACK_H: f32 = 24.0;
 const LANE_H: f32 = 24.0;
 /// Without a height set by dragging the timeline's top edge, the tracks
-/// scroll past this height (the scroll bar, or the wheel over the names).
+/// scroll past this height (the scroll bar, or the wheel).
 const TRACKS_MAX: f32 = 168.0;
 const KEY_SIZE: f32 = 5.0;
 const LANE_KEY_SIZE: f32 = 4.0;
@@ -177,8 +177,7 @@ pub fn zoom_about(
 }
 
 /// Zoom `range`'s span by `factor`, putting `anchor` at `at` (0 left edge,
-/// 1 right edge). While an earlier zoom still eases in, the range drawn is
-/// not `range`, so the wheel passes where the pointer is on screen.
+/// 1 right edge).
 pub fn zoom_at(
     range: (f64, f64),
     anchor: f64,
@@ -298,7 +297,7 @@ impl Lane {
 
 /// The shortest timeline a drag of its top edge leaves: the transport, the
 /// ruler and one track.
-pub const MIN_HEIGHT: f32 = 140.0;
+pub const MIN_HEIGHT: f32 = 172.0;
 /// The tallest, as a share of the window's height.
 pub const MAX_SHARE: f32 = 0.8;
 
@@ -325,13 +324,13 @@ struct TracksScroll {
 enum WheelZone {
     /// Over the names column: up/down scrolls the tracks.
     Names,
-    /// Over the ruler and tracks: up/down zooms about the pointer.
+    /// Over the ruler and tracks: there is a time under the pointer.
     Tracks,
     Outside,
 }
 
-/// Which zone `p` is in: the names column (beside the tracks, not the
-/// ruler) or the ruler and tracks. Sideways scroll pans in both.
+/// Which zone `p` is in: names and Fit controls or the ruler and tracks.
+/// Both pan and scroll alike, but only the latter has a time under the pointer.
 fn wheel_zone(p: Pos2, area: Rect, names: Option<Rect>) -> WheelZone {
     if names.is_some_and(|n| n.contains(p)) {
         WheelZone::Names
@@ -377,9 +376,10 @@ pub struct TimelineView {
     last_tick: Option<f64>,
     /// Last frame's timeline area and axis, for the wheel.
     last: Option<(Rect, Axis)>,
-    /// Last frame's tracks: the names column and the scroll position, so
-    /// the wheel over the names scrolls them.
+    /// Last frame's names column, scroll offset and vertical limit.
     tracks: Option<TracksScroll>,
+    /// Keep the last wheel event's Alt state while egui smooths that notch.
+    wheel_alt: bool,
     /// A scroll position for the tracks to take next frame.
     scroll_to: Option<f32>,
     /// The selection the tracks last revealed.
@@ -395,7 +395,7 @@ pub struct TimelineView {
     pop: Option<(usize, f64, f64)>,
 }
 
-/// How long a zoom or Fit takes to ease in, in seconds.
+/// How long a Fit takes to ease in, in seconds (the wheel zooms directly).
 pub const ZOOM_TIME: f64 = 0.18;
 /// How long a new key's diamond takes to pop in, in seconds.
 pub const POP_TIME: f64 = 0.25;
@@ -786,7 +786,6 @@ pub fn timeline_panel(
     {
         ed.project.collapsed.remove(&f);
     }
-    let tracks_top = ui.cursor().min.y;
     let mut area = egui::ScrollArea::vertical()
         .id_salt("timeline-tracks")
         .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR);
@@ -848,7 +847,7 @@ pub fn timeline_panel(
     });
     view.tracks = Some(TracksScroll {
         names: Rect::from_min_max(
-            Pos2::new(shown.inner_rect.left(), tracks_top),
+            Pos2::new(shown.inner_rect.left(), top),
             Pos2::new(shown.inner_rect.left() + NAME_W, shown.inner_rect.bottom()),
         ),
         offset: shown.state.offset.y,
@@ -896,14 +895,21 @@ pub fn timeline_panel(
     ui.add_space(4.0);
 }
 
-/// Wheel zoom and sideways-scroll pan over last frame's tracks.
+/// egui already maps Shift+wheel to X and Ctrl+wheel/pinch to zoom. Route
+/// only the vertical component here; never change modes at a scroll limit.
 fn wheel(ui: &egui::Ui, view: &mut TimelineView, full: (f64, f64), min_span: f64) {
     let Some((area, axis)) = view.last else {
         return;
     };
-    let (pointer, scroll, zoom) = ui
-        .ctx()
-        .input(|i| (i.pointer.hover_pos(), i.smooth_scroll_delta, i.zoom_delta()));
+    let (pointer, scroll, zoom) = ui.input(|i| {
+        if let Some(alt) = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::MouseWheel { modifiers, .. } => Some(modifiers.alt),
+            _ => None,
+        }) {
+            view.wheel_alt = alt;
+        }
+        (i.pointer.hover_pos(), i.smooth_scroll_delta, i.zoom_delta())
+    });
     let Some(p) = pointer else {
         return;
     };
@@ -912,49 +918,43 @@ fn wheel(ui: &egui::Ui, view: &mut TimelineView, full: (f64, f64), min_span: f64
     if zone == WheelZone::Outside || ui.ctx().layer_id_at(p) != Some(ui.layer_id()) {
         return;
     }
-    if zone == WheelZone::Names {
-        if let Some(t) = view.tracks
-            && scroll.y != 0.0
-        {
-            let y = scrolled(t.offset, scroll.y, t.max);
-            if y != t.offset {
-                view.scroll_to = Some(y);
-            }
+    let mut factor = 1.0;
+    if view.wheel_alt {
+        factor = (-f64::from(scroll.y) * ZOOM_PER_POINT).exp();
+    } else if let Some(t) = view.tracks
+        && scroll.y != 0.0
+    {
+        let y = scrolled(t.offset, scroll.y, t.max);
+        if y != t.offset {
+            view.scroll_to = Some(y);
         }
-        if scroll.x != 0.0 {
-            let r = pan_by(
-                view.range(),
-                -f64::from(scroll.x) * axis.ticks_per_point(),
-                full,
-            );
-            view.jump(r);
-        }
-        return;
     }
-    // `axis` is what was drawn last frame, so the tick under the pointer is
-    // the one the user sees there, even while an earlier zoom eases in; it
-    // stays at the pointer's place on screen once this zoom lands.
-    let mut factor = (-f64::from(scroll.y) * ZOOM_PER_POINT).exp();
     if (zoom - 1.0).abs() > f32::EPSILON {
         factor /= f64::from(zoom);
     }
     let zooming = (factor - 1.0).abs() > 1e-9;
-    let mut r = view.range();
-    if zooming {
-        let x = p.x.clamp(axis.x0, axis.x1);
+    // egui spreads each wheel step over about 0.15 s, so the view follows it
+    // directly. An easing of its own would start over on every frame of that
+    // and hold the view still until the wheel stops. Zooming takes over from
+    // what is drawn, also while a Fit still eases in.
+    let old = if zooming { view.shown() } else { view.range() };
+    let mut r = old;
+    if zooming && axis.x1 > axis.x0 {
+        // Keep the visible tick under the pointer.
+        // The names have no time coordinate, so zoom around the view centre.
+        let x = if zone == WheelZone::Names {
+            f32::midpoint(axis.x0, axis.x1)
+        } else {
+            p.x.clamp(axis.x0, axis.x1)
+        };
         let at = f64::from((x - axis.x0) / (axis.x1 - axis.x0).max(1.0));
         r = zoom_at(r, axis.tick(x), at, factor, full, min_span);
     }
     if scroll.x != 0.0 {
         r = pan_by(r, -f64::from(scroll.x) * axis.ticks_per_point(), full);
     }
-    if r != view.range() {
-        if zooming {
-            let now = ui.input(|i| i.time);
-            view.ease_to(Some(r), now, theme::motion(ui.ctx()));
-        } else {
-            view.jump(r);
-        }
+    if r != old {
+        view.jump(r);
     }
 }
 
@@ -1052,6 +1052,8 @@ fn ruler(
                 {
                     view.kill_menu = None;
                 }
+                ui.add(egui::Label::new(RichText::new("Alt+wheel: zoom").small()).truncate())
+                    .on_hover_text("Wheel: scroll tracks\nShift+wheel: pan through time\nAlt+wheel: zoom at the pointer");
             });
             ui.horizontal(|ui| {
                 ui.weak("Fit");
@@ -2714,13 +2716,13 @@ mod tests {
     }
 
     #[test]
-    fn the_wheel_scrolls_over_the_names_and_zooms_over_the_tracks() {
+    fn wheel_hit_testing_and_vertical_limits() {
         let area = Rect::from_min_max(Pos2::new(220.0, 0.0), Pos2::new(1000.0, 300.0));
         let names = Rect::from_min_max(Pos2::new(0.0, 80.0), Pos2::new(220.0, 300.0));
         let zone = |x, y| wheel_zone(Pos2::new(x, y), area, Some(names));
         assert_eq!(zone(100.0, 150.0), WheelZone::Names);
         assert_eq!(zone(500.0, 150.0), WheelZone::Tracks);
-        // The ruler zooms; left of it (the transport row) is outside.
+        // The ruler has a time axis; above a shorter names rectangle is outside.
         assert_eq!(zone(500.0, 20.0), WheelZone::Tracks);
         assert_eq!(zone(100.0, 20.0), WheelZone::Outside);
         assert_eq!(zone(100.0, 400.0), WheelZone::Outside);
@@ -2744,6 +2746,138 @@ mod tests {
             range: (100.0, 300.0),
             x0: 10.0,
             x1: 110.0,
+        }
+    }
+
+    #[test]
+    fn wheel_scrolls_tracks_shift_pans_and_alt_zooms_at_the_pointer() {
+        use egui::{Event, Modifiers, MouseWheelUnit, RawInput, TouchPhase};
+
+        let axis = Axis {
+            range: (1000., 1800.),
+            x0: 200.,
+            x1: 1000.,
+        };
+        let turn = |x, modifiers, dy, max| {
+            let ctx = egui::Context::default();
+            let mut view = TimelineView {
+                full: FULL,
+                range: Some(axis.range),
+                last: Some((
+                    Rect::from_min_size(Pos2::new(200., 0.), vec2(800., 300.)),
+                    axis,
+                )),
+                tracks: Some(TracksScroll {
+                    names: Rect::from_min_size(Pos2::ZERO, vec2(200., 300.)),
+                    offset: 0.,
+                    max,
+                }),
+                ..Default::default()
+            };
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 400.))),
+                events: vec![
+                    Event::ModifiersChanged(modifiers),
+                    Event::PointerMoved(Pos2::new(x, 150.)),
+                    Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec2(0., dy),
+                        phase: TouchPhase::Move,
+                        modifiers,
+                    },
+                ],
+                ..Default::default()
+            };
+            // Release the modifier before the smoothed wheel step ends.
+            let release = RawInput {
+                events: vec![Event::ModifiersChanged(Modifiers::NONE)],
+                ..Default::default()
+            };
+            for frame in [input, release] {
+                let mut out = ctx.run_ui(frame, |ui| wheel(ui, &mut view, FULL, 5.));
+                out.textures_delta.clear();
+            }
+            (view.range(), view.scroll_to)
+        };
+        for x in [100., 400.] {
+            let (r, offset) = turn(x, Modifiers::NONE, -1., 200.);
+            assert_eq!(r, axis.range);
+            assert!(offset.unwrap() > 0.);
+            assert_eq!(turn(x, Modifiers::NONE, -1., 0.), (axis.range, None));
+            let ((lo, hi), offset) = turn(x, Modifiers::SHIFT, -1., 200.);
+            assert!(lo > 1000. && (hi - lo - 800.).abs() < 1e-6);
+            assert_eq!(offset, None);
+        }
+        for mods in [Modifiers::ALT, Modifiers::COMMAND] {
+            let ((lo, hi), offset) = turn(400., mods, 1., 200.);
+            assert!(hi - lo < 800.);
+            assert!((lo + (hi - lo) * 0.25 - axis.tick(400.)).abs() < 1e-6);
+            assert_eq!(offset, None);
+        }
+        assert_eq!(turn(1100., Modifiers::NONE, -1., 200.), (axis.range, None));
+        let ((lo, hi), offset) = turn(400., Modifiers::ALT, -1., 200.);
+        assert!(hi - lo > 800.);
+        assert_eq!(offset, None);
+    }
+
+    /// The view follows the wheel from the first frame on, also while more
+    /// steps keep coming, and rests soon after the last one.
+    #[test]
+    fn the_wheel_zooms_at_once_while_it_keeps_turning() {
+        use egui::{Event, Modifiers, MouseWheelUnit, RawInput, TouchPhase};
+
+        for modifiers in [Modifiers::ALT, Modifiers::COMMAND] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            theme::set_motion(&ctx, true);
+            let mut view = TimelineView {
+                full: FULL,
+                range: Some((1000., 1800.)),
+                ..Default::default()
+            };
+            let area = Rect::from_min_size(Pos2::new(200., 0.), vec2(800., 300.));
+            let mut spans = vec![800.];
+            for frame in 0..50 {
+                let mut events = vec![
+                    Event::ModifiersChanged(modifiers),
+                    Event::PointerMoved(Pos2::new(400., 150.)),
+                ];
+                // A step every 50 ms, ten of them.
+                if frame % 3 == 0 && frame < 30 {
+                    events.push(Event::MouseWheel {
+                        unit: MouseWheelUnit::Line,
+                        delta: vec2(0., 1.),
+                        phase: TouchPhase::Move,
+                        modifiers,
+                    });
+                }
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 400.))),
+                    time: Some(f64::from(frame) / 60.),
+                    events,
+                    ..Default::default()
+                };
+                let axis = Axis {
+                    range: view.shown(),
+                    x0: 200.,
+                    x1: 1000.,
+                };
+                view.last = Some((area, axis));
+                let under = axis.tick(400.);
+                let mut out = ctx.run_ui(input, |ui| {
+                    wheel(ui, &mut view, FULL, 5.);
+                    view.step(ui.input(|i| i.time));
+                });
+                out.textures_delta.clear();
+                let (lo, hi) = view.shown();
+                assert!((lo + (hi - lo) * 0.25 - under).abs() < 1e-6);
+                spans.push(hi - lo);
+            }
+            // Two frames may pass before egui has a pointer and a layer.
+            assert!(spans[3] < 790., "{spans:?}");
+            assert!(spans[3..30].windows(2).all(|w| w[1] < w[0]), "{spans:?}");
+            // At rest a fifth of a second after the last step (frame 27).
+            assert!((spans[40] - spans[50]).abs() < 1e-6, "{spans:?}");
         }
     }
 

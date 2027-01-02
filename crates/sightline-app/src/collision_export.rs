@@ -238,13 +238,9 @@ impl CollisionJob {
     /// wouldn't help).
     pub fn check_source(&self) -> Result<()> {
         let glb = self.map_glb();
-        // The map shown can't be replaced while Sightline runs (the map
-        // folder is read at startup and File > Import map is only for a
-        // missing map), so the way back starts with closing Sightline.
         let again = format!(
-            "To get matching collision, {IMPORT_AGAIN}: close Sightline, delete {}, \
-             then start Sightline, open this demo and choose Import from CS2.",
-            glb.display()
+            "To get matching collision, {IMPORT_AGAIN}: click the map's name in the status \
+             bar and choose Import again."
         );
         let record = crate::map_import::read_source(&glb);
         let glb_now = crate::map_import::fingerprint(&glb);
@@ -329,7 +325,7 @@ impl CollisionJob {
         out
     }
 
-    fn install(&self, work: &Path) -> Result<PathBuf> {
+    pub(crate) fn install(&self, work: &Path) -> Result<PathBuf> {
         let made = work.join(format!("{}{SIDECAR_SUFFIX}", self.map));
         if !made.is_file() {
             bail!(

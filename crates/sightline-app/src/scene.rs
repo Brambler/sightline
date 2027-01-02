@@ -10,9 +10,9 @@
 //! at 64 units); they are for orientation, not measurement.
 
 use std::f32::consts::FRAC_PI_2;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use bevy::asset::LoadState;
+use bevy::asset::{AssetPath, LoadState};
 use bevy::gltf::GltfLoaderSettings;
 use bevy::prelude::*;
 use sightline_core::coords;
@@ -21,6 +21,7 @@ use sightline_demo::{EffectKind, GrenadeKind, GrenadeTrack, PlayerPose, RoundSpa
 use crate::camera::PathView;
 use crate::config::{Config, find_map, map_asset_path};
 use crate::demo::{AppConfig, DemoTimeline};
+use crate::map_look::{Rod, Throws};
 use crate::playback::Playback;
 use crate::theme;
 
@@ -30,6 +31,7 @@ impl Plugin for ScenePlugin {
     fn build(&self, app: &mut App) {
         crate::map_mesh::register(app);
         app.init_resource::<MapStatus>()
+            .init_resource::<MapReads>()
             .init_resource::<Ground>()
             .init_resource::<SceneView>()
             .add_message::<ReloadMap>()
@@ -134,7 +136,9 @@ pub enum MapStatus {
     },
     Loading {
         path: PathBuf,
-        handle: Handle<WorldAsset>,
+        /// `None` while the scene of the file this one replaced goes away
+        /// ([`ReloadMap::Replaced`]).
+        handle: Option<Handle<WorldAsset>>,
     },
     Loaded {
         path: PathBuf,
@@ -143,6 +147,27 @@ pub enum MapStatus {
         path: PathBuf,
         error: String,
     },
+}
+
+/// How often the shown map's file was read again since the start. With the
+/// path it says which reading of a file something belongs to
+/// ([`shown_map`]).
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct MapReads(u32);
+
+impl MapReads {
+    pub fn next(self) -> Self {
+        Self(self.0.wrapping_add(1))
+    }
+}
+
+/// The map being shown or loaded: its path in the map folder and which
+/// reading of it. What was read from a map's files belongs to this map only.
+pub fn shown_map(status: &MapStatus, reads: MapReads) -> Option<(&Path, u32)> {
+    match status {
+        MapStatus::Loading { path, .. } | MapStatus::Loaded { path } => Some((path, reads.0)),
+        _ => None,
+    }
 }
 
 /// Height (Source z) for the fallback ground grid when no map is shown.
@@ -231,7 +256,7 @@ fn spawn_demo_scene(
     let tl = &demo.0;
     for i in 0..tl.players.len() {
         let i = u16::try_from(i).expect("player index fits u16");
-        commands.spawn((
+        let mut body = commands.spawn((
             DemoEntity,
             PlayerBody(i),
             Mesh3d(assets.capsule.clone()),
@@ -239,6 +264,10 @@ fn spawn_demo_scene(
             Transform::default(),
             Visibility::Hidden,
         ));
+        let radius = len(HULL_RADIUS);
+        let end = Vec3::Y * (len(HULL_HEIGHT) / 2.0 - radius);
+        let ends = [-end, end];
+        body.insert(Throws(vec![(body.id(), Rod { ends, radius })]));
     }
 
     let mut poses = Vec::new();
@@ -248,10 +277,16 @@ fn spawn_demo_scene(
     *map_status = load_map(&mut commands, &cfg.0, &tl.info.map_name, &asset_server);
 }
 
-/// Sent once a map was imported into the map folder: look for it again.
-#[derive(Message)]
-pub struct ReloadMap;
+/// A map's file changed: look at it again.
+#[derive(Message, Clone, Debug, PartialEq, Eq)]
+pub enum ReloadMap {
+    /// A missing or unusable map was put into the map folder.
+    Added,
+    /// The file of this map was replaced by another ("Import again").
+    Replaced(String),
+}
 
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn reload_map(
     mut reload: MessageReader<ReloadMap>,
     mut commands: Commands,
@@ -259,30 +294,60 @@ fn reload_map(
     cfg: Res<AppConfig>,
     asset_server: Res<AssetServer>,
     mut map_status: ResMut<MapStatus>,
-    failed: Query<Entity, With<MapScene>>,
+    mut reads: ResMut<MapReads>,
+    shown: Query<Entity, With<MapScene>>,
 ) {
-    if reload.read().count() == 0 {
+    let Some(demo) = demo else {
+        reload.clear();
+        return;
+    };
+    let map = &demo.0.info.map_name;
+    // Not `any`: every message has to be taken.
+    let wanted = reload.read().filter(|m| reloads(&map_status, m, map));
+    if wanted.count() == 0 {
         return;
     }
-    if let Some(demo) = demo
-        && reloads(&map_status)
-    {
-        // The failed load's scene goes, with its handle, so the file is read
-        // afresh and nothing is spawned twice.
-        for e in &failed {
-            commands.entity(e).despawn();
-        }
-        *map_status = load_map(&mut commands, &cfg.0, &demo.0.info.map_name, &asset_server);
+    // The old scene goes, with its handles, so the file is read afresh and
+    // nothing is spawned twice.
+    for e in &shown {
+        commands.entity(e).despawn();
+    }
+    *reads = reads.next();
+    *map_status = if shown_map(&map_status, *reads).is_some() {
+        wait_for_map(&cfg.0, map)
+    } else {
+        load_map(&mut commands, &cfg.0, map, &asset_server)
+    };
+}
+
+/// Whether `message` makes Sightline look at `map`'s file again: always when
+/// that file was replaced, else only when the map was missing or failed to
+/// load (Sightline may have put a new one there). Pure.
+fn reloads(status: &MapStatus, message: &ReloadMap, map: &str) -> bool {
+    match (status, message) {
+        (MapStatus::NoDemo, _) => false,
+        (_, ReloadMap::Replaced(of)) => of == map,
+        (status, ReloadMap::Added) => matches!(
+            status,
+            MapStatus::NotFound { .. } | MapStatus::Failed { .. }
+        ),
     }
 }
 
-/// Whether a reload looks for the map again: when it was missing, or its
-/// file failed to load (Sightline may have put a new one there). Pure.
-fn reloads(status: &MapStatus) -> bool {
-    matches!(
-        status,
-        MapStatus::NotFound { .. } | MapStatus::Failed { .. }
-    )
+/// The map's new file waits until nothing holds the old one: Bevy hands out
+/// the asset it has for a path while anything uses it, and one map in memory
+/// is enough. [`track_map_load`] goes on.
+fn wait_for_map(cfg: &Config, map_name: &str) -> MapStatus {
+    match find_map(cfg, map_name) {
+        Some(path) => MapStatus::Loading { path, handle: None },
+        None => MapStatus::NotFound {
+            map_name: map_name.to_string(),
+        },
+    }
+}
+
+fn scene_of(rel: &Path) -> AssetPath<'static> {
+    GltfAssetLabel::Scene(0).from_asset(map_asset_path(rel))
 }
 
 /// Find the demo's map in the map folder and start loading it.
@@ -293,23 +358,7 @@ fn load_map(
     asset_server: &AssetServer,
 ) -> MapStatus {
     match find_map(cfg, map_name) {
-        Some(rel) => {
-            // The scene brings its own lights; the map's exported sun is
-            // left out so the lighting is ours. No cameras or animations
-            // are used either.
-            let handle: Handle<WorldAsset> = asset_server
-                .load_builder()
-                .with_settings(|s: &mut GltfLoaderSettings| {
-                    s.load_lights = false;
-                    s.load_cameras = false;
-                    s.load_animations = false;
-                    // Primitives map_mesh leaves to bevy_gltf: GPU only too.
-                    s.load_meshes = bevy::asset::RenderAssetUsages::RENDER_WORLD;
-                })
-                .load(GltfAssetLabel::Scene(0).from_asset(map_asset_path(&rel)));
-            commands.spawn((DemoEntity, MapScene, WorldAssetRoot(handle.clone())));
-            MapStatus::Loading { path: rel, handle }
-        }
+        Some(rel) => spawn_map(commands, rel, asset_server),
         None if cfg.map_root.is_some() => MapStatus::NotFound {
             map_name: map_name.to_string(),
         },
@@ -317,8 +366,41 @@ fn load_map(
     }
 }
 
-fn track_map_load(asset_server: Res<AssetServer>, mut status: ResMut<MapStatus>) {
+/// Start loading the map file `rel` of the map folder into the scene.
+fn spawn_map(commands: &mut Commands, rel: PathBuf, asset_server: &AssetServer) -> MapStatus {
+    // The scene brings its own lights; the map's exported sun is left out so
+    // the lighting is ours. No cameras or animations are used either.
+    let handle: Handle<WorldAsset> = asset_server
+        .load_builder()
+        .with_settings(|s: &mut GltfLoaderSettings| {
+            s.load_lights = false;
+            s.load_cameras = false;
+            s.load_animations = false;
+            // Primitives map_mesh leaves to bevy_gltf: GPU only too.
+            s.load_meshes = bevy::asset::RenderAssetUsages::RENDER_WORLD;
+        })
+        .load(scene_of(&rel));
+    commands.spawn((DemoEntity, MapScene, WorldAssetRoot(handle.clone())));
+    MapStatus::Loading {
+        path: rel,
+        handle: Some(handle),
+    }
+}
+
+fn track_map_load(
+    mut commands: Commands,
+    asset_server: Res<AssetServer>,
+    mut status: ResMut<MapStatus>,
+) {
     let MapStatus::Loading { path, handle } = &*status else {
+        return;
+    };
+    let Some(handle) = handle else {
+        // Bevy forgets a path a frame or two after its last handle went.
+        if asset_server.get_path_ids(scene_of(path)).is_empty() {
+            let path = path.clone();
+            *status = spawn_map(&mut commands, path, &asset_server);
+        }
         return;
     };
     let next = match asset_server.recursive_dependency_load_state(handle) {
@@ -556,19 +638,105 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_reload_looks_again_for_a_missing_or_failed_map_only() {
-        assert!(reloads(&MapStatus::NotFound {
-            map_name: "de_x".into()
-        }));
-        assert!(reloads(&MapStatus::Failed {
+    fn a_reload_looks_again_for_a_missing_failed_or_replaced_map_only() {
+        let missing = MapStatus::NotFound {
+            map_name: "de_x".into(),
+        };
+        let failed = MapStatus::Failed {
             path: "de_x.glb".into(),
-            error: String::new()
-        }));
-        assert!(!reloads(&MapStatus::NoDemo));
-        assert!(!reloads(&MapStatus::NotConfigured));
-        assert!(!reloads(&MapStatus::Loaded {
-            path: "de_x.glb".into()
-        }));
+            error: String::new(),
+        };
+        let loaded = MapStatus::Loaded {
+            path: "de_x.glb".into(),
+        };
+        let added = ReloadMap::Added;
+        assert!(reloads(&missing, &added, "de_x"));
+        assert!(reloads(&failed, &added, "de_x"));
+        assert!(!reloads(&MapStatus::NoDemo, &added, "de_x"));
+        assert!(!reloads(&MapStatus::NotConfigured, &added, "de_x"));
+        assert!(!reloads(&loaded, &added, "de_x"));
+        let replaced = ReloadMap::Replaced("de_x".into());
+        assert!(reloads(&loaded, &replaced, "de_x"));
+        assert!(reloads(&failed, &replaced, "de_x"));
+        assert!(!reloads(&loaded, &replaced, "de_y"), "another demo's map");
+        assert!(!reloads(&MapStatus::NoDemo, &replaced, "de_x"));
+    }
+
+    /// "Import again" swaps the file under a map that is shown: the scene
+    /// must come from the new file, not from what Bevy still has of the old.
+    #[test]
+    fn a_replaced_map_is_read_again() {
+        use bevy::asset::io::AssetSourceBuilder;
+
+        use crate::map_import::scene_glb;
+        use crate::test_dir::TestDir;
+
+        let dir = TestDir::new("scene-replaced");
+        let file = dir.join("de_x.glb");
+        std::fs::write(&file, scene_glb("Old")).unwrap();
+        let mut app = App::new();
+        let cfg = Config {
+            map_root: Some(dir.to_path_buf()),
+            ..Default::default()
+        };
+        let source = AssetSourceBuilder::platform_default(&dir.to_string_lossy(), None);
+        app.register_asset_source("map", source);
+        app.add_plugins((
+            MinimalPlugins,
+            bevy::asset::AssetPlugin::default(),
+            bevy::transform::TransformPlugin,
+            bevy::world_serialization::WorldSerializationPlugin,
+            bevy::image::ImagePlugin::default(),
+            bevy::mesh::MeshPlugin,
+            bevy::gltf::GltfPlugin::default(),
+        ))
+        .init_asset::<StandardMaterial>()
+        .init_resource::<MapStatus>()
+        .init_resource::<MapReads>()
+        .insert_resource(AppConfig(cfg))
+        .add_message::<ReloadMap>()
+        .add_systems(Update, (reload_map, track_map_load).chain());
+        app.finish();
+        app.cleanup();
+        let mut demo = sightline_demo::Timeline::default();
+        demo.info.map_name = "de_x".into();
+        app.insert_resource(DemoTimeline(std::sync::Arc::new(demo)));
+        *app.world_mut().resource_mut::<MapStatus>() = MapStatus::NotFound {
+            map_name: "de_x".into(),
+        };
+        app.world_mut().write_message(ReloadMap::Added);
+        let shown = |app: &mut App| {
+            for _ in 0..2000 {
+                app.update();
+                let world = app.world_mut();
+                let done = matches!(world.resource::<MapStatus>(), MapStatus::Loaded { .. });
+                let mut names = world.query::<&Name>();
+                let names: Vec<_> = names.iter(world).map(|n| n.to_string()).collect();
+                if done && names.iter().any(|n| n == "Old" || n == "New") {
+                    return names;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            panic!("{:?}", app.world().resource::<MapStatus>());
+        };
+        assert!(shown(&mut app).contains(&"Old".to_owned()));
+        let before = app.world().resource::<MapReads>().0;
+
+        std::fs::write(&file, scene_glb("New")).unwrap();
+        app.world_mut()
+            .write_message(ReloadMap::Replaced("de_x".into()));
+        app.update();
+        assert!(
+            !matches!(
+                app.world().resource::<MapStatus>(),
+                MapStatus::Loaded { .. }
+            ),
+            "what belongs to the old file has to go meanwhile"
+        );
+        let names = shown(&mut app);
+        assert!(names.contains(&"New".to_owned()), "{names:?}");
+        assert!(!names.contains(&"Old".to_owned()), "{names:?}");
+        assert_eq!(app.world().resource::<MapReads>().0, before + 1);
     }
 
     fn round(start: Option<i32>, end: i32, official: Option<i32>) -> RoundSpan {

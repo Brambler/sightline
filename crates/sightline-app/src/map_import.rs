@@ -22,6 +22,13 @@
 //!   `<map>.glb` last. The scratch folder is always removed afterwards.
 //! - An existing `<map>.glb` is never replaced; the other `.glb` files it
 //!   writes (by-products) are.
+//! - **Import again** (`MapImport::start_again`, the Map chip) is for a map
+//!   that is there, also while it is shown: the same export, checked, then
+//!   swapped in. It replaces only a file Sightline installed itself
+//!   ([`installed_by_us`]). Any other map file, with what lies beside it for
+//!   that map, is kept as `<map>.kept-<unix secs>.glb`, which the lookup by
+//!   name never matches. Until the swap, and when anything fails or is
+//!   cancelled, the old map stays in place and in use.
 //! - **Collision.** After the map is in, a second export of the map's
 //!   `world_physics.vmdl_c` writes `<map>_world_physics.glb` for the wall
 //!   check (`collision_export`, research §26). It is best effort: if it
@@ -53,6 +60,7 @@ use sysinfo::Disks;
 
 use crate::config::Config;
 use crate::demo::AppConfig;
+use crate::menu::Toasts;
 use crate::scene::{MapStatus, ReloadMap};
 
 /// The CLI's file name, looked for under [`default_tools_dir`].
@@ -140,12 +148,46 @@ pub struct ImportJob {
     /// `<CS2>\game\csgo`.
     pub game: PathBuf,
     pub maps_dir: PathBuf,
+    /// Put the new map in place of the one that is there ([`Self::again`]).
+    replace: bool,
+}
+
+/// What Sightline keeps in the map folder for a map, after its name: the map
+/// first.
+const MAP_FILES: [&str; 6] = [
+    ".glb",
+    ".glb.installed",
+    ".glb.from-vpk",
+    "_physics.glb",
+    "_world_physics.glb",
+    "_world_physics.glb.for-map",
+];
+
+/// A map file that a new import left in the map folder under another name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kept {
+    /// Its name, or its collision's when only that was kept.
+    pub file: String,
+    /// With the collision files that were kept with it.
+    pub bytes: u64,
 }
 
 impl ImportJob {
     /// Check the name, that CS2 has the map's VPK and that the map folder
     /// doesn't already have `<map>.glb`.
     pub fn new(map: &str, cli: PathBuf, cs2_exe: &Path, maps_dir: PathBuf) -> Result<Self> {
+        let job = Self::again(map, cli, cs2_exe, maps_dir)?;
+        if job.target().exists() {
+            bail!("{} already exists", job.target().display());
+        }
+        Ok(Self {
+            replace: false,
+            ..job
+        })
+    }
+
+    /// An import that takes the place of the map that is there, if any.
+    pub fn again(map: &str, cli: PathBuf, cs2_exe: &Path, maps_dir: PathBuf) -> Result<Self> {
         if !valid_map_name(map) {
             bail!("can't import a map called \"{map}\": only plain names like de_dust2");
         }
@@ -156,15 +198,13 @@ impl ImportJob {
             cli,
             game,
             maps_dir,
+            replace: true,
         };
         if !job.vpk().is_file() {
             bail!(
                 "CS2 has no {} (a workshop map, or one CS2 no longer ships)",
                 job.vpk().display()
             );
-        }
-        if job.target().exists() {
-            bail!("{} already exists", job.target().display());
         }
         Ok(job)
     }
@@ -199,11 +239,8 @@ impl ImportJob {
     /// Export, then move the files into the map folder. Returns where they
     /// went. Blocks; runs on its own thread.
     pub fn run(&self, shared: &Arc<Shared>) -> Result<Vec<PathBuf>> {
-        // The disk rule (collision_export): the scratch folder and the files
-        // both land on the map folder's drive. The source is the map's VPK.
         remove_stale_copy(&self.maps_dir, &self.map);
-        let source = std::fs::metadata(self.vpk()).ok().map(|m| m.len());
-        crate::collision_export::check_start_on(&self.maps_dir, source)
+        self.room(free_on(&self.maps_dir))
             .map_err(|why| anyhow::anyhow!("not starting the import: {why}"))?;
         let work = self.work_dir();
         if work.exists() {
@@ -215,7 +252,7 @@ impl ImportJob {
         let vpk_before = fingerprint(&self.vpk());
         let mut out = self
             .export(&work, shared)
-            .and_then(|()| self.install(&work));
+            .and_then(|()| self.install(&work, shared));
         if let Err(e) = std::fs::remove_dir_all(&work) {
             warn!("map import: could not remove {}: {e}", work.display());
         }
@@ -265,6 +302,15 @@ impl ImportJob {
         }
     }
 
+    /// The disk rule (`collision_export`) for a start, with `free` bytes on the
+    /// map folder's drive, where the scratch folder and the files both land.
+    /// The source is the map's VPK. An older map stays until the new one is
+    /// in, or for good ([`Self::swap_in`]), so it is never counted as room.
+    fn room(&self, free: Option<u64>) -> Result<(), String> {
+        let source = std::fs::metadata(self.vpk()).ok().map(|m| m.len());
+        crate::collision_export::check_start(free, source)
+    }
+
     fn export(&self, work: &Path, shared: &Arc<Shared>) -> Result<()> {
         // Stopped like Cancel if the drive falls under the floor meanwhile.
         run_cli_watching(
@@ -276,7 +322,7 @@ impl ImportJob {
         )
     }
 
-    fn install(&self, work: &Path) -> Result<Vec<PathBuf>> {
+    fn install(&self, work: &Path, shared: &Shared) -> Result<Vec<PathBuf>> {
         let main = work.join(format!("{}.glb", self.map));
         let mut files: Vec<PathBuf> = std::fs::read_dir(work)
             .with_context(|| format!("reading {}", work.display()))?
@@ -290,6 +336,10 @@ impl ImportJob {
         // A map that wouldn't load is never put in (it would block the
         // next import under its name).
         check_glb_file(&main).map_err(anyhow::Error::msg)?;
+        if self.replace {
+            files.retain(|f| *f != main);
+            return self.swap_in(&main, files, shared);
+        }
         if self.target().exists() {
             bail!(
                 "{} appeared during the export; not replacing it",
@@ -309,6 +359,105 @@ impl ImportJob {
         }
         record_install(&self.target());
         Ok(out)
+    }
+
+    /// Puts `main` in place of the map that is there, then the files that came
+    /// with it. Sightline's own old map goes in the same step as the new one
+    /// comes, anything else is moved aside first ([`Shared::kept`]). When that
+    /// fails, everything is back where it was.
+    fn swap_in(&self, main: &Path, others: Vec<PathBuf>, shared: &Shared) -> Result<Vec<PathBuf>> {
+        if shared.cancel.load(Ordering::Relaxed) {
+            bail!("cancelled");
+        }
+        let target = self.target();
+        let file = |suffix: &str| self.maps_dir.join(format!("{}{suffix}", self.map));
+        // Not `exists`, which takes a file it can't look at for a missing one.
+        let there = |p: &Path| {
+            p.try_exists()
+                .with_context(|| format!("looking for {}", p.display()))
+        };
+        let sidecar = crate::collision::sidecar_for(&target).context("no name for the map")?;
+        let aside: &[&str] = if there(&target)? && !installed_by_us(&target) {
+            &MAP_FILES
+        } else if there(&sidecar)? && !there(&crate::collision::sidecar_record(&sidecar))? {
+            // Its collision came from somewhere else, and a new one is made
+            // after the map.
+            &MAP_FILES[4..]
+        } else {
+            &[]
+        };
+        let kept = self.kept_name();
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        let swapped = (|| {
+            for suffix in aside {
+                let (from, to) = (file(suffix), self.maps_dir.join(format!("{kept}{suffix}")));
+                if there(&from)? {
+                    rename_patiently(&from, &to)?;
+                    moved.push((from, to));
+                }
+            }
+            rename_patiently(main, &target)
+        })();
+        if let Err(e) = swapped {
+            let stuck = put_back(&moved);
+            let name = |p: &Path| {
+                p.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if let Some((_, to)) = stuck.iter().find(|(from, _)| *from == target) {
+                *lock_tolerant(&shared.astray) = Some(name(to));
+            }
+            return Err(stuck.iter().fold(e, |e, (from, to)| {
+                e.context(format!(
+                    "{} couldn't be put back and is now {}",
+                    name(from),
+                    name(to)
+                ))
+            }));
+        }
+        record_install(&target);
+        if let Some((_, to)) = moved.first() {
+            info!("map import: kept the earlier file as {}", to.display());
+            *lock_tolerant(&shared.kept) = to.file_name().map(|n| Kept {
+                file: n.to_string_lossy().into_owned(),
+                bytes: (moved
+                    .iter()
+                    .filter_map(|(_, to)| std::fs::metadata(to).ok()))
+                .map(|m| m.len())
+                .sum(),
+            });
+        }
+        let mut out = vec![target];
+        // The map is in: what came with it is of no use without it, and no
+        // reason to call the import failed.
+        for from in others {
+            let to = self
+                .maps_dir
+                .join(from.file_name().expect("a file has a name"));
+            match rename_patiently(&from, &to) {
+                Ok(()) => out.push(to),
+                Err(e) => warn!("map import: {e:#}"),
+            }
+        }
+        Ok(out)
+    }
+
+    /// `<map>.kept-<unix secs>`: a name nothing in the map folder has.
+    fn kept_name(&self) -> String {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let free = |name: &String| {
+            MAP_FILES
+                .iter()
+                .all(|s| !self.maps_dir.join(format!("{name}{s}")).exists())
+        };
+        (secs..)
+            .map(|n| format!("{}.kept-{n}", self.map))
+            .find(free)
+            .expect("some number is free")
     }
 }
 
@@ -366,6 +515,46 @@ pub fn check_glb(r: &mut (impl Read + Seek), len: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Renames `from` to `to`, over a file that is there. Another program that
+/// looks at a file for a moment (a virus scanner, Sightline itself reading
+/// the map) can stand in the way, so it tries for a few seconds.
+fn rename_patiently(from: &Path, to: &Path) -> Result<()> {
+    let mut tries = 12;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries > 0 && is_in_use(&e) => {
+                tries -= 1;
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("moving {} to {}", from.display(), to.display()));
+            }
+        }
+    }
+}
+
+/// Windows' "access denied", "used by another process" and "locked".
+fn is_in_use(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32 | 33))
+}
+
+/// Moves files that were moved aside, `(where from, where to)`, back again, in
+/// that order, the map first. Every one is tried; those that are still where
+/// they were moved to are returned.
+fn put_back(moved: &[(PathBuf, PathBuf)]) -> Vec<(PathBuf, PathBuf)> {
+    let mut stuck = moved.to_vec();
+    stuck.retain(|(from, to)| {
+        let back = rename_patiently(to, from);
+        if let Err(e) = &back {
+            warn!("map import: putting a file back: {e:#}");
+        }
+        back.is_err()
+    });
+    stuck
+}
+
 /// [`check_glb`] on a file; the error names it.
 pub fn check_glb_file(path: &Path) -> Result<(), String> {
     let read = |e: std::io::Error| format!("reading {}: {e}", path.display());
@@ -418,6 +607,19 @@ pub fn source_record(target: &Path) -> PathBuf {
     let mut s = target.as_os_str().to_owned();
     s.push(".from-vpk");
     PathBuf::from(s)
+}
+
+/// Whether CS2's package of a map changed after its `glb` was made: by the
+/// [`source_record`] if it is this glb's, else by which file is newer (a
+/// copied file keeps its time). `false` when that can't be told.
+pub fn is_outdated(glb: &Path, vpk: &Path) -> bool {
+    if let (Some((of, from)), Some(now)) = (read_source(glb), fingerprint(vpk))
+        && fingerprint(glb).is_some_and(|f| f == of)
+    {
+        return from != now;
+    }
+    let made = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    made(glb).zip(made(vpk)).is_some_and(|(g, v)| g < v)
 }
 
 /// The glb and VPK fingerprints [`source_record`] holds, or `None`.
@@ -481,14 +683,31 @@ pub fn remove_failed_install(target: &Path) -> Result<bool, String> {
 /// The smallest whole binary glTF: the header and an empty JSON object.
 #[cfg(test)]
 pub(crate) fn tiny_glb() -> Vec<u8> {
+    glb_of("{}")
+}
+
+/// A binary glTF of `json` alone.
+#[cfg(test)]
+fn glb_of(json: &str) -> Vec<u8> {
+    let mut json = json.as_bytes().to_vec();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let len = json.len() as u32;
     let mut b = Vec::new();
     b.extend_from_slice(b"glTF");
     b.extend_from_slice(&2u32.to_le_bytes());
-    b.extend_from_slice(&24u32.to_le_bytes());
-    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&(20 + len).to_le_bytes());
+    b.extend_from_slice(&len.to_le_bytes());
     b.extend_from_slice(b"JSON");
-    b.extend_from_slice(b"{}  ");
+    b.extend_from_slice(&json);
     b
+}
+
+/// A map with nothing in it but one node called `node`.
+#[cfg(test)]
+pub(crate) fn scene_glb(node: &str) -> Vec<u8> {
+    glb_of(&format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{{"name":"{node}"}}]}}"#
+    ))
 }
 
 /// Free bytes on the volume holding `dir` (or its nearest existing parent),
@@ -724,6 +943,12 @@ pub struct Shared {
     /// Why the wall check's collision wasn't exported after a map import that
     /// itself succeeded (too little disk space, a CLI failure).
     pub collision_note: Mutex<Option<String>>,
+    /// The name a map file that wasn't Sightline's was kept under when a new
+    /// one took its place.
+    kept: Mutex<Option<Kept>>,
+    /// The name the earlier map file has now, when a new one couldn't take its
+    /// place and it couldn't be put back either.
+    astray: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -899,10 +1124,14 @@ pub struct MapImport {
     running: Option<Running>,
     /// The last import's map and result, for the Map section.
     pub last: Option<(String, Result<(), String>)>,
+    /// The map last imported again whose file wasn't Sightline's, and the name
+    /// that file has now.
+    pub kept: Option<(String, Kept)>,
 }
 
 struct Running {
     map: String,
+    again: bool,
     started: Instant,
     shared: Arc<Shared>,
 }
@@ -934,10 +1163,20 @@ impl MapImport {
     /// Find the CLI and CS2, check the job and start it on its own thread.
     /// A problem found before starting goes to [`MapImport::last`].
     pub fn start(&mut self, cfg: &Config, map: &str) {
+        self.begin(cfg, map, false);
+    }
+
+    /// [`Self::start`] for a map that is there: the new one takes its place
+    /// once it is whole.
+    pub fn start_again(&mut self, cfg: &Config, map: &str) {
+        self.begin(cfg, map, true);
+    }
+
+    fn begin(&mut self, cfg: &Config, map: &str, again: bool) {
         if self.running.is_some() {
             return;
         }
-        let job = match prepare(cfg, map) {
+        let job = match prepare(cfg, map, again) {
             Ok(job) => job,
             Err(e) => {
                 self.last = Some((map.to_string(), Err(format!("{e:#}"))));
@@ -970,6 +1209,7 @@ impl MapImport {
                 self.last = None;
                 self.running = Some(Running {
                     map: map.to_string(),
+                    again,
                     started: Instant::now(),
                     shared,
                 });
@@ -985,7 +1225,7 @@ impl MapImport {
     }
 }
 
-fn prepare(cfg: &Config, map: &str) -> Result<ImportJob> {
+fn prepare(cfg: &Config, map: &str, again: bool) -> Result<ImportJob> {
     if cfg.map.is_some() {
         bail!("a map file is set (--map or map), so maps aren't looked up by name");
     }
@@ -998,7 +1238,11 @@ fn prepare(cfg: &Config, map: &str) -> Result<ImportJob> {
         default_tools_dir().as_deref(),
     )?;
     let cs2 = Installs::locate_cs2(&cfg.installs)?;
-    ImportJob::new(map, cli, &cs2, maps_dir)
+    if again {
+        ImportJob::again(map, cli, &cs2, maps_dir)
+    } else {
+        ImportJob::new(map, cli, &cs2, maps_dir)
+    }
 }
 
 /// `--import-map`: import the demo's map once if the map folder lacks it.
@@ -1019,11 +1263,23 @@ fn auto_import(
     }
 }
 
+/// What a failed Import again says: whether the earlier file is still in its
+/// place, or `astray` under another name.
+fn not_again(map: &str, astray: Option<&str>, error: &str) -> String {
+    match astray {
+        None => format!("{map} wasn't imported again, so the one you had stays: {error}"),
+        Some(now) => format!(
+            "{map} wasn't imported again, and your map file is now called {now}. Rename it to {map}.glb to use it: {error}"
+        ),
+    }
+}
+
 /// Pick up a finished import; on success, load the map.
 fn poll_import(
     mut import: ResMut<MapImport>,
     mut collision: ResMut<crate::collision_export::CollisionImport>,
     mut reload: MessageWriter<ReloadMap>,
+    mut toasts: ResMut<Toasts>,
 ) {
     let Some(r) = &import.running else {
         return;
@@ -1043,7 +1299,9 @@ fn poll_import(
     if let Some(note) = note {
         collision.last = Some((r.map.clone(), Err(note)));
     }
-    let map = r.map.clone();
+    let (map, again) = (r.map.clone(), r.again);
+    let kept = lock_tolerant(&r.shared.kept).take();
+    let astray = lock_tolerant(&r.shared.astray).take();
     let secs = r.started.elapsed().as_secs_f64();
     let peak = r.shared.peak.load(Ordering::Relaxed);
     import.running = None;
@@ -1054,11 +1312,20 @@ fn poll_import(
                 gib(peak),
                 files.len()
             );
+            if again {
+                toasts.push(format!("Imported {map} again."), false);
+                import.kept = kept.map(|k| (map.clone(), k));
+                reload.write(ReloadMap::Replaced(map.clone()));
+            } else {
+                reload.write(ReloadMap::Added);
+            }
             import.last = Some((map, Ok(())));
-            reload.write(ReloadMap);
         }
         Err(e) => {
             warn!("map import: {map} failed: {e}");
+            if again {
+                toasts.push(not_again(&map, astray.as_deref(), &e), true);
+            }
             import.last = Some((map, Err(e)));
         }
     }
@@ -1305,6 +1572,40 @@ mod tests {
     }
 
     #[test]
+    fn a_map_is_outdated_once_cs2_changes_its_package() {
+        let dir = temp_dir("outdated");
+        let (glb, vpk) = (dir.join("de_x.glb"), dir.join("de_x.vpk"));
+        let put = |p: &Path, text: &str, secs: u64| {
+            std::fs::write(p, text).unwrap();
+            let f = std::fs::File::options().write(true).open(p).unwrap();
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            f.set_modified(t).unwrap();
+        };
+        assert!(!is_outdated(&glb, &vpk), "nothing to compare");
+        // No record: the newer file says it.
+        put(&vpk, "one", 1000);
+        put(&glb, "glb", 2000);
+        assert!(!is_outdated(&glb, &vpk));
+        put(&vpk, "one", 3000);
+        assert!(is_outdated(&glb, &vpk));
+        // The record wins over the times while it is this glb's.
+        let record = |glb: &Path, vpk: &Path| {
+            let text = format!(
+                "{}\n{}",
+                fingerprint(glb).unwrap(),
+                fingerprint(vpk).unwrap()
+            );
+            std::fs::write(source_record(glb), text).unwrap();
+        };
+        record(&glb, &vpk);
+        assert!(!is_outdated(&glb, &vpk));
+        put(&vpk, "older", 500);
+        assert!(is_outdated(&glb, &vpk));
+        put(&glb, "another", 2000);
+        assert!(!is_outdated(&glb, &vpk), "the record is another glb's");
+    }
+
+    #[test]
     fn a_broken_export_is_never_installed_and_a_whole_one_is_recorded() {
         let dir = temp_dir("install-check");
         let cs2 = fake_cs2(&dir.join("CS2"), "de_x");
@@ -1314,11 +1615,11 @@ mod tests {
         let work = job.work_dir();
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("de_x.glb"), b"glTF").unwrap();
-        let e = format!("{:#}", job.install(&work).unwrap_err());
+        let e = format!("{:#}", job.install(&work, &Shared::default()).unwrap_err());
         assert!(e.contains("not a usable map"), "{e}");
         assert!(!job.target().exists());
         std::fs::write(work.join("de_x.glb"), tiny_glb()).unwrap();
-        job.install(&work).unwrap();
+        job.install(&work, &Shared::default()).unwrap();
         assert!(
             installed_by_us(&job.target()),
             "the import records what it installed"
@@ -1362,11 +1663,14 @@ mod tests {
         std::fs::create_dir_all(&work).unwrap();
         std::fs::write(work.join("exceptions.txt"), b"x").unwrap();
         std::fs::write(work.join("de_x_physics.glb"), b"p").unwrap();
-        assert!(job.install(&work).is_err(), "no de_x.glb written");
+        assert!(
+            job.install(&work, &Shared::default()).is_err(),
+            "no de_x.glb written"
+        );
         let map = tiny_glb();
         std::fs::write(work.join("de_x.glb"), &map).unwrap();
         std::fs::write(maps.join("de_x_physics.glb"), b"old").unwrap();
-        let moved = job.install(&work).unwrap();
+        let moved = job.install(&work, &Shared::default()).unwrap();
         assert_eq!(
             moved,
             vec![maps.join("de_x_physics.glb"), maps.join("de_x.glb")],
@@ -1379,9 +1683,250 @@ mod tests {
         let mut new = tiny_glb();
         new[20..24].copy_from_slice(b"{ } ");
         std::fs::write(work.join("de_x.glb"), &new).unwrap();
-        assert!(job.install(&work).is_err(), "an existing map is kept");
+        assert!(
+            job.install(&work, &Shared::default()).is_err(),
+            "an existing map is kept"
+        );
         assert_eq!(std::fs::read(maps.join("de_x.glb")).unwrap(), map);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Import again over each kind of file: only Sightline's own goes, any
+    /// other is kept with what lies beside it, and nothing changes when the
+    /// new map is no good or the user cancelled.
+    #[test]
+    fn importing_again_replaces_only_sightlines_own_map() {
+        let dir = temp_dir("again");
+        let cs2 = fake_cs2(&dir.join("CS2"), "de_x");
+        let maps = dir.join("maps");
+        let job = ImportJob::again("de_x", PathBuf::from("s2v.exe"), &cs2, maps.clone()).unwrap();
+        let work = job.work_dir();
+        std::fs::create_dir_all(&work).unwrap();
+        let export = |bytes: &[u8]| {
+            std::fs::write(work.join("de_x.glb"), bytes).unwrap();
+            std::fs::write(work.join("de_x_physics.glb"), b"new").unwrap();
+        };
+        let names = || {
+            let mut all: Vec<String> = std::fs::read_dir(&maps)
+                .unwrap()
+                .map(|e| e.unwrap())
+                .filter(|e| e.path().is_file())
+                .map(|e| e.file_name().into_string().unwrap())
+                .collect();
+            all.sort();
+            all
+        };
+        let read = |name: &str| std::fs::read(maps.join(name)).unwrap();
+        let (first, second) = (scene_glb("one"), scene_glb("two"));
+
+        // Sightline's own.
+        std::fs::write(job.target(), b"ours").unwrap();
+        record_install(&job.target());
+        std::fs::write(maps.join("de_x_physics.glb"), b"old").unwrap();
+        export(&first);
+        let shared = Shared::default();
+        let files = job.install(&work, &shared).unwrap();
+        assert_eq!(files, [job.target(), maps.join("de_x_physics.glb")]);
+        assert_eq!(
+            names(),
+            ["de_x.glb", "de_x.glb.installed", "de_x_physics.glb"]
+        );
+        assert_eq!(
+            (read("de_x.glb"), read("de_x_physics.glb")),
+            (first, b"new".into())
+        );
+        assert!(installed_by_us(&job.target()));
+        assert!(lock_tolerant(&shared.kept).is_none());
+
+        // Nothing is touched by a broken export, or once cancelled.
+        let before = names();
+        export(b"glTF");
+        assert!(job.install(&work, &shared).is_err());
+        export(&second);
+        shared.cancel.store(true, Ordering::Relaxed);
+        assert!(job.install(&work, &shared).is_err());
+        assert_eq!(names(), before);
+        assert_eq!(read("de_x.glb"), scene_glb("one"));
+
+        // The user's: a file changed since Sightline put it there counts too.
+        std::fs::write(job.target(), b"their own").unwrap();
+        std::fs::write(maps.join("de_x_world_physics.glb"), b"side").unwrap();
+        std::fs::write(maps.join("de_xy.glb"), b"another map").unwrap();
+        let shared = Shared::default();
+        job.install(&work, &shared).unwrap();
+        assert_eq!(read("de_x.glb"), second);
+        let Kept { file: kept, bytes } = lock_tolerant(&shared.kept).clone().unwrap();
+        assert!(
+            kept.starts_with("de_x.kept-") && kept.ends_with(".glb"),
+            "{kept}"
+        );
+        assert_eq!(read(&kept), b"their own");
+        let stem = kept.strip_suffix(".glb").unwrap();
+        assert_eq!(read(&format!("{stem}_world_physics.glb")), b"side");
+        let all = names();
+        let with_it = all.iter().filter(|n| n.starts_with(stem));
+        assert_eq!(bytes, with_it.map(|n| read(n).len() as u64).sum::<u64>());
+        assert_eq!(read("de_xy.glb"), b"another map");
+        assert!(!maps.join("de_x_world_physics.glb").exists());
+        let cfg = Config {
+            map_root: Some(maps.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            crate::config::find_map(&cfg, "de_x"),
+            Some(PathBuf::from("de_x.glb"))
+        );
+    }
+
+    /// Sightline's own collision for the old map stays beside the new map, not
+    /// used, until the export of the new one replaces it.
+    #[test]
+    fn sightlines_own_collision_is_replaced_too() {
+        let dir = temp_dir("again-collision");
+        let cs2 = fake_cs2(&dir.join("CS2"), "de_x");
+        let maps = dir.join("maps");
+        let job = ImportJob::again("de_x", PathBuf::from("s2v.exe"), &cs2, maps.clone()).unwrap();
+        let work = job.work_dir();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(job.target(), b"ours").unwrap();
+        record_install(&job.target());
+        let sidecar = maps.join("de_x_world_physics.glb");
+        std::fs::write(&sidecar, b"old").unwrap();
+        crate::collision::record_sidecar(&sidecar, &job.target());
+        let fits = || crate::collision::sidecar_matches(&sidecar, &job.target());
+        assert!(fits());
+
+        std::fs::write(work.join("de_x.glb"), scene_glb("new")).unwrap();
+        let shared = Shared::default();
+        job.install(&work, &shared).unwrap();
+        assert!(lock_tolerant(&shared.kept).is_none());
+        assert!(sidecar.exists() && !fits());
+
+        std::fs::write(work.join("de_x_world_physics.glb"), b"new").unwrap();
+        let collision = crate::collision_export::CollisionJob::after_import(&job);
+        collision.install(&work).unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"new");
+        assert!(fits());
+    }
+
+    /// Sightline 0.1.4 and older left no records, so whose such a map is can't
+    /// be told: it is kept, with its collision, and the new one gets its
+    /// records.
+    #[test]
+    fn a_map_from_before_the_records_is_kept() {
+        let dir = temp_dir("again-old");
+        let cs2 = fake_cs2(&dir.join("CS2"), "de_x");
+        let maps = dir.join("maps");
+        let job = ImportJob::again("de_x", PathBuf::from("s2v.exe"), &cs2, maps.clone()).unwrap();
+        let work = job.work_dir();
+        std::fs::create_dir_all(&work).unwrap();
+        let old = scene_glb("old");
+        std::fs::write(job.target(), &old).unwrap();
+        std::fs::write(maps.join("de_x_physics.glb"), b"old").unwrap();
+        std::fs::write(work.join("de_x.glb"), scene_glb("new")).unwrap();
+        std::fs::write(work.join("de_x_physics.glb"), b"new").unwrap();
+
+        // The old map stays, so its size is no room for the new one.
+        let vpk = std::fs::metadata(job.vpk()).unwrap().len();
+        let need = crate::collision_export::start_need(Some(vpk));
+        assert_eq!(need, crate::collision_export::RESERVE + vpk);
+        assert!(job.room(Some(need)).is_ok());
+        assert!(job.room(Some(need - 1)).is_err());
+
+        let shared = Shared::default();
+        let vpk = fingerprint(&job.vpk());
+        job.install(&work, &shared).unwrap();
+        std::fs::remove_dir_all(&work).unwrap();
+        job.record_source(vpk.as_deref());
+        let kept = lock_tolerant(&shared.kept).clone().unwrap();
+        assert_eq!(kept.bytes, old.len() as u64 + 3);
+        let stem = kept.file.strip_suffix(".glb").unwrap().to_owned();
+        let mut names: Vec<String> = std::fs::read_dir(&maps)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        let mut want = [
+            "de_x.glb".to_owned(),
+            "de_x.glb.from-vpk".to_owned(),
+            "de_x.glb.installed".to_owned(),
+            "de_x_physics.glb".to_owned(),
+            format!("{stem}.glb"),
+            format!("{stem}_physics.glb"),
+        ];
+        want.sort();
+        assert_eq!(names, want);
+        let read = |name: &str| std::fs::read(maps.join(name)).unwrap();
+        assert_eq!(read(&kept.file), old);
+        assert_eq!(read(&format!("{stem}_physics.glb")), b"old");
+        assert_eq!(read("de_x_physics.glb"), b"new");
+        assert!(installed_by_us(&job.target()));
+        // The next one is Sightline's own, so nothing more is kept.
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("de_x.glb"), scene_glb("newer")).unwrap();
+        let shared = Shared::default();
+        job.install(&work, &shared).unwrap();
+        assert!(lock_tolerant(&shared.kept).is_none());
+        assert_eq!(read(&kept.file), old);
+        assert_eq!(read("de_x.glb"), scene_glb("newer"));
+    }
+
+    /// When the new map can't be put in, the user's file is back in its place.
+    #[test]
+    fn a_swap_that_fails_puts_the_users_map_back() {
+        let dir = temp_dir("again-fails");
+        let cs2 = fake_cs2(&dir.join("CS2"), "de_x");
+        let maps = dir.join("maps");
+        let job = ImportJob::again("de_x", PathBuf::from("s2v.exe"), &cs2, maps.clone()).unwrap();
+        std::fs::create_dir_all(&maps).unwrap();
+        std::fs::write(job.target(), b"their own").unwrap();
+        std::fs::write(maps.join("de_x_physics.glb"), b"theirs too").unwrap();
+        let shared = Shared::default();
+        let gone = job.work_dir().join("de_x.glb");
+        assert!(job.swap_in(&gone, Vec::new(), &shared).is_err());
+        assert_eq!(std::fs::read(job.target()).unwrap(), b"their own");
+        assert_eq!(
+            std::fs::read(maps.join("de_x_physics.glb")).unwrap(),
+            b"theirs too"
+        );
+        assert_eq!(std::fs::read_dir(&maps).unwrap().count(), 2);
+        assert!(lock_tolerant(&shared.kept).is_none());
+    }
+
+    /// One file that can't go back keeps none of the others away, and the user
+    /// is told where the map is.
+    #[test]
+    fn every_file_is_put_back_that_can_be() {
+        let dir = temp_dir("again-astray");
+        std::fs::create_dir_all(&dir).unwrap();
+        let moved: Vec<(PathBuf, PathBuf)> = MAP_FILES
+            .iter()
+            .map(|s| {
+                (
+                    dir.join(format!("de_x{s}")),
+                    dir.join(format!("de_x.kept-1{s}")),
+                )
+            })
+            .collect();
+        // The map's own can't go back, nor can its `_physics.glb`.
+        for missing in [0, 3] {
+            for (i, (from, to)) in moved.iter().enumerate() {
+                let _ = std::fs::remove_file(from);
+                if i == missing {
+                    let _ = std::fs::remove_file(to);
+                } else {
+                    std::fs::write(to, b"theirs").unwrap();
+                }
+            }
+            assert_eq!(put_back(&moved), [moved[missing].clone()]);
+            for (i, (from, to)) in moved.iter().enumerate() {
+                assert_eq!((from.exists(), to.exists()), (i != missing, false));
+            }
+        }
+        let stays = not_again("de_x", None, "why");
+        assert!(stays.contains("stays") && stays.ends_with("why"));
+        let gone = not_again("de_x", Some("de_x.kept-1.glb"), "why");
+        assert!(gone.contains("de_x.kept-1.glb") && !gone.contains("stays"));
     }
 
     #[test]

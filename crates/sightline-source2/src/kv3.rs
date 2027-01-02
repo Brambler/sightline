@@ -108,6 +108,14 @@ impl Value {
         }
     }
 
+    /// The bytes of a binary blob.
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::Blob(b) => Some(b),
+            _ => None,
+        }
+    }
+
     pub fn as_object(&self) -> Option<&[(String, Value)]> {
         match self {
             Value::Object(m) => Some(m),

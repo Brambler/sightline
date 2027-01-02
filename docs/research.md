@@ -696,7 +696,7 @@ Source2Viewer-CLI.exe -i "<CS2>\game\csgo\maps\<map>.vpk" -f "maps/<map>.vmap_c"
 ```
 
 - Geometry only, as in §3. It writes `<map>.glb` and `<map>_physics.glb`.
-- It runs in a scratch folder inside the map folder, which is also its working directory, so `exceptions.txt` stays there. When it exits 0, the `.glb` files are moved into the map folder, `<map>.glb` last so the map never appears half-moved. An existing `<map>.glb` is never replaced. The scratch folder is always removed.
+- It runs in a scratch folder inside the map folder, which is also its working directory, so `exceptions.txt` stays there. When it exits 0, the `.glb` files are moved into the map folder, `<map>.glb` last so the map never appears half-moved. An existing `<map>.glb` is never replaced, but for Import again (§41.6). The scratch folder is always removed.
 - Which CLI: `source2viewer_cli` in the `--config` file or Settings > Paths, else the newest `Source2Viewer-CLI.exe` under `%LOCALAPPDATA%\Sightline\tools\*\`. Sightline doesn't download it (owner rule).
 - The map name must be plain (letters, digits, `_`, `-`, `.`; no `..`), and the VPK must exist.
 - Limits: it is stopped above 6 GB of memory (the CLI's working set from `tasklist`, read every second, since the app's memory watchdog doesn't see child processes), after 20 minutes, or on Cancel. The UI shows the time, peak memory and the CLI's last output line.
@@ -1041,7 +1041,7 @@ Source2Viewer-CLI exports maps geometry-only (§3), so the glb has POSITION, NOR
 
 - No texture was skipped on either map.
 - The read runs on its own thread while the map loads. In the release runs it finished 1.2 s before the geometry on de_inferno, and 0.35 s after it on de_cache, so de_cache shows grey for a moment before the textures appear.
-- The 125 / 126 primitives without a colour texture are glass, a lamp's glass (110 on de_inferno), `materials/dev/black_simple.vmat` and a fountain's water: shaders that have no `g_tColor`. They keep the plain material.
+- The 125 / 126 primitives without a colour texture are glass, a lamp's glass (110 on de_inferno), `materials/dev/black_simple.vmat` and a fountain's water: shaders that have no `g_tColor`. They kept the plain material until §41.5.
 - The large flat grey surface near the top of the de_inferno screenshot at this tick is none of these. It stays grey however its primitive is textured (checked by giving every untextured primitive, and every `background`/`backdrop`/sky material, another texture: it didn't change), and it is grey with textures off too. Not yet identified.
 - A fallback that textured an ambiguous fragment when every candidate looked the same (same colour texture and surface) textured 0 fragments on both maps, and was removed.
 
@@ -2156,7 +2156,7 @@ Decisions taken by the council, with the measurements behind them.
   - **NaN in a project.** A project key whose position, rotation or FOV is NaN or infinite is refused on load. So is a POV shot's frame rate or FOV, any number in a path's, a shot's or the render settings' visual settings, and the render frame rate (§11). Undo, the unsaved mark and the path preview compare the document with `==` every frame, so a NaN there would make every frame an edit. The wall check's scheduler compares paths with `same_path`: equal, or equal in their debug text. NaN never equals itself, so a path holding one (in a key, or in its visual settings) used to look changed every frame. That restarted the debounce forever, and the check never ran.
   - **Highlights after death.** A moment holds only the kills its player made before dying in that round (§19.11).
 - **Round 8 fixes** (2026-12-05, after the eighth review).
-  - **A way back from the refusal.** The map shown can't be replaced while Sightline runs: the map folder is read at startup, and File > Import map is offered only for a missing map. So the refusal now says to close Sightline, delete the map glb, start Sightline, open the demo and choose Import from CS2. That import writes `.from-vpk` and exports the collision with it.
+  - **A way back from the refusal.** (Since 2026-12-30 it is one click: Import again on the Map chip, §41.6.) The map shown can't be replaced while Sightline runs: the map folder is read at startup, and File > Import map is offered only for a missing map. So the refusal now says to close Sightline, delete the map glb, start Sightline, open the demo and choose Import from CS2. That import writes `.from-vpk` and exports the collision with it.
   - **A refusal belongs to its map.** The Path card used to hide "Get collision from CS2" whenever the last export's error held `IMPORT_AGAIN`, on any map. Now the error shows, and hides the button, only while the demo's map is the map it was about (`wall_check::import_error_for`).
 - **Entity brushes are not covered.** `<map>_physics.glb` (doors, breakables, `func_brush`; §26.1) isn't read, so a path through a door that is shut in the demo is not flagged. The Path card says so.
 - **The check** (`sightline_core::wall`, `bvh`). The path's own `PathEvaluator` (HLAE's interpolation) is sampled tick to tick. Each step tests the segment between consecutive eye positions (no tunnelling) against the tree with a sphere of the clearance radius `6.5·sqrt(1+tan²(h/2)+tan²(v/2))` (§26.3; 11.9 u at FOV 90, 16:9, from the FOV evaluated at that tick and the render aspect), and also whether the eye is inside solid. **Between two ticks the check follows the curve, not the chord** (changed 2026-12-05 after the council): the step is cut into 4 to `MAX_STEP_SAMPLES` = 256 parts by the path's own `PathEvaluator` evaluated at fractional times (position and FOV both; `wall::step`, the count from the curve's length measured through quarter points), and then **each piece between two samples is proven clear, not just sampled** (changed 2026-12-05 after the third review: samples that are only a few units apart still leave the curve between them unseen). Piece P to Q is tested as a ball of radius `|PQ|/2 + dev` around the chord's middle (plus a little slack for f32 rounding), where `dev = PathEvaluator::chord_deviation` bounds how far the curve strays from its chord: `h²/8 · max|p''|` per axis, `h` the piece's length in seconds. HLAE's cubic is C² and its `p''` is linear between two keys (the `y2` table), so its maximum over a piece is at an end; a linear path has no deviation between keys (`dev` = 0). If the BVH finds no surface in that ball, the whole piece of curve is clear of every surface, so it can't cross one. (The clearance, the Near finding, is tested at the samples.) If it does, the piece is halved, each half's chord is tested, and so on until a half is proven, a half is crossed, or `MAX_PROOF_SPLITS` = 1024 halvings (per step) are spent, which makes the step `inconclusive`. The proof does not depend on the sample spacing, so a bowing cubic or a fast straight move can't slip through. A cubic that bows through a wall between two ticks whose chord is clear is now a crossing (test `a_cubic_that_bows_through_a_wall_between_ticks_is_found`: x = 120, 20, 20, 120 against a wall at x = 0), and a fast straight move that grazes a wall is a Near and not a miss. A step whose curve needs more than `MAX_STEP_SAMPLES` parts (a teleport-like jump), that spends `MAX_PROOF_SPLITS` halvings without a proof, or that has no value to evaluate is **not** sampled more coarsely and called clear: the report is `inconclusive`, the card says "Not fully checked", the checklist shows amber and never green, and `wall_fix::clears` refuses any fix whose re-check is inconclusive (`Report::is_clear` is false for `too_long` and `inconclusive`; a crossing found in an inconclusive report is still reported). The check takes an `AtomicBool` it polls every tick (`check_cancellable`; `None` when cancelled). Keys spanning more than `MAX_CHECK_TICKS` = 2 h at 128 tps (921,600 ticks) are not sampled at all (the check would allocate a sample per tick): the report is `too_long`, the card says "Too long to check" and the checklist never shows it green. A hit is Wall, Glass or Near (the sphere reaches a surface the eye doesn't cross: "comes within N u of a wall; it may be cut off on screen"); Near findings beside a crossing are merged into it. Runs off-thread 0.2 s after the last edit; a result is kept only while its path is unchanged.
@@ -3062,3 +3062,363 @@ A low camera beside the shot that killed someone: it starts 0.5 s before the kil
 - **Bounded:** all of one request (its impact shots, its review after a kill, the bodies in its pictures) shares `REQUEST_WORK` visits of the map's tree, and an add-on's request that only looks, a draft too, a quarter of it. The search runs in the app's frame, so the window stands still for that long. Timed on 2026-12-29 with `cargo run --release -p sightline-core --example impact_timing` on a Linux computer, on made-up maps of 6 and 9.8 million triangles (the reader refuses more than about 9.85 million): a street 7-9 ms, a corridor 3 ms, a closet without a place 3-5 ms, the slowest of 5,000 kills in random places 17 ms and 0.7 million visits, so 32 shots in one request fit. A mesh made so that the tree rules nothing out uses up all 32 million visits in 0.6 s and is then refused. Not timed on a real map or on Windows. An add-on's request that runs out is refused (`too_much`) and changes nothing. While the map's walls are still being read it is refused with `walls_loading` before anything changes.
 - **The review** (`Review::after_kill`) looks at a captured body 0.5 s and 1 s after the kill and at the end: the share in the picture, how large, the share behind walls, and whether most of it is behind a smoke. In a recording the body can end up elsewhere, and the review says so. It looks at walls and smokes there, not at doors or other players.
 - **Suggestions:** `impact::suggest` names at most one kill per highlight, none for grenades and fire.
+
+## 41. The viewport's look: a map's own light, tints, sky and tone curve (checked and built 2026-12-30)
+
+Until now the viewport drew each colour texture under one white ambient light and one unshadowed sun. This section is what CS2's files hold instead, read from the installed VPKs, and how Sightline shows it (`sightline_source2::{environment, look}`, `sightline-app::map_look`). CS2 itself wasn't started for it. The source for everything not measured here is ValveResourceFormat's renderer ("VRF", which follows the game's compiled shaders) at commit [`b995fe6`](https://github.com/ValveResourceFormat/ValveResourceFormat/tree/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer); the glb facts are from the exporter Sightline uses, [21.2](https://github.com/ValveResourceFormat/ValveResourceFormat/tree/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/IO/Gltf).
+
+### 41.1 Where it is
+
+| What | File | Fields |
+|---|---|---|
+| Lightmaps | `maps/<map>/world.vwrld` | `m_worldLightingInfo`: `m_bHasLightmaps`, `m_nLightmapVersionNumber` (8 on the six maps looked at), `m_lightMaps[]` |
+| Entities | the `.vents` lumps in `m_entityLumps[]` and their `m_childLumps[]` | `m_entityKeyValues[].keyValues3Data` |
+| Sun | `light_environment` | `angles`, `color` (sRGB 0-255) × `brightness` × `brightnessscale`, `bakedshadowindex` |
+| Lamps | `light_barn`, `light_omni2`, `light_rect` | `directlight`: 1 is in the lightmaps already, 2 and 3 are lit as the game draws, 3 with a baked shadow (`bakedshadowindex`); `brightness` (stops), `color`, `range`, `skirt`, `size_params`, `shear`, `soft_x/y`, `shape`, cone angles |
+| Light probes | `env_combined_light_probe_volume`, `env_light_probe_volume` | `box_mins`/`box_maxs`, `origin`, `angles` (yaw only), `light_probe_size_x/y/z`, `light_probe_atlas_x/y/z`, `lightprobetexture`, `lightprobetexture_dlshd`, `handshake` |
+| Sky | `env_sky` | `skyname` (a `sky.vfx` material: `g_tSkyTexture`, `g_flBrightnessExposureBias`, `g_flRenderOnlyExposureBias`, `g_vTint`), `tint_color`, `brightnessscale`, `angles` |
+| Fog | `env_gradient_fog` | `fogstart`, `fogend`, `fogfalloffexponent`, `fogmaxopacity`, `fogcolor`, `fogstrength`, `heightfog`, `fogstartheight`, `fogendheight`, `fogverticalexponent` |
+| Exposure, tone curve, colour table | `post_processing_volume` with `master`, and its `.vpost` | `minexposure`/`maxexposure` (or the `log` ones), `exposurecompensation`; `m_toneMapParams`, `m_colorCorrectionVolumeData` (RGBA8, `m_nColorCorrectionVolumeDim` = 32 on all six) |
+
+Read without an error on de_ancient, de_cache, de_dust2, de_inferno, de_mirage and de_nuke. de_ancient's own sky entity is off (below), de_mirage and de_dust2 have no gradient fog that is on; each has between 43 and 116 probe volumes. The example `environment` prints a map's.
+
+**The sky of the map behind** (2026-12-31). A map's far hills and houses are a small map of their own, named by its `skybox_reference` (`targetMapName`) and packed by itself: `maps/prefabs/de_ancient/de_ancient_skybox.vpk` for de_ancient. All eleven maps looked at name one: de_ancient, de_ancient_night, de_anubis, de_cache, de_dust2, de_inferno, de_mirage, de_nuke, de_overpass, de_train and de_vertigo. Each of those small maps has an `env_sky` that is on. VRF loads the named map with the main one ([`SpawnGroupLoader.HandlePointPrefab`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Renderer/World/SpawnGroupLoader.cs), the name in [`WorldLoader.GetSpawnGroupMapName`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Renderer/World/WorldLoader.cs)) and puts its sky behind the picture before the main map's (`BackgroundFor` in [`Renderer.cs`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Renderer.cs)); a sky that is off isn't shown ([`EnvSky.cs`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Renderer/Entities/EnvSky.cs)). So the sky of the map behind counts first here too, and the map's own only where that one has none that is on or its package is missing (`Environment::read_sky_map`). The materials are in `pak01_dir.vpk`. Where it makes a difference:
+
+| Map | Its own `env_sky` | In the map behind | `brightnessscale` | Turned by |
+|---|---|---|---|---|
+| de_ancient | `sky_hr_aztec_02_lighting`, off | `sky_hr_aztec_02_v1` | 1.0 | 70° |
+| de_anubis | off | `sky_de_annubis` | 1.45 | 270° |
+| de_vertigo | off | `sky_de_vertigo` | 2.0 | 247.5° |
+| de_inferno | `s2_de_inferno_sky01`, brightness 0.5 | the same | 0.8 | 245°, as its own |
+| de_mirage | `sky_de_mirage`, not turned | the same | 1.0 | 146.25° |
+
+On the other six both are alike. Nothing else of that map is read, so its hills and houses aren't drawn. A turn of the `skybox_reference` itself isn't added to the sky's; it is 0 on all eleven. On de_ancient the glow in the sky then stands where the map's sun is, within 10 degrees (read off a picture). de_mirage's sky is a plain gradient without a sun, so its turn can't be checked that way and hardly shows.
+
+On de_inferno four frames CS2 recorded say which of the two it shows. Light on screen (linear, all pixels of the sky, the median), CS2's divided by Sightline's:
+
+| Tick | Sky, brightness 0.5 | Sky, brightness 0.8 | Bright surfaces |
+|---|---|---|---|
+| 30020 | 1.14 | 0.94 | 0.83 |
+| 30120 | 1.17 | 0.94 | 0.87 |
+| 30220 | 1.21 | 0.96 | 0.84 |
+| 30320 | 1.24 | 0.99 | 0.88 |
+
+With 0.8 the sky is 1 to 6 % too bright, and what else is bright in those frames 12 to 17 %. That fits an exposure under 1.0, which CS2 finds by itself and Sightline keeps fixed (§41.2); with 0.5 the sky would have to be the one thing CS2 shows brighter. The brightness only goes into the drawn sky: walls and reflections take theirs from the baked textures.
+
+### 41.2 The light
+
+- **Lightmaps.** `irradiance` (BC6H, 8192² with 2 mips) is the bounced and sky light at every surface with every lamp in it that is baked (`directlight` 1); the diffuse light is texture × occlusion, with no division by π. `direct_light_shadows` (8192²) holds how much of each baked light is *blocked*, one light per channel; the sun's is `bakedshadowindex`. Its format differs: BC7, ATI2N (de_inferno) or ATI1N (de_mirage, de_cache). `directional_irradiance` is only for normal maps and is skipped. ([`lighting_common.slang`, `lighting.slang`](https://github.com/ValveResourceFormat/ValveResourceFormat/tree/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Shaders/common))
+- **Sun.** `max(0, n·l)` × colour × (1 − blocked).
+- **Lamps.** Most are baked; de_nuke has 15 of 174 that aren't and de_inferno 6. Leaving them out made the floor under one 2.4 stops too dark against a frame CS2 recorded, with the walls around it right. The beams are VRF's ([`SceneLight.cs`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Renderer/SceneEnvironment/SceneLight.cs), [`lighting_barn.slang`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Shaders/common/lighting_barn.slang)): a light through a rectangle, spread, slanted, with soft edges, its brightness counted 100 units in front of it. A grid of 64-unit cells names the lamps that reach a place, so only pixels near one pay. Patterns ("cookies") and the moving shadows of `directlight` 2 are left out.
+- **Probes.** Six ambient-cube faces (+X, +Y, +Z, −X, −Y, −Z) stacked in the depth of a BC6H volume texture; the sun's shadow is in a second one a sixth as deep. The light is Σ face × n² over the three faces the normal points to, looked up half a probe inside the box at most. Volumes only ever turn about the vertical.
+- **Which one lights what.** A draw call with `m_bHasBakedLightingFromLightMap` uses the lightmap. Everything else uses the volume whose `handshake` its scene object names, and what an entity places (props, players, weapons) uses the finest volume it stands in. That last rule is Sightline's; the game's isn't known.
+- **Tone.** Exposure, then the "Uncharted 2" curve with the map's numbers (× 2.8 in front, divided by its value at the white point), then the 32³ table over the sRGB result, all in the material's own shader. So the viewport, the key preview, the Angles tiles and add-ons' pictures match without HDR targets or a post pass ([`post_processing.slang`](https://github.com/ValveResourceFormat/ValveResourceFormat/tree/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Shaders)).
+- **A straight tone curve.** de_nuke's `.vpost` turns the curve off with numbers that make a line (shoulder 0, linear strength and angle 0.001, toe 1, white 1.5 stops) and leaves the look to its table. The line runs below zero and its white with it, so a check for a positive white point throws the map's own numbers away.
+- **Exposure is fixed.** The game measures the picture and moves between the map's bounds. Sightline takes 1.0 and bounds it the way VRF does: under the minimum gives the minimum, anything else at most the maximum (de_nuke's range is 1.0 to 0.85, so 0.85).
+
+### 41.3 Which texture coordinate is the lightmap's
+
+Source2Viewer writes a draw call's two-component `TEXCOORD`s as `TEXCOORD_0`, `_1`, … in the order of its vertex buffers' fields, and drops the names ([`GltfModelExporter.Mesh.cs` at 21.2, L396-426](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/IO/Gltf/GltfModelExporter.Mesh.cs#L396-L426)). It also multiplies the lightmap UV by the world's scale already.
+
+- `CTRL.embedded_meshes[].m_vertexBuffers[].m_inputLayoutFields[]` has the layouts. On de_inferno the lightmap's field has `m_szShaderSemantic` = `LightmapUV`.
+- de_nuke's layouts have no such labels. There the material's input signature (`INSG`, `m_elems[]`) says it: the element named `vLightmapUV` has `m_nD3DSemanticIndex` 3, and that is the field to take.
+- On both maps it is always the *last* two-component set, so `map_mesh` keeps the last set next to `TEXCOORD_0`, and a draw call whose lightmap set isn't that one is lit by probes instead.
+
+### 41.4 Tints
+
+- A draw call has `m_vTintColor`, a scene object `m_vTintColor`, an aggregate's fragment its own (`m_aggregateMeshes[].m_vTintColor`, 0-255), an entity `rendercolor`. They multiply. A glb node is matched to its scene object by model name and place (within half a unit), since the glb holds neither.
+- **A thing with a skeleton** (de_nuke's four swinging doors and three vents, a fan and one more on de_inferno) has its mesh node at the glb's origin and stands where its skeleton does, as glTF has it. So its place is its first joint's (`map_textures::stands`). Without that no scene object matched, and the doors were left in their texture's own light grey, in the light of the map's origin. Their orange is the entity's `rendercolor` (255 153 0 and 223 149 32) on a `csgo_complex` material with `F_TINT_MASK`; the door's model has no material groups, and the entity asks for no skin.
+- `csgo_environment` and `csgo_environment_blend` take the tint's hue and keep the texture's brightness (`ColorizeTint`), only where the material's mask is. The others multiply (`g_flModelTintAmount`), where `g_tTintMask` lets them.
+- Vertex paint (`COLOR_0`): the environment shaders use it by its alpha; `csgo_complex` and the overlays multiply by it as it is, and all zeros means unpainted. The blend paint comes out of the exporter as `_TEXCOORD_4`.
+
+### 41.5 Recolouring and layers
+
+`sightline_source2::look` has the rules by shader, each with its VRF file. In short: contrast, saturation, brightness and a tint as two colour matrices per layer (`MatrixColorCorrect2`, `MatrixColorTint2` in [`VfxEvalFunctions.cs`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/Serialization/VfxEval/VfxEvalFunctions.cs)), about the colour texture's average, which is the reflectivity in its header; the texture's own scale, turn and offset; and for two layers, whichever's height texture reaches further, moved by the paint (`GetOldBlend`; no material on either map sets `F_USE_NEW_BLENDING`).
+
+One smaller thing the pictures showed: **surfaces that lie on others** (signs, stripes, logos: `F_DEPTH_BIAS`, or the material's `overlay` attribute) are modelled in the wall's own plane or a hair behind it. They need a depth bias or they flicker or sink in.
+
+**Water** (`csgo_water_fancy`) has no colour texture. Its colour is in its numbers, and `ShadeWater` in [`csgo_water_fancy.frag.slang`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Shaders/csgo/csgo_water_fancy.frag.slang) says how: what lies under the water fades with depth *d* (in hundreds of units) by `exp(-d × (1 - g_vWaterDecayColor) × g_flWaterDecayStrength)`, and `1 - exp(-d × g_flWaterFogStrength)` of `g_vWaterFogColor`, faded the same way, takes its place at four times the light a surface would get. `g_flWaterFogShadowStrength` is the part that is lit like a surface instead. `Material::water` does that sum. Waves, foam, floating dirt, caustics and reflections are left out.
+
+The game takes the depth from the picture behind the water, which one pass doesn't have. So the depth is Sightline's own choice: where 1/e of the light gets through, by the luminance of the material's own decay and fog. Whoever made the water set those strengths for the depth it has, and it fits the maps, where a line straight down from the water was measured in the glb:
+
+| Material | Assumed depth, units | Measured, units | Colour (linear, × the light) | Covers |
+|---|---|---|---|---|
+| `nuke_water`, de_nuke's pool | 150 | 262 | 0.20, 1.11, 1.88 | 83 % |
+| `hr_aztec_water_shallow`, de_ancient | 25 | about 18 | 0.02, 0.02, 0.01 | 79 % |
+| `inferno_fountain`, de_inferno | 57 | about 21 | 0.04, 0.10, 0.06 | 70 % |
+
+So the pool is cyan as in CS2's frames, and the fountain is cloudier than it should be. de_ancient hasn't been looked at.
+
+**Other materials without a `g_tColor`** (all on de_nuke, de_inferno, de_cache, de_mirage, de_dust2 and de_ancient): `csgo_glass` shows its dust texture, as opaque as `g_flTranslucencyRemap` says, and lamp glass is the same shader; `csgo_black_unlit` (`dev/black_simple`) is black; `csgo_effects` isn't drawn. On de_nuke two surfaces stay unknown, so grey: `dev/reflectivity_30` is in `game/core/pak01_dir.vpk`, which Sightline doesn't open.
+
+### 41.6 A map CS2 has changed since its glb was made
+
+The lightmap's coordinates are in the glb, the lightmap in the installed VPK. CS2 relights a map with most updates to it (de_inferno, de_mirage and de_cache on 2026-12-17), and then the coordinates point at the wrong places: blotches of light and shadow all over. `map_import::is_outdated` tells: by the import's record of the VPK, else by which file is newer. An outdated map gets its light from the probes, which are placed in the world and always fit, and reads no lightmap. The Map chip reads "de_inferno · outdated" and offers Import again.
+
+**Its pieces have other names too.** The compiler numbers the merged pieces afresh, so a name in the old glb can mean another piece in the new package: a wall in the wrong stone, a sign's arrow on a facade, plain white where a name is gone. The glb gives a piece's number of indices, and so does its draw call (`m_nIndexCount`). A box can't be compared, since the exporter gives every fragment its whole group's. On a de_inferno glb from before 2026-12-17, of 6,192 fragments:
+
+| Fragments | Triangles | |
+|---|---|---|
+| 2,008 | 1.86 M | same size under the same name |
+| 1,884 | 1.31 M | that size elsewhere in the same group |
+| 2,300 | 5.12 M | no piece of that size left |
+
+Of 412 other pieces (`n0_lr0_c18_s_cb_mesh`) 298 had moved, mostly by one in the cluster's number; the 128 placed models were all as before. So for an outdated map only (`Resolver::resolve_older`, tests beside it):
+
+- Same name and same size: what the name says. Placed models always count as this.
+- A fragment of another size: the piece of that size in its group; if several, or none, the material and tint most of the triangles have.
+- Another piece: the one named the same but for its numbers, by size. One that wasn't merged (`…_nomerge44_inferno_tile_floor_03_b`; the compiler cuts the material's name at 23 letters) else gets what its like have.
+- A decal (`…_mesh_overlay…`) that isn't the same piece isn't drawn: none is calmer than a wrong one.
+- What is still unknown is grey, in the map's light. That goes for a current map's surfaces too when their material can't be read or has no look (§41.5); they used to be white.
+
+Its light has two rules of its own, since probes stand some way apart and some are inside walls, where it is dark. A piece uses the finest volume that holds two thirds of its box's corners and middle (`volume_around`), not the one at its middle; and each point is looked up one probe in front of its surface (`LitBy::InFrontOf`). Next to four frames CS2 recorded on de_inferno the outdated map shows the right materials; what is missing is the lightmap's detail, above all the sun's sharp shadows, some tints (a yellow house is grey) and the decals.
+
+**Import again** (`map_import`, `ImportJob::again`) exports into the scratch folder, checks the new glb, swaps it in and has it read again, with the first import's limits and disk rule. Until the swap the old map stays in use, and a failed or cancelled import changes nothing. If the swap itself fails, every file moved aside is moved back, the map first (`put_back`), and if the map can't be, the message gives the name it has now. Only a map that Sightline installed and nobody changed since is replaced. Any other is renamed to `<map>.kept-<unix secs>.glb`, with its `_physics` and `_world_physics` files, and the chip says so, with its size. That includes every map imported before 0.1.5, which wrote no records. The lookup by map name takes `<map>.glb` only, in 0.2.0 as well, so neither sees the kept file. Bevy hands out a file it still has loaded, so the scene first lets go of the old map and asks for the new one once the asset server has forgotten the path (`scene::wait_for_map`). The CLI may use its 6 GiB while a map is loaded.
+
+### 41.7 Sightline's own choices: the darkest surface, and fog from high up
+
+**Black surfaces.** On a current de_inferno a follow camera at tick 30000 showed pure black: "Over the shoulder" 100 % of the picture, "High shoulder" 76 %, "Chase" 30 %. That isn't a fault: the lightmap coordinates are right and the texels under them are 0 to 3 of 255. The camera stands 2.5 to 13 units from the inside of a gap 5 to 16 units wide, where no player's eye gets and no light does either; the game's own camera would show black too. Where players look nothing is that dark. Of 3,831 rays from living players' eyes on both maps, 3 hit a texel of exactly 0, none one of 1 to 13, and 0.2 % one of up to 20.
+
+So surfaces have a least light (`lift_black` in `map_look.wesl`), 0.03 linear, about half the darkest a player sees: enough to tell shapes, up to 4 times as much on a surface nearer than half a player's width (which only a camera can be), and less the more it is seen edge on. It only fills up to that level, so it leaves everything lighter as it is. On four player views from the ground at most 0.03 % of the pixels moved by more than 2 of 255.
+
+**Fog from high up.** `env_gradient_fog` counts the distance from the camera, so the game's own numbers do give haze over a whole map seen from above: 4 of 255 on average in de_inferno's opening view, a visible blue veil. They were set for players. The fog is therefore whole up to 1,000 units above the highest place a player starts (`info_player_terrorist`, `info_player_counterterrorist`), gone 1,000 higher, and smooth between. Views from the ground stay exactly as they were. The other side of it: a path camera up there shows less haze than CS2 records.
+
+### 41.8 What is still different from the game
+
+Left out, roughly by how much it shows: normal maps, reflections and highlights on what §41.11 leaves out, the shadows of the sun's moving cascade other than the players' (§41.9; the baked shadow is softer and has no wire fence in it), the 3D skybox (hills, cooling towers), automatic exposure, bloom, light shafts and other `csgo_effects` surfaces, lamp patterns, texture details and a blend's third layer and border tint, blood and bullet holes.
+
+Under the horizon the sky darkens to the viewport's backdrop. That is Sightline's own choice: the game never shows it, and on de_inferno it is glaring white.
+
+### 41.9 The shadows of players and what they hold
+
+The baked light has nothing in it that moves, so players looked as if they floated. CS2 draws them into the sun's shadow map. Sightline draws no shadow map: a second pass over the map's depth is what weaker GPUs can't spare, and the baked light says already where the sun reaches. The map's one pass works the shadows out from a rough body (`map_look/bodies.rs`, `past_bodies` in `map_look.wesl`):
+
+- **The body** is the game's own: a model's hitboxes, 19 capsules on its bones (`m_hitboxsets[0].m_HitBoxes[]` in the model's `DATA`: `m_sBoneName`, `m_vMinBounds` and `m_vMaxBounds` as the capsule's ends, `m_flShapeRadius`, `m_nShapeType` 2; [`Hitbox.cs`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/ValveResourceFormat/Resource/ResourceTypes/ModelData/Hitbox.cs)). The bone names there differ from the skeleton's in case only (`leg_upper_l`, `leg_upper_L`). They sit on the posed bones, so the shadow walks as the player does. A model without them, and a player drawn as a capsule, throws the hull's shadow. What a player holds is cut across its length into five parts, each a rod as thick as the part.
+- **The sun**: a pixel the sun reaches looks along the ray to the sun for the rod nearest to it. The edge widens with the distance to the rod by half the sun's width in the sky (`angulardiameter` of `light_environment`: 0.4° on de_nuke, 0.3° on de_inferno). This takes from the sun's part of the light only, which the lightmap has already made nothing in the shade, so nothing is darkened twice.
+- **The baked light** loses what the rods nearby hide of the surface's view, each taken as a ball at its nearest point, fading out 0.9 m from the body. That grounds a player who stands in shade, where there is no sun to take.
+
+All bodies are in one 64 x 96 half-float texture, written when something moved: per body its rods, and a plan of the map seen along the sun, whose 2 m cells name the bodies that can matter there (it repeats every 128 m). A pixel with nobody near reads one texel and is done. All views read the same texture, so the Angles tiles, the key preview and its Pop out show the same shadows. A player looked out of is hidden from that camera only and keeps their shadow.
+
+Sightline's own choices, not the game's: the 0.9 m; an edge at least 2 cm soft either way; the hidden share counting up to double on floors, as baked light comes more from above than from all sides alike; at most 32 bodies and 31 rods each. Left out: players throw no shadow on themselves or each other, bodies and dropped weapons none at all, and lamps no sharp ones. Without map light or with map textures off there are no shadows.
+
+### 41.10 What it costs (measured 2026-12-30)
+
+Measured before §41.7 and the rules for an outdated map were added, which cost a few instructions a pixel. The times with everything are under "The RTX card, everything together", below.
+
+RTX 4070 Ti, release build, 1920x1080 window, no vsync, drawing every frame, 1,500 frames a view after everything had loaded; the middle of three runs each, `origin/main` 94d0bab and this version taking turns. Player views are the first living player of each side at tick 30000; the grid is the Angles grid's eight pictures. GPU time is from two more runs with Bevy's render diagnostics on, summed over the passes.
+
+| Map, view | Median ms | Slowest 1 % ms | GPU ms |
+|---|---|---|---|
+| de_nuke, opening view | 4.69 → 4.47 | 6.2 → 6.3 | 1.06 → 1.23 |
+| de_nuke, player, T | 4.94 → 4.57 | 7.7 → 7.1 | 1.18 → 1.18 |
+| de_nuke, player, CT | 4.64 → 4.18 | 6.2 → 5.8 | 0.97 → 1.04 |
+| de_nuke, Angles grid | 11.26 → 10.85 | 16.2 → 16.0 | 2.90 → 2.58 |
+| de_inferno, opening view | 4.41 → 4.35 | 6.9 → 6.8 | 1.15 → 1.28 |
+| de_inferno, player, T | 4.70 → 4.65 | 6.1 → 6.1 | 0.82 → 0.91 |
+| de_inferno, player, CT | 4.44 → 4.25 | 7.1 → 6.3 | 1.14 → 1.29 |
+| de_inferno, Angles grid | 10.81 → 9.93 | 17.9 → 17.5 | 2.67 → 2.44 |
+
+| Map | Start to textured map, s | Peak private memory, MB | Graphics memory, MB |
+|---|---|---|---|
+| de_nuke | 1.3 → 1.5 | 2213 → 2367 | 855 → 1111 |
+| de_inferno | 2.7 → 3.3 | 4278 → 4599 | 1405 → 1405 |
+
+**On a weaker GPU** (Apple M1 Pro, Metal, the same views and window, the median in ms of 500 to 1,500 frames; no GPU times there). The RTX card hid two faults of the shader that this one shows, both mended (two views are the same to the pixel before and after; in the Angles grid 1 % of the pixels moved, nearly all by 1 of 255):
+
+- `discard` stood in every material's shader behind a flag. A shader that may leave a pixel out can't have hidden surfaces skipped before it runs. It is now compiled in only for materials with holes (`MAY_DISCARD`, which Bevy sets for `AlphaMode::Mask`).
+- The material's 700 bytes were copied for every vertex and pixel. They are now read in place, through a pointer.
+
+| Map, view | 94d0bab | Before | Mended | With players' shadows |
+|---|---|---|---|---|
+| de_inferno, opening view | 8.0 | 16.6 | 11.4 | 12.2 |
+| de_inferno, player, T | 4.7 | 6.8 | 5.2 | 5.2 |
+| de_inferno, player, CT | 5.7 | | 8.2 | 8.8 |
+| de_inferno, Angles grid | 18.5 | | 25.4 | 27.2 |
+| de_nuke, opening view | 6.0 | | 7.3 | 7.4 |
+| de_nuke, player, T | 5.3 | | 6.3 | 6.5 |
+| de_nuke, player, CT | 4.8 | | 5.0 | 5.0 |
+| de_nuke, Angles grid | 21.1 | | 27.4 | 28.5 |
+| de_inferno, close to a player in the sun | | | 5.1 | 5.1 |
+| de_nuke, close to a player in the sun | | | 5.7 | 5.7 |
+
+The first numbers from this Mac, taken while the look was built, were compared only with the version it was picked from (the column "Before"), not with 94d0bab; that column came later. The RTX card was timed again on 2026-12-31, below.
+
+About 1 ms of the difference to 94d0bab is there for every picture drawn, also in a 640x360 window (5.1 → 6.2) and for a good part also with a shader that only reads the colour texture, so eight times in the grid. It goes with the textures bound: the same window took 6.7 ms with groups of 32 textures instead of Bevy's 64 on macOS, and 12.0 to 12.3 without groups (Bevy's number elsewhere, 2,048, gives the same on a Mac, because it isn't used: Bevy counts a material's textures as samplers too, over a dozen here, and that many times 2,048 is over the 1,024 a Mac allows), and wgpu announces every texture of a group to Metal again whenever the group is bound. The RTX card shows nothing of it: no view's frame takes measurably longer there than 94d0bab's (below). The rest is per pixel, about 0.5 ms for each further texture read at this size, which is also what the shadows cost where nobody is near. Their texture is 48 KiB. The first table for the RTX 4070 Ti, above, is from before the two mends and the shadows; the last one, below, is with them.
+
+So on a Mac a material's textures and samplers together, times 64, have to stay within 1,024 ([`sampler_binding_count`](https://docs.rs/bevy_render_macros/0.20.1/src/bevy_render_macros/as_bind_group.rs.html)): a 17th in `MapLook` would give every material a set of its own there.
+
+**One vertex layout** (2026-12-31). Bevy draws in groups, one for each pipeline, set of textures and block of meshes, and does some work on the processor for each group, view and frame. A pipeline is also split by the attributes its meshes have, and the exports differ there: only blended map surfaces had the layer blend, and what hangs on a skeleton came with or without tangents, a second UV set and face shapes. None of that is drawn or moved (no exported clip moves a face, and every resting weight is 0). So every map mesh has the blend now, zeros where the file has none, and what hangs on a skeleton keeps place, normal, texture coordinates, joints and weights only (`map_mesh::skinned`). Groups a frame where one set holds all textures, as on Windows (counted on the Mac by leaving the set out of the count), and the median ms of a frame on the M1 Pro (two runs each, the programs taking turns; a range where the runs differ):
+
+| Map, view | Groups | M1 Pro, ms |
+|---|---|---|
+| de_inferno, opening view | 10 → 6 | 12.1 → 11.8 |
+| de_inferno, player, T | 6 → 5 | 5.0-5.1 → 4.6-4.7 |
+| de_inferno, player, CT | 9 → 6 | 8.7 → 8.2 |
+| de_inferno, Angles grid | 74 → 47 | 27.3 → 26.2 |
+| de_nuke, opening view | 8 → 5 | 7.4 → 7.2-7.4 |
+| de_nuke, player, T | 8 → 5 | 6.4 → 6.3 |
+| de_nuke, player, CT | 8 → 5 | 5.0 → 4.8-4.9 |
+| de_nuke, Angles grid | 72 → 45 | 28.3 → 26.7 |
+
+The single views are the same but for 5 pixels in a frame at most, the grids but for 550 to 2,250 of 2 million, up to 39 of them by more than 4 of 255 (this and the change of the sky's order together). The blend takes 4 bytes a vertex, about 30 MB of graphics memory on de_inferno and 17 on de_nuke (worked out, not measured); what is on a skeleton takes less than before. The RTX card's times are below.
+
+**The shadows close by** (2026-12-31). The RTX card was timed again with the mends and the shadows: every view's frame time is below 94d0bab's, but de_inferno's T view took the GPU 0.86 → 1.10 ms, 28 % more, with a map file imported before a game update (23 % with a fresh one). That view looks out of a player who stands beside a wall: their own body, hidden from the view, and their weapon are near a fifth of it, and each such pixel looks at all 24 rods. On the M1 Pro, where the difference shows only in a 3840x2160 window (the mean in ms, as fast and slow frames take turns there):
+
+| de_inferno, player, T | ms |
+|---|---|
+| Without shadows | 8.50 |
+| As first built | 10.00 |
+| The sun's part worked out after the lamps instead of before | 9.67 |
+
+A value kept through the lamps' loop costs every pixel, near a player or not, so the other views gained too: 0.2 to 0.4 ms at that size, up to 0.3 ms in the usual window. What is left can't be had for nothing: reading the plan is 0.28 ms, looking at the bodies it names 0.16 and the rods 0.6, in proportion to their number. Without a gain worth its code, or slower: plan cells of 1 m (0.05 ms), the plan read earlier or from another texture, several rods read at once, numbers worked out beforehand, and leaving out the baked shadow on surfaces that face away from the sun. Sharing the rods among the four pixels of a square took 0.4 ms off, but left squares under a shoe. On the RTX card, with the changes after it, that view now takes 0.93 ms with a fresh map file (9 % over 94d0bab); with the old file it gained nothing (1.10 before, 1.12 now).
+
+**The RTX card, everything together** (2026-12-31): the mends, the shadows, the sky, one vertex layout and, in the last number of each, shine with fewer kinds of material (§41.11). The same card and runs as in the first table, but a window of 1936x1119 with a 3D view of 1396x887 (1344x887 for the grid), the interface of 94d0bab in all three programs, and the programs taking turns; the middle of three runs each, except the GPU times of de_nuke and of the old file, which are one run. 94d0bab → without shine → with shine:
+
+| Map, view | Median ms | GPU ms |
+|---|---|---|
+| de_inferno, opening view | 4.17 → 4.05 → 4.12 | 1.17 → 1.32 → 1.30 |
+| de_inferno, player, T | 4.78 → 4.73 → 4.60 | 0.85 → 0.93 → 0.96 |
+| de_inferno, player, CT | 4.15 → 4.17 → 4.13 | 1.16 → 1.31 → 1.31 |
+| de_inferno, Angles grid | 10.69 → 9.20 → 9.50 | 2.59 → 2.41 → 2.43 |
+| de_inferno from before a game update, opening view | 4.22 → 4.16 → 4.08 | 1.14 → 1.38 → 1.31 |
+| the same, player, T | 4.82 → 4.50 → 4.59 | 0.86 → 1.12 → 1.15 |
+| the same, player, CT | 4.19 → 4.18 → 4.12 | 1.15 → 1.28 → 1.30 |
+| the same, Angles grid | 10.81 → 9.15 → 9.36 | 2.60 → 2.46 → 2.65 |
+| de_nuke, opening view | 4.68 → 4.35 → 4.54 | 1.02 → 1.17 → 1.22 |
+| de_nuke, player, T | 4.99 → 4.44 → 4.54 | 1.18 → 1.19 → 1.29 |
+| de_nuke, player, CT | 4.60 → 4.45 → 4.32 | 0.95 → 1.00 → 0.96 |
+| de_nuke, Angles grid | 11.06 → 10.00 → 10.76 | 2.82 → 2.66 → 2.82 |
+
+| Map | Start to textured map, s | Peak private memory, MB |
+|---|---|---|
+| de_inferno | 2.8 → 3.4 → 3.1 | 4256 → 4660 → 4834 |
+| de_inferno from before a game update | 2.7 → 3.1 → 3.4 | 4302 → 4381 → 4413 |
+| de_nuke | 1.5 → 1.5 → 1.7 | 2153 → 2291 → 2361 |
+
+No view's frame takes longer than 94d0bab's beyond what runs of one program differ by, and the grids are 3 to 15 % faster. The slowest 1 % goes both ways by up to a fifth, no more than between runs of one program. The GPU has at most 21 % more to do, but for the T view with the old map file (30 % without shine, 34 % with it), which a new import mends. The highest memory of any run was 5,017 MB, on de_inferno with shine.
+
+Windows' counter of graphics memory grows in blocks of 256 MB; the light itself is 124 MB on de_nuke and 135 MB on de_inferno, and the extra masks and layers 35 and 80 MB.
+
+**Drawing is bound by the CPU here**, with 6,000 to 9,000 map meshes: a frame is 4 to 5 ms and the GPU has about 1.2 ms of it. What paid for the look:
+
+- `apply_textures` went over every map primitive in every frame, because the UI touches `SceneView` each frame and `is_changed` says so. It now compares the switch itself. About 1 ms.
+- Bevy sorts lights into a grid per camera even when a scene has no point lights, on the GPU by default (`GlobalClusterSettings`). `ClusterConfig::Single` and no GPU clustering leave it out.
+- The camera that carries egui had the default 4x MSAA, so the finished picture was copied into a multisampled target first. `Msaa::Off` on that camera.
+- Every map mesh has the same vertex attributes, so there is one pipeline to bind instead of one per combination, and normals and lightmap coordinates are packed (`compress_normals`, `compress_uv1`).
+- Textures are read on up to six threads (`MaterialSet::fetch`): the map's share of the job fell from 2.9 to 1.9 s on de_inferno and from 1.5 to 1.05 s on de_nuke, with pixel-identical pictures.
+
+On a weak GPU the balance turns: the single views cost the GPU 0 to 16 % more than before (at most 0.17 ms here), the Angles grid about 10 % less.
+
+Checked too: without bindless textures and on DirectX 12 the picture is right (DirectX 12 with the same private memory as before, not timed); a GPU without BC6H gets the plain look. Idle still falls to four frames a second, with the same CPU use as before.
+
+### 41.11 What shines: roughness, metal and the map's own cube maps (built 2026-12-30)
+
+Without this metal is plain grey paint: on de_nuke 4,913 of 8,581 draw calls have some metal in them. The game adds, to the light a surface scatters, the light it mirrors from around it (cube maps placed in the map) and the sun's highlight. `map_look.wesl` does both in the same one pass. The formulas are VRF's: [`pbr.slang`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Shaders/common/pbr.slang), [`envmap.slang`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Shaders/common/envmap.slang), [`lighting.slang`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Shaders/common/lighting.slang), [`SceneEnvMap.cs`](https://github.com/ValveResourceFormat/ValveResourceFormat/blob/b995fe6e71df4738b40a9b4e908f98195601400e/Renderer/Renderer/SceneEnvironment/SceneEnvMap.cs).
+
+**The switch.** `map_look::SHINE` is a constant in the source, and there is no button for it. Off, no shader has the code, no texture more is read, and four pictures were the same to the pixel as before it was built. On, only materials that mirror something get the shader with it (`SHINE` as a shader definition, like `MAY_DISCARD`).
+
+**Where the numbers are**
+
+| What | Where |
+|---|---|
+| Roughness | the blue of the normal texture (`g_tNormal`, `g_tNormal1`, `g_tLayer1NormalRoughness`); the environment shaders move it by `g_fTextureRoughnessContrastN` and `g_fTextureRoughnessBrightnessN` |
+| Metal, environment shaders | the alpha of `g_tHeightN`, unless `g_bMetalnessN` is off |
+| Metal, `csgo_complex` and `csgo_simple` | with `F_METALNESS_TEXTURE` the colour's alpha, or the green of `g_tMetalness` where that alpha is the material's holes; else the number `g_flMetalness` |
+| `csgo_lightmappedgeneric` | mirrors only with `F_SPECULAR_INDIRECT` |
+| Cube maps | `cubemaptexture` and `array_index` of `env_combined_light_probe_volume` and `env_cubemap_box`: one BC6H array a map, 256 texels a side, 7 mips; 116 cubes on de_inferno, 93 on de_nuke |
+| Which one | the box (`box_mins`, `box_maxs`, `origin`, `angles`) that holds the place; where several do, the higher `indoor_outdoor_level`, then the smaller |
+| The light a cube holds | the array's extra data of type 5 (`CUBEMAP_RADIANCE_SH`): 27 numbers a cube, nine each for red, green and blue |
+
+**How it is put together**
+
+- The mirrored ray is followed to the wall of its box and looked up from the box's middle, blurred by roughness (mip √roughness × 5).
+- A cube map stands for a whole room. What it gives is scaled down where less light reaches the surface than the cube map holds towards the same side (`min(luminance of the baked light / light of the cube, 1)`). Without that dark corners glow.
+- Under the lightmap, non-metals go from the cube map to the lightmap's own light between roughness 0.2 and 0.3, as in the game.
+- What is mirrored is taken from what is scattered. Metal scatters nothing and mirrors in its own colour.
+- The boxes and a grid of 96-unit cells naming up to four of them go into the small table the lamps are in already, so a pixel looks at one box, mostly.
+- The roughness texture takes the place of the second layer's colour, which one-layer materials have no use for, and the numbers sit in unused parts of the material's block. So the cube maps are the only new texture bound.
+
+**Sightline's own choices**
+
+- *Which materials mirror* (`settle_gloss`): those with an average roughness under 0.4 or an average metal over 0.05, by the averages in the textures' headers (within about 0.1 of the texels' own mean on both maps). A non-metal under the lightmap shows no cube map from 0.3 on, and a texture is smoother in places than on average.
+- Cube maps are read at 64 texels a side, roughness at 512.
+- Two-layer materials take each layer's average roughness, as both textures of the layers are in use.
+- The table of how much a surface mirrors is replaced by [Karis' fit](https://www.unrealengine.com/en-US/blog/physically-based-shading-on-mobile), which needs no texture.
+
+**Checked.** With every surface made a mirror for a test, reflections lie where they belong: the red shop on its own side of the street and on the wall across from it. Distance from the eight frames CS2 recorded (mean colour difference, less is closer): de_inferno 5.6, 4.9, 5.1, 5.9 → 5.6, 4.9, 5.1, 5.5; de_nuke 27.7, 16.4, 15.3, 12.4 → 26.0, 15.2, 14.7, 11.9. The bright patch on de_nuke's lower floor lies nearly where CS2 has it. An outdated map stays calm.
+
+**Left out:** bumps in the mirrored picture (that takes the normal maps, which are in the same textures), highlights of lamps, soft edges between two boxes, and any shine on players, weapons, glass, water, overlays and other see-through things. The lightmap's faint reflection on rough surfaces is left out for materials that don't mirror. A metal door near a lamp that isn't baked is therefore a little too dark.
+
+**What it costs** on the M1 Pro of §41.10, 1920x1080, median ms of 500 frames, the three taking turns:
+
+| Map, view | Before | Built in, off | On | On, materials sorted |
+|---|---|---|---|---|
+| de_inferno, opening view | 12.2 | 12.4 | 12.8 | 12.2 |
+| de_inferno, player, T | 5.1 | 5.2 | 6.1 | 5.1 |
+| de_inferno, player, CT | 8.8 | 8.5 | 9.1 | 8.7 |
+| de_inferno, Angles grid | 27.2 | 27.4 | 28.1 | 26.8 |
+| de_nuke, opening view | 7.6 | 7.4 | 9.7 | 9.6 |
+| de_nuke, player, T | 6.5 | 6.2 | 7.6 | 7.3 |
+| de_nuke, player, CT | 5.1 | 5.0 | 5.6 | 5.0 |
+| de_nuke, Angles grid | 28.5 | 27.5 | 32.6 | 31.8 |
+
+So with the materials sorted (below) nothing on de_inferno against "Before", and up to 2.0 ms in single views of de_nuke, where most of the picture is metal. In de_nuke's opening view about 0.9 ms of it is finding the box and the ray's wall, 0.3 the cube map and 0.2 the roughness (measured with those parts of the shader left out); the rest is arithmetic. On the RTX 4070 Ti (2026-12-31, materials sorted, the middle of three runs with and without shine; a build with the new interface, so a 3D view of 1396x836, and a de_inferno map file from before a game update, §41.10) shine took the GPU 0.02 to 0.04 ms more in de_inferno's single views and 0.03 to 0.10 in de_nuke's, and 0.11 and 0.14 in the grids. The frame time there is the processor's: nothing in de_nuke's single views (-0.07 to 0.01 ms) and 0.15 in its grid, but on de_inferno 0.19 in the opening view (4.26 → 4.45), 0.23 in the CT view (4.16 → 4.39) and 0.83 in the grid (9.87 → 10.70).
+
+"Off" isn't quite "Before", by up to 0.3 ms in a single view and 1.0 in the grid, mostly to the good, though the pictures are the same to the pixel. **Such differences come from how `MapLook` is declared, and aren't understood.** One more plain `bool` in the struct, which only repeated whether the cube maps were there, cost de_nuke's opening view 0.9 ms and its grid 2.2 ms with shine on or off, and made de_inferno's opening view 0.6 ms faster; it is the same in every run. The binding for the cube maps alone, and one more value in the pipeline's key alone, change nothing. So on this Mac time any change to that struct before believing a millisecond.
+
+**Materials are sorted by kind** (`map_look::sort_by_kind`). As first built, de_inferno's Angles grid had 6 to 11 late frames in a hundred (over 4 ms late), where "Before" had one at most; its slowest 1% took 40 ms at a median of 28, against 29 to 30 at 27. The marks of each frame's steps showed why:
+
+- Bevy draws in groups, one for each pipeline, each set of textures and each block of meshes, and writes small buffers for every group, view and frame. A set holds [64 textures on a Mac and 2048 elsewhere](https://docs.rs/bevy_render/0.20.1/src/bevy_render/render_resource/bindless.rs.html), so on a Mac the map has over 20. Sets are filled in the order new materials come out of a hash set, so nearly every set held shiny and plain materials, and each made a group: 720 a frame in the nine views, against 471 before.
+- That step took 13 ms instead of 8, submitting 11.4 instead of 9.6, and the render thread no longer waited for the screen's next buffer (6 ms before, 0.1 after). So nothing was left to make up for a hiccup (that this is why frames were late is inferred, from the late frames going away with the groups). Memory wasn't it: nothing was swapped during a run.
+- The timer showed more than was late: it sits at the end of the main thread's work, which now overlapped with that step. In some frames the main thread helps with it and gets done 10 to 13 ms later, and the next frame is as much shorter.
+
+Sorted, there are 384 groups, the render thread waits 9 ms again, and the slowest 1% is at 29 (one run of four: 32). The sorting isn't behind `SHINE`. With shine off the grids take 26.2 and 26.8 ms, and the opening views are the same to the pixel. In the grids a few hundred of 2 million pixels change a little (up to 35 by more than 4 of 255), as where two surfaces lie in each other the order decides which shows. The eight frames score the same. On Windows each map fits into one set (de_inferno names 1,075 textures of 2,048 with shine, de_nuke 1,028), so there the sorting has nothing to save.
+
+**Fewer kinds of material** (2026-12-31). What shine cost the processor on the RTX card (above) goes with groups too, though there is one set: it split nearly every kind of material into one that shines and one that doesn't, and each is a pipeline. Groups as Windows draws them, counted, without and with shine: de_inferno 10 → 15 in the opening view, 9 → 14 for CT, 6 → 9 for T, 74 → 111 in the grid; de_nuke 8 → 12, 8 → 9, 8 → 12 and 72 → 103. Against the frame times of six pairs of runs on the card that is a correlation of 0.93, at about 17 µs a group. That the groups are the cause is inferred from it, and from two of Bevy's steps for each group on the graphics card having grown by as much as the groups did.
+
+So only the kind that fills the picture, opaque and one-sided on the map, keeps two shaders. Everything else (double-sided, with holes, see-through, overlays, players and weapons) has the cube maps bound whether it shines or not, and a flag, `SHINES`, tells the shader. With that and the one vertex layout of §41.10 there are fewer groups with shine than there were without:
+
+| Map, view | Groups, shine | M1 Pro, ms |
+|---|---|---|
+| de_inferno, opening view | 15 → 7 | 12.5-12.6 → 12.2 |
+| de_inferno, player, T | 9 → 6 | 5.3 → 4.9 |
+| de_inferno, player, CT | 14 → 8 | 8.7-8.8 → 8.3 |
+| de_inferno, Angles grid | 111 → 56 | 27.6 → 25.1 |
+| de_nuke, opening view | 12 → 6 | 9.6 → 9.2-9.6 |
+| de_nuke, player, T | 12 → 6 | 7.3-7.4 → 7.1-7.4 |
+| de_nuke, player, CT | 9 → 6 | 5.1 → 4.8-4.9 |
+| de_nuke, Angles grid | 103 → 54 | 31.8 → 29.9 |
+
+In a 3840x2160 window, where the M1's graphics card decides, de_inferno's T view takes 11.35 → 10.93 (three runs each, both changes together). One shader for the common kind as well was tried: de_nuke's opening view 1.0 ms faster, de_inferno's 0.8 slower, as every dull wall then runs the longer shader. The pictures are the same but for 5 pixels in a single view at most and 600 to 1,150 of 2 million in the grids, up to 22 of them by more than 4 of 255, and the eight frames score the same.
+
+On the RTX card (2026-12-31, the table is in §41.10) shine now costs nothing that can be told from the differences between runs in the single views (-0.13 to 0.19 ms a frame) and 0.2 to 0.3 ms in de_inferno's grid, where it was 0.83. De_nuke's grid took 0.76 ms more (its three runs with shine: 10.2, 10.8 and 11.1 ms), still under 94d0bab's 11.06. The GPU takes up to 0.10 ms more in single views and 0.02 to 0.19 in the grids.
+
+| Map | Textures | Their size, MiB | Light, MiB |
+|---|---|---|---|
+| de_inferno | 561 → 648 | 324.8 → 351.5 | 135.1 → 138.7 |
+| de_nuke | 477 → 603 | 142.8 → 170.2 | 123.6 → 126.5 |
+
+### 41.12 Pieces of other game modes (2026-12-31)
+
+A map's `.vents` hold the props of every mode at once, and Source2Viewer exports them all. What isn't there when a match starts has `StartDisabled` = true. Read from the entities of all 21 maps in the install:
+
+| Map | Wingman (`props.2v2`) | Blockers (`brush.blocker`) | Retakes (`retake.asite`, `retake.bsite`) |
+|---|---|---|---|
+| de_inferno | 31 | 24 | - |
+| de_nuke | 3 | 8 | 4 |
+| de_overpass | 3 | 12 | - |
+| de_cbble | 4 | 8 | - |
+| de_vertigo | 17, as `props.2v2.a` and `.b` | 17, as `.a` and `.b` | 15 |
+| de_mirage | - | - | 29 |
+
+Every one of them is off at the start. `logic_auto` calls `GameModeCheck` in the map's pulse script (`pulse/csgo_devonly/de_inferno_script.vpulse` in `pak01_dir.vpk`), which asks `CCSPointPulseAPI::GetIsWingman` and then sends `Enable` to `brush.blocker` and `props.2v2`, or `Disable` to `brush.blocker`. So Sightline doesn't draw a model that starts disabled (`Environment::off`, `MapTextures::is_off`), except those two names when the demo is a Wingman match. A demo's header doesn't name the mode; `Timeline::is_wingman` is true when no side ever starts a round with more than two players. De_vertigo's end in `.a` and `.b`, one set for each bomb site; which was played isn't known, so both stay off there. A few others that start off may be switched on later in any match (two of de_mirage's shutters, a sign and two toilet doors on de_vertigo); they aren't drawn either.
+
+A piece is found in the glb by its model's name and its place, within half a unit. On de_inferno, de_nuke, de_vertigo and de_mirage every such prop had exactly one node, also in a glb made before CS2 last changed the map, and none stands where another of the same model does that is on. The invisible blockers aren't in the glb. This needs CS2's files, like the textures: with map textures off since the start nothing is read, and the pieces show.
+
+## 42. Shot editing and timeline navigation (2026-12-30)
+
+The [Edit workspace](../crates/sightline-app/src/ui.rs) keeps Shots, Highlights and Match visible as separate tabs. Focus temporarily hides editing panels without changing the camera. The [shot tools](../crates/sightline-app/src/ui/shot_tools.rs) use the same trim limits as the inspector. The shared output folder goes through the existing Browse dialog. No new project or cache format.
+
+- [Timeline navigation](../crates/sightline-app/src/timeline.rs) follows [Adobe After Effects: Scroll or zoom with the mouse wheel](https://helpx.adobe.com/after-effects/desktop/get-started/get-familiar-with-the-interface/general-user-interface-items.html): wheel scrolls tracks, Shift+wheel pans in time, Alt+wheel zooms at the pointer. Edit and Render use the same gestures across the ruler, tracks and names. Over names there's no tick, so zoom around the centre. Reaching the scroll limit doesn't switch to zoom. [egui 0.36.2 input](https://docs.rs/egui/0.36.2/src/egui/input_state/mod.rs.html) already maps Shift and Ctrl/Command and supports pinch. Remember Alt from the [wheel event](https://docs.rs/egui/0.36.2/egui/enum.Event.html#variant.MouseWheel) so releasing it during smoothing doesn't scroll tracks.
+- [CameraTrial::save_angle](../crates/sightline-app/src/editor.rs) keeps the original and places the alternate immediately after it with a fresh id and queue off. It refuses an angle that cannot cover the entire range. Assign camera still edits the original.
+- Record… opens Render. For CS2 the selector switches between the existing [Selected and Queued scopes](../crates/sightline-app/src/record.rs) without changing queue ticks. Counts, duration, estimates, checks and the recording button follow the chosen scope. Test look always uses the selection and Test all looks the queue.
