@@ -62,6 +62,16 @@ the camera.
 | Gizmo arrows / rings | Move along an axis / turn |
 | Ctrl while turning | Snap to 5° |
 
+## Mouse on the timeline
+
+| Input | Does |
+|---|---|
+| Wheel | Scroll the tracks |
+| Shift + wheel | Move through time |
+| Alt + wheel or Ctrl + wheel | Zoom at the pointer |
+| Drag on the ruler | Scrub |
+| Middle-drag | Move through time |
+
 ## Files
 
 | Keys | Does |

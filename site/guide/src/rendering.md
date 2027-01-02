@@ -9,8 +9,11 @@ frames. Every shot in the queue records in one CS2 launch.
 
 ## The Render workspace
 
-Switch to it with the **Edit | Render** toggle or **Render…** in the toolbar.
+Open it with **Record…** in the toolbar. That doesn't start a recording.
 
+- **Selected shot** or **Queue** (top of the right column). Records just the shot you
+  have selected, or every ticked one. Recording the selected shot leaves the ticks as
+  they are.
 - **Queue** (left). Every path and shot in the Shot list's order, each with a tick
   box. Click one to see it; **All** and **None** tick everything or nothing. **Play
   queue** plays just the ticked shots, and does so
@@ -25,7 +28,7 @@ Switch to it with the **Edit | Render** toggle or **Render…** in the toolbar.
   recording. Sightline lists which lines it will run and which it skips, and
   why.
 - **Footer.** A readiness line ("Ready · 3 shots · 21 s"), every problem found
-  with a **Fix** button where there is one, **Start render in CS2** and **Export
+  with a **Fix** button where there is one, **Record … in CS2** and **Export
   campath only**. **Test look** and **Test all looks** below it record a short
   sample first; see [Checking shots in CS2](check-in-cs2.md#test-look).
 
@@ -46,7 +49,7 @@ between CS2 and that add-on. See [Render in Blender](render-in-blender.md).
 Video formats, PNGs, sound, the colour grade and the drawn crosshair need HLAE's
 FFmpeg package.
 
-## What happens when you click Start
+## What happens when you click Record
 
 1. Sightline checks the installs and the folder, and keeps a copy of CS2's
    settings. It refuses an output folder inside CS2's install. If it can't read
@@ -75,7 +78,7 @@ or `%TEMP%\Sightline\renders`.
 
 ## Export campath only
 
-**Export campath** writes the active path as an HLAE campath file, if you'd rather
+**Export campath only** writes the active path as an HLAE campath file, if you'd rather
 record it yourself with `mirv_campath`. Times in the file are seconds from the
 demo's start (tick ÷ tick rate).
 

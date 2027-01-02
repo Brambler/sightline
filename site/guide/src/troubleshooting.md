@@ -34,7 +34,7 @@ copy, you need the demo itself.
 Some demos from autumn 2023 opened without kills, highlights, smokes or fires in
 0.1.8 and earlier. Update to 0.1.9 and open the demo or its project again.
 
-If the **Rounds & players** and **Highlights** pages say "No kills could be read
+If the **Match** and **Highlights** tabs say "No kills could be read
 from this demo", you can still scrub the match and make shots.
 
 ## A Cubic path with fewer than four keys
@@ -100,7 +100,7 @@ names the file. Close CS2 and any program that has the file open, then try again
 
 ## An older Sightline can't open my project
 
-Projects saved with 0.2.0 don't open in 0.1.10 or older. Update that copy of Sightline.
+Projects saved with 0.2.0 or 0.3.0 don't open in 0.1.10 or older. Update that copy of Sightline.
 See [Projects](files.md#projects).
 
 ## Sightline asks about a project before it opens

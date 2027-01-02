@@ -9,17 +9,17 @@ the player to spectate by SteamID, and bots don't have one.
 
 ## Making one
 
-- **+ Add shot** in the Shot list: **+ POV shot of…** or **+ Follow shot
+- **+ Shot** above the picture: **+ POV shot of…** or **+ Follow shot
   of…**, then pick a living player. The shot starts at the playhead and lasts
   5 seconds.
 - From the viewport: in the free view, click a player and choose **POV shot from
   here** or **Follow shot from here**. **Look through their eyes** switches to
   Player view.
-- From a kill: right-click it on the timeline or on **Rounds & players**, and
+- From a kill: right-click it on the timeline or on the **Match** tab, and
   choose **POV of this kill** or **Follow this kill**. The shot covers the 5
   seconds up to the kill, through the killer.
-- From Player view: watch a player (**[** or **]**, or click them under
-  **Rounds & players**), then **Make POV shot from here** or **Follow shot** in
+- From Player view: watch a player (**[** or **]**, or click them on
+  the **Match** tab), then **Make POV shot from here** or **Follow shot** in
   the viewport bar.
 - From [Highlights](highlights.md).
 
@@ -45,6 +45,8 @@ camera path's view is there too, if a path covers that tick.
 - **Grid** shows them all; **Strip** shows them in a row.
 - Click a tile to try that camera. Nothing changes on the shot until you choose
   **Assign camera**; **Keep original** discards the trial.
+- **Save as another shot** keeps both: the shot as it was, and a second one over the
+  same range with the new camera. The new shot starts outside the queue.
 
 ## Follow camera settings
 

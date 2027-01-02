@@ -117,7 +117,7 @@ Limits:
 Give a player another name for this project, for example a nickname:
 
 - In the Render workspace, open **Player names** on the **Look** tab and type it in.
-- Or right-click a player under **Rounds & players** and choose **Rename…**.
+- Or right-click a player on the **Match** tab and choose **Rename…**.
 
 The name shows in Sightline, in the HUD mock-up and in recordings. An empty field or
 **Reset** brings the player's own name back. **Replace names with Player 1, Player

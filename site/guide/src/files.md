@@ -30,10 +30,20 @@ A `.sightline` project is a plain-text file. It points to the demo and the map
 rather than copying them. POV and follow shots store the player's SteamID,
 because the render finds the player by it.
 
-Sightline 0.2.0 opens projects from every earlier version as they are.
+Sightline 0.3.0 opens projects from every earlier version as they are, and 0.2.0 can
+open projects saved with 0.3.0.
 
-**A project saved with 0.2.0 can't be opened with 0.1.10 or older.** If you may go back
+**A project saved with 0.2.0 or 0.3.0 can't be opened with 0.1.10 or older.** If you may go back
 to an older version, keep a copy of the project, or save it under another name.
+
+### Opening another demo
+
+Cameras belong to one match, so opening a different demo starts a new project. If the
+open one has changes, Sightline asks whether to save them first.
+
+If Sightline can't read the project's demo, it asks **Is this the same match?** Choose
+**Keep the project** for a good copy of the same demo, or **New project** for another
+match.
 
 ### "This project asks for more than its cameras"
 

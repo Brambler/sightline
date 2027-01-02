@@ -1,19 +1,25 @@
 # Finding your way around
 
-Sightline has two workspaces, switched by the **Edit | Render** toggle in the
-toolbar: **Edit**, where you make shots, and **Render**, where you queue them,
-set the look and record.
+Sightline has two workspaces: **Edit**, where you make shots, and **Render**, where
+you choose what to record, set the look and record it. **Record…** in the toolbar
+opens Render; the **Edit | Render** toggle there takes you back.
 
 ## The Edit workspace
 
-- **Toolbar.** Library, Open demo, Open, Save, Undo and Redo on the left; Export
-  campath, [Play in CS2](check-in-cs2.md#play-in-cs2) and Render on the right. Hover
+- **Toolbar.** Library, Open demo, Open, Save, Undo and Redo on the left;
+  [Play in CS2](check-in-cs2.md#play-in-cs2) and **Record…** on the right. Hover
   a button to see its shortcut.
-- **Left panel.**
-  - **Shot list** holds every camera path, POV shot and follow shot, in the order
+- **Shot bar** (below the toolbar). **+ New path** and **+ Shot** make a new shot.
+  With a POV or follow shot selected, **Set In** and **Set Out** mark its start and
+  end at the playhead. **In queue** decides whether the selected shot is recorded
+  with the queue.
+- **Focus** (in the shot bar) hides the side panels and leaves the picture and the
+  timeline. **Exit focus** brings them back.
+- **Left panel**, with three tabs:
+  - **Shots** holds every camera path, POV shot and follow shot, in the order
     you choose (see [below](#the-shot-list)).
-  - **Match ▾** switches to **Rounds & players** (the score, rounds, this round's
-    kills and the players) or **Highlights** (see [Highlights](highlights.md)).
+  - **Highlights** lists the best moments (see [Highlights](highlights.md)).
+  - **Match** shows the score, rounds, this round's kills and the players.
 - **Viewport.** The 3D match. Its bar picks the view:
   - **Free**: the free camera you fly.
   - **Path**: through the active camera path (**Tab**).
@@ -30,24 +36,26 @@ set the look and record.
   doing. See [The CS2 bar](check-in-cs2.md#the-cs2-bar).
 - **Timeline** (bottom). The transport (round and tick steps, play, the key
   navigator and speed), then the ruler and a track per path and shot. Drag its top
-  edge to make it taller; double-click the edge to fit the tracks again. The wheel
-  zooms over the tracks and scrolls over their names.
+  edge to make it taller; double-click the edge to fit the tracks again. The
+  wheel scrolls the tracks, **Shift + wheel** moves through time, and **Alt + wheel**
+  or **Ctrl + wheel** zooms at the pointer.
+- **Shared output.** The folder, size and frame rate your recordings use.
 - **Status bar.** Chips for the demo, the map and HLAE. Click one for details and
   fixes. Some [add-ons](add-ons.md#the-add-on-chip) have a chip there too.
 
 ## The Shot list
 
-**+ Add shot** makes a camera path, a POV shot or a follow shot. **Play list** plays
+**Play list** plays
 through every take, skipping the gaps between them. The list, the timeline and the
 render queue all use the same order.
 
 While CS2 is open from Sightline, the button is **Play list in CS2** and plays the list
 in the game. See [Play the whole list](check-in-cs2.md#play-the-whole-list).
 
-- **Reorder:** drag a shot by its number, or press **Alt+↑** and **Alt+↓**.
+- **Reorder:** drag any part of its row, or press **Alt+↑** and **Alt+↓**.
   **Sort by time** puts the list in time order once.
-- **Folders:** **New folder** adds one. Drag shots onto it, or right-click a shot
-  and choose **Move to folder**. Click a folder to collapse it, here and on the
+- **Folders:** **New folder** adds one. Drag shots onto it or between the
+  shots in it, or right-click a shot and choose **Move to folder**. Click a folder to collapse it, here and on the
   timeline. Double-click it to rename it.
 - **Delete folder** (right-click) removes only the folder. Its shots stay.
 
@@ -78,7 +86,7 @@ recorded. **G** turns them on and off. Choose which ones you want under **Show �
 
 The left panel becomes the render queue and past renders, the viewport looks
 through the selected shot, and the right column holds the **Output**, **Look**
-and **Advanced** tabs with the checklist and **Start render in CS2** at the
+and **Advanced** tabs with the checklist and the **Record** button at the
 bottom. See [Rendering in CS2](rendering.md).
 
 ## The Library
@@ -103,5 +111,8 @@ the view you left it in. It points to the demo and the map rather than copying
 them. **Ctrl+S** saves; the window title shows `●` when there are unsaved
 changes. Undo and redo (**Ctrl+Z**, **Ctrl+Y**) keep 200 steps.
 
-Older versions of Sightline can't open a project saved with 0.2.0. See
+A project belongs to one match. Open another demo and Sightline starts a new
+project, after asking whether to save your changes.
+
+Sightline 0.1.10 and older can't open a project saved with 0.2.0 or 0.3.0. See
 [Projects](files.md#projects).
