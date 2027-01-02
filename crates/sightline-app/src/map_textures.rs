@@ -804,6 +804,7 @@ fn make_material(texture: Option<Handle<Image>>, s: &Surface) -> StandardMateria
 /// Puts each primitive's material on, or back, when the switch, the
 /// textures or the map's entities change.
 #[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments)] // Bevy system parameters
 fn apply_textures(
     mut commands: Commands,
     mut shown: Local<Option<bool>>,
@@ -1428,7 +1429,7 @@ mod tests {
                 .spawn((ONE, here, Visibility::Inherited))
                 .id()
         });
-        let mut seen = |app: &mut App| {
+        let seen = |app: &mut App| {
             app.update();
             nodes.map(|e| app.world().get::<Visibility>(e) == Some(&Visibility::Inherited))
         };
