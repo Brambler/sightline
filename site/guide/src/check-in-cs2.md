@@ -93,7 +93,7 @@ plays every path and shot in the game, one after the other, from the first one.
 
 ## Test look
 
-In the Render workspace, below **Start render in CS2**:
+In the Render workspace, below the **Record** button:
 
 - **Test look** records two seconds of the selected path or shot, starting at the
   playhead. If the playhead is outside it, or for a follow shot, the test starts at

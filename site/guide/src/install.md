@@ -28,7 +28,7 @@ Each release is built by GitHub Actions and comes with a `.sha256` file, so you
 can check the download:
 
 ```powershell
-Get-FileHash .\Sightline-0.2.0-x64.msi -Algorithm SHA256
+Get-FileHash .\Sightline-0.3.0-x64.msi -Algorithm SHA256
 ```
 
 The installer adds a Start menu shortcut and opens `.sightline` project files

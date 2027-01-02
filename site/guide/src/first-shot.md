@@ -49,11 +49,12 @@ is letterboxed to your output size, so it frames what CS2 will record. Press
 
 ## 6. Record it
 
-1. Switch to the **Render** workspace with the toggle at the top.
-2. Tick your path in the queue.
+1. Click **Record…** at the top right. This doesn't start anything yet.
+2. Choose **Selected shot** to record just this path, or **Queue** for every ticked
+   shot.
 3. On the **Look** tab, pick a preset such as **Clean** (no HUD, no names).
 4. Check the footer: it lists anything that would stop the render.
-5. Click **Start render in CS2**.
+5. Click **Record selected in CS2** (or **Record … shots in CS2** for the queue).
 
 CS2 starts through HLAE, plays to your shot, records it and closes. Sightline
 then checks every frame against its preview, puts CS2's settings back and shows

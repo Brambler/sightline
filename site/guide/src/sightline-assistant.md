@@ -28,7 +28,7 @@ If a row says that something else is called `sightline`, or that it uses an olde
 Claude Code or ChatGPT may ask you before it uses the Assistant. Allow it there. What
 the Assistant may do in Sightline is set by its switches in **Settings > Add-ons**.
 
-To let it find your own plays, right-click yourself under **Rounds & players** and
+To let it find your own plays, right-click yourself on the **Match** tab and
 choose **This is me**.
 
 ## What it can do

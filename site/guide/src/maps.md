@@ -25,11 +25,21 @@ bar, or **File > Import map from CS2**.
 The import also makes the map's collision file, `<map>_world_physics.glb`, for
 the [wall check](wall-check.md).
 
-### Textures
+### Textures and light
 
-With **Show ▾ > Map textures** on, Sightline reads the map's colour textures
-straight from CS2's files (up to 1024 px), so you don't need a textured export.
-Turn it off for plain grey surfaces.
+With **Show ▾ > Map textures** on, Sightline reads the map's textures, light, sun, fog
+and sky straight from CS2's files and draws the map close to how CS2 does. Players throw
+shadows, and smooth surfaces shine. Turn it off for plain grey surfaces.
+
+Props that CS2 shows only in another game mode, such as the Wingman barriers, stay
+hidden in a 5v5 match.
+
+### Import a map again
+
+CS2 updates change the maps. Import a map again when Sightline says CS2 changed it, and
+once for each map you imported before 0.3.0, so it can use all of the new light. Click
+the **Map** chip in the status bar and choose **Import again**. The new map appears
+without a restart, and your earlier file is kept beside it.
 
 ### The map folder is fixed at startup
 

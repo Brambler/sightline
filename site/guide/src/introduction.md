@@ -27,7 +27,7 @@ out of the game.
 - Looking for a key? See [Keyboard and mouse](controls.md), or click
   **? Controls** over the viewport.
 
-This guide is for Sightline **0.2.0**, the latest release. If something here
+This guide is for Sightline **0.3.0**, the latest release. If something here
 doesn't match your copy, update with **Help > Check for updates**.
 
 > **Sightline is vibe-coded.** Almost all of its code was written by an AI

@@ -1,6 +1,6 @@
 # Highlights
 
-The **Highlights** page (**Match ▾ > Highlights** in the left panel) finds the
+The **Highlights** tab in the left panel finds the
 moments worth filming in the loaded demo, from its kills. Nothing is uploaded or
 guessed: it reads the same kills shown on the timeline. If no kills can be read
 from a demo, the page says so (see
@@ -44,7 +44,7 @@ An impact shot shows the frag from the victim's side. A low camera stands beside
 player as they are hit and fall. To make one:
 
 - click **Impact shot** under a moment. It takes the moment's best kill.
-- or right-click a kill under **Rounds & players** or on the timeline, and choose
+- or right-click a kill on the **Match** tab or on the timeline, and choose
   **Impact shot**.
 
 Sightline looks for a place where walls, other players and smoke aren't in the way. If
